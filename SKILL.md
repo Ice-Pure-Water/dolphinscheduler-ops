@@ -7,11 +7,11 @@ description: "通过 DolphinScheduler REST API 查询和操作资源、工作流
 
 ## 当前目标部署版本
 
-截至 2026-11-20，对用户指定的 DS 部署只读请求 `/v3/api-docs` 返回 HTTP 200，`info.version=3.2.0`，共 273 条 API 路径。故本 skill 的目标部署接口参考与 3.2.0 对齐；本地 `ds_ops.mjs` 和 `check_workflow.py` 均按 3.2.0 契约实现。操作时仍需重新读取目标 OpenAPI，避免服务升级或定制构建导致漂移。此版本核验不包含登录，不证明身份/权限，也未读取或修改用户指定的工作流页面。出于安全，不在公开仓库记录部署地址或工作流 ID。
+本 Skill 的 CLI 契约以 DolphinScheduler 3.2.0 为准。在线操作先用配置地址读取 `/v3/api-docs`，核对版本、操作标识和参数。连接失败时报告原地址与错误，按配置通过 REST API 操作。
 
-## 能力模型：登录、查询、变更、验收
+## 能力模型：Token 认证、查询、变更、验收
 
-本 skill 是操作规程和工具路由，不等于 DS 连接器本身。连接能力来自当前会话实际可用的 DS MCP/API 工具或本仓库 CLI。开始时先盘点可用工具；没有 DS 工具且本地没有安全配置的 CLI 时，明确说明只能基于脱敏资料分析，不得声称已登录或已操作。登录前校验 `DS_URL`、凭据来源和目标部署；调用 `/v3/api-docs` 取得版本、认证契约和 operationId。未知版本/API 默认只读探测，不执行写入。
+本 Skill 的执行入口是仓库自带 CLI 与 DolphinScheduler 原生 REST API。运行 CLI 时由本机包装器读取配置和 Keychain，直接请求配置中的 DS 地址。常规 DS API 操作只使用 Access Token 请求头 `token`，不使用用户名/密码或 Cookie 登录。首次签发 Token 时例外：运行随附的终端初始化脚本，由用户在交互式终端输入一次账号密码；脚本以临时会话调用 DS Token 创建接口，密码只在内存中使用，不保存。DolphinScheduler 3.2.0 的 Token 创建接口要求已认证的 `SESSION_USER`，因此无既有 Token 时不能仅靠 Token 自举；若不允许一次性终端登录，需管理员预先签发 Token。读取 `/v3/api-docs` 取得版本和 operationId，并通过 Access Token 验证只读权限。未知版本/API 默认只读探测，不执行写入。
 
 将具体能力视为以下四类：
 
@@ -20,7 +20,38 @@ description: "通过 DolphinScheduler REST API 查询和操作资源、工作流
 3. **受控写入**：在明确用户授权的对象、动作和范围内保存资源/任务/定义、发布或下线、创建/修改调度、启动/重跑/暂停/恢复实例。授权必须涵盖具体动作；“登录”“检查”“修复”等泛化表达不自动覆盖发布、运行或删除。
 4. **写后验收**：重新读取定义/资源/调度/实例，核对版本、状态、关系、关键参数及业务验收证据；区分请求已接受、配置已保存、实例已启动、任务已成功和业务数据正确。
 
-登录优先级：独立 API Token（`DS_TOKEN`，请求头 `token`）→ 专用服务账号密码 → 交互用户账号。使用 Token 时不要调用 `/login` 或 `/signOut`，避免影响网页会话。CLI 的 CookieJar 本身与浏览器隔离，但 DS 服务端可能因同账号新登录而使既有会话失效；具体会话策略未从部署端配置核实。不得用用户当前网页账号自动登录。Token 只从受保护连接器秘密或环境变量取值，不能要求用户贴入对话；不得回显 Cookie、Token、密码、Webhook、数据源口令。创建/轮换 Token 是权限敏感写操作，不由 skill 自动执行。
+## 首次初始化：CLI 终端签发并本机保存 Token
+
+初始化只用本 Skill 随附脚本、交互式终端、macOS 登录钥匙串和 Python/Swift/Node.js 标准运行时；不要求预置 `.env`、shell profile 或外部 SecretStore。首次初始化时输入 DS 服务根地址和 DS 账号；脚本用当前账号的 `GET /resources/base-dir?type=FILE` 自动获取文件资源默认目录，不让用户猜目录格式。若本机已有 Token，可用 `--reuse-existing-keychain` 只验证并复用它，不登录、不签发新 Token；此模式优先读取进程环境变量 `DS_URL`，未设置时在终端询问。服务地址与目录保存在本机 `~/Library/Application Support/dolphinscheduler-ops/environment.json`，权限为 `0600`；运维包装器每次运行时注入环境变量 `DS_URL`、`DS_DEFAULT_UPLOAD_DIR`。具体地址和目录不写入 Skill 仓库。
+
+从空配置运行：
+
+```bash
+python3 --version
+swift --version
+python3 "<SKILL_DIR>/scripts/init_ds_token.py"
+```
+
+已有 Keychain Token 时，运行 `python3 "<SKILL_DIR>/scripts/init_ds_token.py" --reuse-existing-keychain --environment ds-current`，通过当前进程的 `DS_URL` 和现有 Keychain 项完成只读身份校验及环境配置；该模式不会创建 Token。
+
+需要离线初始化时，运行 `python3 "<SKILL_DIR>/scripts/init_ds_token.py" --offline --environment ds-current`。它原样保存 `DS_URL`，只检查 Keychain 项是否存在，不发起网络请求。已知默认目录时，通过 `DS_DEFAULT_UPLOAD_DIR` 一并录入。目录未知时留空，上传前须在本机环境配置中填入明确的目录。离线保存不验证 API 或 Token 有效性。日常运行只使用原配置地址调用 DS API，连通性检查失败时报告该地址和错误，不改写地址。
+
+`<SKILL_DIR>` 是当前加载的 `SKILL.md` 所在目录，命令不依赖当前工作目录。若脚本缺失则重新安装本 Skill；Python、Swift 或 Node.js 22+ 缺失时停止并请用户安装相应运行时。脚本要求 DS 3.2.0 OpenAPI 和交互式终端。DS 地址必须使用 HTTPS；仅 localhost 可用 HTTP。若目标环境只有非本机 HTTP，停止，不通过明文网络发送密码。
+
+首次初始化时，脚本以隐藏输入提示获取密码，通过 HTTPS 表单建立一次性 DS 会话，核对 DS 用户、读取文件资源默认目录并创建有效期 3650 天的 Token；随后用 `token` 请求头验证，并通过 stdin 将 Token 写入 macOS Keychain。密码、Cookie 和 Token 不进入 shell 参数、环境文件、命令历史或输出。脚本会在创建本机环境配置和 Keychain 项目前检查同名目标；已存在时拒绝覆盖。写入失败时不打印 Token；若 DS 已签发但 Keychain 保存失败，提示仅撤销本次新 Token。复用已有 Token 时只执行身份和资源目录只读校验，再生成环境配置。
+
+初始化后，日常 CLI 只从 Keychain 读取 Token。所有携带凭据的请求均拒绝重定向，远程地址须使用 HTTPS。离线可以保存尚未就绪的配置，配置为远程 HTTP 时 CLI 会在读取 Token 前停止并报告原地址。已有 Token 而本机配置写入失败时，用 `--reuse-existing-keychain` 恢复。
+
+本机配置已存在但默认上传目录为空时，运行 `python3 "<SKILL_DIR>/scripts/init_ds_token.py" --refresh`。它使用配置原地址与 Keychain 项做只读身份验证，读取 DS 文件资源根目录，再补填缺失值。仅在明确取得新的服务地址时更新本机 `DS_URL`，并确认 Keychain 凭据属于该环境。
+
+```bash
+python3 "<SKILL_DIR>/scripts/run_with_keychain_token.py" ds-ops inspect --project PROJECT_CODE --code WORKFLOW_CODE
+python3 "<SKILL_DIR>/scripts/run_with_keychain_token.py" check-workflow --project-code PROJECT_CODE --workflow-code WORKFLOW_CODE
+```
+
+包装器自动设置 `DS_URL`、`DS_DEFAULT_UPLOAD_DIR` 和 `DS_TOKEN`，不要求用户预先设置 shell 环境变量。`DS_DEFAULT_UPLOAD_DIR` 是 DS 资源中心的默认上传目录；资源写入时仍需确认具体目标路径与授权。Token 管理 API 在 DS 3.2.0 中要求已认证的 `SESSION_USER`，所以终端初始化的一次密码登录只负责签发首个 Token，不用于日常认证。实现依据见 [AccessTokenController](https://github.com/apache/dolphinscheduler/blob/3.2.0/dolphinscheduler-api/src/main/java/org/apache/dolphinscheduler/api/controller/AccessTokenController.java) 和 [DolphinScheduler 3.2.0 Security Guide](https://github.com/apache/dolphinscheduler/blob/3.2.0/docs/docs/en/guide/security/security.md)。
+
+用户明确要求清理令牌时，先验证新 Token，再按指定保留规则删除其他记录并读回核对；权限不足即停止，不绕过 DS 权限。
 
 ## 统一写操作门禁
 
@@ -28,51 +59,58 @@ description: "通过 DolphinScheduler REST API 查询和操作资源、工作流
 
 恢复基线要覆盖实际受影响对象：定义版本、任务参数、资源引用、发布状态、调度 Cron/时区/告警/失败策略。若无法可靠恢复，不执行状态切换。并发修改或读取期间版本发生变化，停止并重新生成预览。
 
-## 连接器/MCP 兼容策略
+## REST API 执行路线
 
-社区项目 [iflytek/dolphin-mcp-pilot](https://github.com/iflytek/dolphin-mcp-pilot) 在 Apache DolphinScheduler 社区讨论中公开介绍，涵盖项目、工作流、调度、实例、资源、监控等类别；其 Release 页面列出 3.x 兼容声明和版本化容器。它是可评估的外接 MCP 候选，不是 Apache 官方内置功能，也不代表本 skill 已安装/连接。接入前检查固定版本/镜像摘要、源代码与许可证、认证方式、租户隔离、工具实际 schema、任意 HTTP/raw API 能力、日志脱敏、请求超时/重试以及写操作授权门禁；默认关闭 raw POST/PUT/DELETE 和危险工具，按需开放最小集合。版本兼容声明须在目标 DS 的 `/v3/api-docs` 和只读调用中验证。
-
-MCP 工具名称或参数与 skill/CLI 不一致时，以已连接服务器工具 schema 和 DS OpenAPI 为准；不得猜字段或把某社区 MCP 的工具能力宣称为本地可用能力。若连接器支持过宽权限，skill 仍执行上述流程，并在具体写入前确认授权。
+1. 有现成 CLI 命令时，从本仓库的 `run_with_keychain_token.py` 进入。
+2. CLI 未覆盖时，按 [REST API 能力目录](references/api-capability-map.md) 和对应操作手册核对目标 OpenAPI 方法、路径、参数及副作用，使用本项目维护的客户端直接请求 DS。需要反复执行时，将该动作实现为仓库内的命名命令并添加本地回归。
+3. 地址以初始化配置为准。连接失败时报告原地址和错误。第三方 MCP、Skill、Web UI 和 SSH 均不参与 DS 操作。
+4. 目前采用 CLI 与 REST API。若需要让多个 Agent 宿主共用同一组结构化工具或集中管理权限与审计，可把本仓库的 API 客户端封装为自建 MCP；沿用相同的授权、预览和读回规则。
 
 ## 技能来源与反馈
+
+要根据实际使用改进 Skill，按 [反馈与升级](docs/maintenance.md#反馈与升级) 汇总本机计数、生成候选任务并运行回归。
 
 本 skill 的规范源和更新入口是 [GitHub 仓库](https://github.com/Ice-Pure-Water/dolphinscheduler-ops)。在其他环境使用时发现错误或需要改进，可直接通过 [Issues](https://github.com/Ice-Pure-Water/dolphinscheduler-ops/issues/new) 报告，或从 GitHub 网页创建分支并提交 [Pull Request](https://github.com/Ice-Pure-Water/dolphinscheduler-ops/pulls)；无需访问本机项目副本。合并到 `main` 的内容是后续安装和同步的来源。
 
 反馈请注明 skill 提交版本、DolphinScheduler 版本、相关 OpenAPI `operationId`、复现步骤和脱敏结果。不要提交密码、令牌、Webhook、内网地址、未脱敏 SQL 参数或原始日志。
 
-优先使用 REST API 或 Web UI。先检查目标部署 `/v3/api-docs` 的版本和 OpenAPI；本 skill 的 3.2.0 接口核对记录见 [3.2.0 接口安全速查](references/api-3.2.0-safety.md)，[2.0.5 路由](references/api-2.0.5.md)仅作历史对照。不要根据大版本机械替换路由或认证。`ssh dev` 仅用于本机辅助操作；DS 对象操作通过 DS API 客户端或脚本执行，不默认经由 SSH 转发。SQL 和全局参数任务必须读取 [当前部署 SQL 全局变量与回归证据](references/sql-global-parameters.md)。
+使用已配置的 REST API。先检查目标部署 `/v3/api-docs` 的版本和 OpenAPI；本 skill 的 3.2.0 接口核对记录见 [3.2.0 接口安全速查](references/api-3.2.0-safety.md)。不要根据大版本机械替换路由或认证。DS 对象操作通过 DS API 客户端或脚本执行。SQL 和全局参数任务必须读取 [当前部署 SQL 全局变量与回归证据](references/sql-global-parameters.md)。
 
 ## 按场景读取
 
-涉及版本升级、仅布置 OFFLINE、旧新链路切换、父子实例排障、日志分页、通知送达或 StarRocks 超时与重试时，读取 [近期运维场景与版本边界](references/recent-operations.md)。该文档区分历史部署证据、上游发布信息和 CLI 已实现能力。
+涉及部署、资源上传、启动、补数、实例处置或故障修复时，读取 [执行与恢复手册](references/execution-runbook.md)，再核对目标 OpenAPI 和操作权限。
 
-需要调用 MCP 覆盖的项目/工作流/DAG/调度/实例/资源/监控能力，先读 [MCP 能力映射与 Skill 操作手册](references/mcp-capability-map.md)。它区分上游 MCP 能力目录、本地 CLI 实现和本次会话实际可用工具。
+验收 Skill 或复查认证、分页、DAG 预检和变更预览时，按 [本地回归说明](docs/usage.md#本地回归) 运行模拟 API 检查。需要核对真实环境时，另外通过配置地址执行只读身份和目标对象检查，并标明证据来自哪个环境。
+
+涉及仅布置 OFFLINE、旧新链路切换、父子实例排障、日志分页、通知送达或 StarRocks 超时与重试时，读取 [运维场景与能力边界](references/recent-operations.md)。该文档说明当前 CLI 已实现能力。
+
+需要选取项目、工作流、DAG、调度、实例、资源和监控接口时，先读 [REST API 能力目录](references/api-capability-map.md)，区分服务端 API 和本地 CLI 覆盖。
 
 ## 操作顺序
 
-先确认 DS 地址、用户、项目编码、目标对象的 code/id，以及操作属于读操作还是写操作。优先按名称查询并记录唯一 code/id，再执行后续动作；不要用名称模糊匹配直接删除或修改。
+先确认 DS 地址、Token 所属用户、项目编码、目标对象的 code/id，以及操作属于读操作还是写操作。优先按名称查询并记录唯一 code/id，再执行后续动作；不要用名称模糊匹配直接删除或修改。
 
 读操作包括项目、资源、工作流、工作流实例、任务实例和日志查询。读操作完成标准是返回结果与目标项目/对象身份一致，并保留 code/id、状态和版本信息。
 
-本技能提供 `scripts/ds_ops.mjs` 处理 DS 3.2.0 工作流上线和定时：运行前须检查脚本所用 operationId 与目标 `/v3/api-docs` 一致；凭据只从 `DS_URL`、`DS_USER`、`DS_PASSWORD` 环境变量读取。先用 `inspect` 查定义、活动实例和关联调度；只有活动实例为零且工作流/项目身份匹配时才继续。发布用 `release`，创建调度必须先创建 OFFLINE，再用 `online-schedule` 上线。创建后回读调度列表确认 Cron、时区、状态、告警组和失败策略。命令详见 [ds-ops-cli.md](references/ds-ops-cli.md)。
+本技能提供 `scripts/ds_ops.mjs` 处理 DS 3.2.0 工作流上线和定时：运行前须检查脚本所用 operationId 与目标 `/v3/api-docs` 一致；认证只用 `DS_TOKEN` Access Token（`token` 请求头），凭据从 Keychain 读取后注入子进程。先用 `inspect` 查定义、活动实例和关联调度；只有活动实例为零且工作流/项目身份匹配时才继续。发布用 `release`，创建调度必须先创建 OFFLINE，再用 `online-schedule` 上线。创建后回读调度列表确认 Cron、时区、状态、告警组和失败策略。命令详见 [ds-ops-cli.md](references/ds-ops-cli.md)。
 
-3.2.0 登录参数按 `/v3/api-docs` 中 `/login` 声明的查询参数位置发送；遵循目标 API 契约，不依赖请求体兼容行为。只读预检脚本按此契约实现。
+日常 API Token 认证不依赖 DS Web 登录会话；`/login` 只在首次 CLI 初始化时由用户交互调用，用于签发首个 Token。
 
 写操作按“确认授权范围 → 查询 → 保存可回退基线 → 预览请求 → 执行 → 复查”处理。只读预检可用本 skill 的 `scripts/check_workflow.py`：
 
 ```bash
-python3 "$SKILL_DIR/scripts/check_workflow.py" \
-  --url "$DS_URL" --project-code "$PROJECT_CODE" --workflow-code "$WORKFLOW_CODE"
+python3 "$SKILL_DIR/scripts/run_with_keychain_token.py" check-workflow \
+  --project-code "$PROJECT_CODE" --workflow-code "$WORKFLOW_CODE"
 ```
 
-此脚本需 Python 3.10+，仅使用已校验 `operationId` 的只读接口（加登录），凭据只从 `DS_USER`、`DS_PASSWORD` 环境变量读取；返回 0 为结构预检通过、1 为发现问题、2 为检查未完成。工作流写入后必须运行该预检；只要仍有坐标、节点、依赖或状态问题，就继续修正并复查，不能把未通过的预检当作完成。它不验证业务运行、SQL 结果或全部父流程引用，不得代替发布验收。先将 `SKILL_DIR` 设为本 `SKILL.md` 所在目录的绝对路径，勿在脚本中写死机器路径。
+此预检需 Python 3.10+，仅使用已校验 `operationId` 的只读接口；包装器从本机配置和 Keychain 注入 `DS_URL`、`DS_DEFAULT_UPLOAD_DIR`、`DS_TOKEN`。返回 0 为结构预检通过、1 为发现问题、2 为检查未完成。工作流写入后必须运行该预检；只要仍有坐标、节点、依赖或状态问题，就继续修正并复查，不能把未通过的预检当作完成。它不验证业务运行、SQL 结果或全部父流程引用，不得代替发布验收。先将 `SKILL_DIR` 设为本 `SKILL.md` 所在目录的绝对路径，勿在脚本中写死机器路径。
 
 1. 执行前查询当前对象详情、状态、版本和引用关系。
-2. 资源写入只允许在用户指定的资源根目录下进行；没有通用默认可写目录；具体路径必须由用户请求或项目配置明确指定。
+2. 资源写入默认根目录从初始化配置注入的 `DS_DEFAULT_UPLOAD_DIR` 读取；每次仍须核对最终目标路径、资源引用和用户授权。
 3. 已存在资源优先更新内容并复用 resource id；只有确认目标不存在时才创建或上传。
 4. 工作流修改使用现有 definition code，记录修改前版本；创建新工作流时先确认名称不存在。
 5. 发布、运行、重跑、删除、停止、暂停、恢复和资源删除属于外部状态变更，执行前明确目标和范围。
-6. 工作流每次保存、切换版本或发布状态后，重新查询对象并运行 `check_workflow.py`。核对新版本、发布状态、任务数、任务类型、任务版本、依赖边和调度状态；预检发现问题时先修复并复查，不能遗留“需人工核对”的坐标或拓扑问题。
+6. 工作流每次保存、切换版本或发布状态后，重新查询对象并运行 `check_workflow.py`。核对新版本、发布状态、任务数、任务类型、任务版本、依赖边和调度状态；预检会报告重复边、循环依赖和坐标问题。
 7. 完成后重新查询对象，确认实例状态或删除结果；失败时只清理本次新建且已确认无引用的资源。
 
 ## 资源操作
@@ -98,15 +136,19 @@ python3 "$SKILL_DIR/scripts/check_workflow.py" \
 - 按 DS 画布节点尺寸留出稳定间距；不能用坐标齐整替代连线检查。多个分支时调整同一层节点顺序以减少交叉。
 - 坐标必须与当前 Task Code 一一对应且不重复。只调整布局时只改 `locations`，并把任务定义和依赖原样带回；回读确认任务参数、边和版本关系未意外变化。
 - 保存前确认 `locations` 是非空 JSON 列表，且每个现存 Task Code 恰有一个坐标；按预检阈值留出节点间距（横向至少 480、纵向至少 160 坐标单位）。不要把空串或空列表传回定义，否则 DS 会把节点堆在一起。
-- 每次工作流写入后立即回读 `locations`，运行 `check_workflow.py`，直到没有坐标缺失、重复或间距问题。再打开 DS 实际画布检查连线不交叉、不压住节点，主链、分支和汇合结构符合依赖关系；脚本不检测连线交叉。无法打开画布时，明确标为“画布视觉核验未完成”，不得报告布局已验收。
+- 每次工作流写入后立即回读 `locations`，运行 `check_workflow.py`，直到没有坐标缺失、重复或间距问题。用 API 回读的坐标和依赖在本机渲染 DAG，检查节点遮挡、连线交叉和分支汇合。仅运行结构脚本时，报告“布局视觉核验未完成”。
 
 若 ONLINE 定义拒绝修改，先回读确认状态、版本、活动实例和关联调度。存在活动实例时等待结束；只有明确获准在活动实例期间维护时才走例外流程。没有活动实例后，按已核验 API 暂时下线定义再修改，并恢复原发布状态。下线或重新上线可能改变关联调度状态；保存调度发布状态、Cron、时区和告警等基线，并在修改后逐项恢复与复查。若 update 请求因 URL 过长返回 HTTP 414，先回读确认没有部分写入，再按目标 API 的参数契约尝试表单请求体，不盲目重放原请求。
 
 ## 实例和任务实例
 
+用 `projects` 与 `workflows` 定位目标，用 `monitor` 获取查询窗口内的活动实例、历史实例和定时。显式启用 `--preview-next true` 后，输出 DS 的预计触发时刻。查询窗口会同时限制活动和历史结果，要检查跨窗口的活动实例时另做不带窗口的查询。
+
+启动和补数后使用服务端返回的触发号关联实例，再用 `wait-run` 跟踪已知实例或明确批次数。需要核对任务输出时，按 [跟踪实例与验收](references/execution-runbook.md#跟踪实例与验收) 提供结果规则。
+
 工作流实例操作包括分页查询、详情、停止、暂停、恢复、重跑、从失败节点重跑、补数和删除。任务实例操作包括查询任务状态、读取日志、定位失败节点及必要时执行任务级运维动作。
 
-处理失败实例时先检查实例状态、任务状态、外部 Spark/YARN 应用和日志；存在活动任务或活动应用时不要直接删除实例。对 `READY_STOP` 这类终态未收尾实例，先按项目内清理规程处理，只有目标 id 和状态再次核对一致后才允许数据库级应急清理。
+处理失败实例时先检查实例状态、任务状态、外部 Spark/YARN 应用和日志；存在活动任务或活动应用时不要直接删除实例。对 `READY_STOP` 等未收尾实例，通过 API 记录状态并排查；API 无法处理时交给部署管理员。
 
 重跑或补数前记录 process instance id、definition code、run date 和任务范围。完成标准是新实例已创建且状态可查询，或目标失败节点已经进入预期状态；不要因 API 返回成功就跳过实例和任务复查。
 
@@ -118,7 +160,7 @@ python3 "$SKILL_DIR/scripts/check_workflow.py" \
 - 定义/实例保存占位符、`varPool=[]` 均不能证明解析失败。检查 Worker `prepareParamsMap`、JDBC `?` 绑定值、实际 SQL 执行日志和查询结果。
 - 只读探针设 `sqlType=0`；INSERT 设 `sqlType=1`，可声明一个 OUT 返回 affected rows。SUCCESS、无效 CAST 或除零不构成有效断言；必须验证返回列及目标数据。
 - 日志：`GET /log/detail?taskInstanceId={id}&skipLineNum=0&limit=2000`。只摘取白名单参数与执行结果，日志上下文含敏感凭据，禁止原样输出。
-- 具体已验证用法、对照实验、源码及版本证据见 [sql-global-parameters.md](references/sql-global-parameters.md)。不要把该部署发现未经验证推广至其他版本。
+- 参数用法、排障步骤及源码见 [sql-global-parameters.md](references/sql-global-parameters.md)。不要把该部署发现未经验证推广至其他版本。
 
 ## SQL Task OUT → 下游 Task 变量传递
 
@@ -152,12 +194,12 @@ inputs = {
 
 提交前检查完整待保存内容，而不仅是消息标题。可用 Python 检查 `any(ord(c) > 0xFFFF for c in content)`；结果为真时先替换，再保存。通知正文仍保留机器人要求的关键词“监控告警”。
 
-这是当前部署的操作约束；此前保存失败与四字节字符有关的判断尚缺服务端异常堆栈或列字符集证据，不将 MySQL utf8mb3 写成已确认根因，也不推广为所有 DS 部署的限制。
+这是当前部署的操作约束；存储字符集与保存失败原因以目标环境证据为准。
 
 ## 凭据和失败处理
 
 凭据通过目标环境已有环境变量或安全配置提供，不写入脚本、日志、skill、命令历史或最终回复。API 返回非零业务 code、HTTP 4xx/5xx、对象身份不一致或版本变化异常时停止后续写操作，保存响应摘要并重新查询状态。
 
-不要直接修改数据库作为常规 API 替代。只有 API 无法处理已确认的 `READY_STOP` 实例时，才按专门清理规程执行最小范围、带状态条件和可回滚的数据库操作。
+DS 元数据与运行状态通过 REST API 管理。
 
 保存或任务详情 API 返回通用错误时，读取 [保存失败诊断](references/update-failure-diagnosis.md)。先取得响应和服务端异常证据，再决定修复范围；页面与 API 同错不等于已定位数据库根因。

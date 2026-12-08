@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 // DolphinScheduler 3.2.0 operations with OpenAPI operationId guards.
 import process from 'node:process';
+import { runLifecycle } from './ds_lifecycle.mjs';
+import { uploadResource } from './ds_resource.mjs';
+import { requireId, waitRun } from './ds_tracking.mjs';
 import { readFile, writeFile } from 'node:fs/promises';
 
 const args = process.argv.slice(2);
@@ -8,65 +11,118 @@ const command = args[0];
 const opts = {};
 for (let i=1;i<args.length;i++) if(args[i].startsWith('--')) opts[args[i].slice(2)]=args[++i];
 const base = process.env.DS_URL;
-const user = process.env.DS_USER;
-const password = process.env.DS_PASSWORD;
 const token = process.env.DS_TOKEN;
-if (!base || (!token && (!user || !password))) throw new Error('Set DS_URL and either DS_TOKEN or DS_USER/DS_PASSWORD in the environment');
+if (!base || !token) throw new Error('Set DS_URL and DS_TOKEN in the environment');
 const url = new URL(base);
 if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('DS_URL must be a credential-free service root');
-const cookie = new Map();
+if (url.protocol === 'http:' && !['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)) {
+  throw new Error(`HTTPS required for remote DS credentials: ${base}`);
+}
 let spec;
+async function fetchDs(target, options) {
+  try {
+    return await fetch(target, {
+      ...options,
+      redirect: 'error',
+      signal: AbortSignal.timeout(20000),
+    });
+  } catch (error) {
+    const reason = error.cause?.code ?? error.cause?.message ?? error.name;
+    throw new Error(`DS request failed at ${base}: ${reason}`);
+  }
+}
 function assertOp(path, method, expected) {
   const got = spec.paths?.[path]?.[method]?.operationId;
   if (got !== expected) throw new Error(`OpenAPI mismatch ${method.toUpperCase()} ${path}: ${got}`);
 }
-async function request(method,path,params={},useFormBody=false,jsonBody=false,queryParams={}) {
+async function request(method,path,params={},useFormBody=false,jsonBody=false,queryParams={}, preserveTriggerCode=false) {
   const u = new URL(base.replace(/\/$/, '') + path);
   const form=new URLSearchParams(); for (const [k,v] of Object.entries(params)) if(v!==undefined&&v!==null) form.set(k,String(v));
   if(!useFormBody&&!jsonBody) for (const [k,v] of form) u.searchParams.set(k,v);
   else for (const [k,v] of Object.entries(queryParams)) if(v!==undefined&&v!==null) u.searchParams.set(k,String(v));
-  const headers={}; if(token) headers.token=token; if(cookie.size) headers.Cookie=[...cookie].map(([k,v])=>`${k}=${v}`).join('; ');
+  const headers={token};
   if(useFormBody){headers['Content-Type']='application/x-www-form-urlencoded';}
   if(jsonBody) headers['Content-Type']='application/json';
-  const res=await fetch(u,{method,headers,body:jsonBody?JSON.stringify(params):useFormBody?form.toString():undefined});
-  for(const c of res.headers.getSetCookie?.() ?? []) { const [pair]=c.split(';'); const i=pair.indexOf('='); if(i>0) cookie.set(pair.slice(0,i),pair.slice(i+1)); }
+  const res=await fetchDs(u,{method,headers,body:jsonBody?JSON.stringify(params):useFormBody?form.toString():undefined});
   let data;
-  try { data=await res.json(); } catch { throw new Error(`${method} ${path} failed: HTTP ${res.status}, non-JSON response`); }
-  if(!res.ok || data.code!==0) {
-    const message=String(data.msg??data.message??'').replace(/https?:\/\/\S+/g,'[url]').replace(/(token|password|webhook|secret)\s*[:=]\s*[^,;\s]+/gi,'$1=[redacted]').slice(0,240);
-    throw new Error(`${method} ${path} failed: HTTP ${res.status}, DS code ${data.code}, ${message||'no message'}`);
+  try {
+    const body = await res.text();
+    data = JSON.parse(body, (key, value, context) => {
+      if (preserveTriggerCode && key === 'data' && Number.isInteger(value)) {
+        return context?.source ?? (Number.isSafeInteger(value) ? String(value) : null);
+      }
+      return value;
+    });
+  } catch { throw new Error(`${method} ${path} failed: HTTP ${res.status}, non-JSON response`); }
+  if(!res.ok || data?.code!==0) {
+    const businessCode = Number.isInteger(data?.code) ? data.code : 'unknown';
+    throw new Error(`${method} ${path} failed: HTTP ${res.status}, DS code ${businessCode}`);
   }
   return data.data;
 }
 async function requestPages(path, params) {
   const rows=[]; const seen=new Set();
+  let expectedTotal;
   for(let pageNo=1;pageNo<=1000;pageNo++) {
     const page=await request('GET',path,{...params,pageNo,pageSize:100});
     if(!Array.isArray(page?.totalList)) throw new Error('Unexpected paginated response');
+    if (Number.isInteger(page.total) && page.total >= 0) {
+      if (expectedTotal !== undefined && expectedTotal !== page.total) {
+        throw new Error('Pagination total changed; refusing incomplete result');
+      }
+      expectedTotal = page.total;
+    }
     const batch=page.totalList;
     if(batch.length) {
-      const key=JSON.stringify(batch.map(x=>x.id));
-      if(seen.has(key)) throw new Error('Repeated page; refusing incomplete result');
-      seen.add(key); rows.push(...batch);
+      for (const row of batch) {
+        const id = row?.id ?? row?.code;
+        if (id === undefined || id === null) throw new Error('Paginated row has no identity');
+        const key = String(id);
+        if (seen.has(key)) throw new Error('Repeated page or duplicate row; refusing incomplete result');
+        seen.add(key);
+      }
+      rows.push(...batch);
     }
-    if(Number.isFinite(page.total) && rows.length>=page.total) return {totalList:rows,total:rows.length};
+    if (expectedTotal !== undefined && rows.length > expectedTotal) {
+      throw new Error('Pagination returned more rows than total');
+    }
+    if(rows.length===expectedTotal) return {totalList:rows,total:rows.length};
     if(!batch.length) {
-      if(Number.isFinite(page.total) && rows.length<page.total) throw new Error('Pagination ended before total');
+      if(expectedTotal !== undefined) throw new Error('Pagination ended before total');
       return {totalList:rows,total:rows.length};
     }
   }
   throw new Error('Pagination limit reached; result incomplete');
 }
-spec=await (await fetch(base.replace(/\/$/,'')+'/v3/api-docs')).json();
+const openApi = await fetchDs(base.replace(/\/$/,'')+'/v3/api-docs',{headers:{token}});
+if (!openApi.ok) throw new Error(`OpenAPI request failed at ${base}: HTTP ${openApi.status}`);
+spec=await openApi.json();
 if(spec.info?.version!=='3.2.0') throw new Error(`Expected DS 3.2.0, got ${spec.info?.version}`);
-if(!token) {
-  assertOp('/login','post','login');
-  const login=spec.paths['/login'].post.parameters??[];
-  if(!login.some(p=>p.name==='userName') || !login.some(p=>p.name==='userPassword')) throw new Error('Unexpected login contract');
-  await request('POST','/login',{userName:user,userPassword:password});
-}
 const project=opts.project, code=opts.code;
+function requireCode(value, option) {
+  if (!/^[1-9]\d*$/.test(value ?? '')) throw new Error(`${option} requires a positive numeric code`);
+}
+if (command === 'upload-resource') {
+  await uploadResource(opts, {base, token, fetchDs, request, assertOp});
+  process.exit(0);
+}
+if (command === 'projects') {
+  assertOp('/projects', 'get', 'queryProjectListPaging');
+  const page = await requestPages('/projects', { searchVal: opts.search });
+  console.log(JSON.stringify(page.totalList.map(({code, name}) => ({code, name})), null, 2));
+  process.exit(0);
+}
+if (command === 'workflows') {
+  requireCode(project, '--project');
+  assertOp('/projects/{projectCode}/process-definition', 'get', 'queryProcessDefinitionListPaging');
+  const page = await requestPages(`/projects/${project}/process-definition`, { searchVal: opts.search });
+  console.log(JSON.stringify(page.totalList.map(({code, name, version, releaseState}) =>
+    ({code, name, version, releaseState})), null, 2));
+  process.exit(0);
+}
 if(!project||!code) throw new Error('--project and --code are required');
+requireCode(project, '--project');
+requireCode(code, '--code');
 const defPath='/projects/{projectCode}/process-definition/{code}';
 const instPath='/projects/{projectCode}/process-instances';
 const schedPath='/projects/{projectCode}/schedules';
@@ -76,12 +132,127 @@ assertOp(schedPath,'get','queryScheduleListPaging');
 const actualDef=`/projects/${project}/process-definition/${code}`;
 const actualInst=`/projects/${project}/process-instances`;
 const actualSched=`/projects/${project}/schedules`;
-if(command==='inspect') {
-  const detail=await request('GET',actualDef); const d=detail?.processDefinition??detail;
-  const [instances,schedules]=await Promise.all([
-    requestPages(actualInst,{processDefineCode:code,pageNo:1,pageSize:100}),
-    requestPages(actualSched,{processDefinitionCode:code,processDefinitionId:d?.id,pageNo:1,pageSize:100})
+const finishedStates = new Set(['SUCCESS', 'FAILURE', 'FAILED', 'STOP', 'STOPPED', 'CANCEL', 'CANCELED']);
+const isFinished = row => finishedStates.has(String(row.state).toUpperCase());
+
+async function readWorkflow() {
+  const detail = await request('GET', actualDef);
+  const definition = detail?.processDefinition ?? detail;
+  if (String(definition?.code) !== code || String(definition?.projectCode) !== project || !definition.id) {
+    throw new Error('Workflow identity does not match the requested project and code');
+  }
+  return {detail, definition};
+}
+
+async function readInstances(filters = {}) {
+  const page = await requestPages(actualInst, {processDefineCode: code, ...filters});
+  if (page.totalList.some(row => String(row.processDefinitionCode) !== code)) {
+    throw new Error('Instance list contains another workflow or lacks workflow identity');
+  }
+  return page;
+}
+
+async function readSchedules(workflow) {
+  const page = await requestPages(actualSched, {
+    processDefinitionCode: code, processDefinitionId: workflow.id,
+  });
+  if (page.totalList.some(row => String(row.processDefinitionCode) !== code)) {
+    throw new Error('Schedule list contains another workflow or lacks workflow identity');
+  }
+  return page.totalList;
+}
+
+async function requireIdle() {
+  const instances = await readInstances();
+  if (instances.totalList.some(row => !isFinished(row))) {
+    throw new Error('Active instances exist; refusing write');
+  }
+}
+
+async function readSchedule(workflow, id) {
+  const matches = (await readSchedules(workflow)).filter(row => String(row.id) === String(id));
+  if (matches.length !== 1) throw new Error('Schedule does not belong to the requested workflow');
+  return matches[0];
+}
+
+async function readInstance(id) {
+  requireCode(id, '--id');
+  assertOp('/projects/{projectCode}/process-instances/{id}', 'get', 'queryProcessInstanceById');
+  const row = await request('GET', '/projects/' + project + '/process-instances/' + id);
+  if (String(row?.id) !== id || String(row?.processDefinitionCode) !== code) {
+    throw new Error('Instance does not belong to the requested workflow');
+  }
+  return row;
+}
+
+async function readInstanceTasks(id) {
+  await readInstance(id);
+  assertOp('/projects/{projectCode}/process-instances/{id}/tasks', 'get', 'queryTaskListByProcessId');
+  const result = await request('GET', actualInst + '/' + id + '/tasks');
+  const rows = Array.isArray(result) ? result : result?.taskList;
+  if (!Array.isArray(rows)) throw new Error('Unexpected instance task list');
+  return rows;
+}
+
+async function readTrigger(triggerCode) {
+  requireId(triggerCode, '--trigger');
+  assertOp('/projects/{projectCode}/process-instances/trigger', 'get', 'queryProcessInstancesByTriggerCode');
+  const rows = await request('GET', actualInst + '/trigger', {triggerCode});
+  if (!Array.isArray(rows)) throw new Error('Unexpected trigger instance list');
+  const ids = new Set();
+  for (const row of rows) {
+    const id = requireId(String(row?.id ?? ''), 'instance response');
+    if (ids.has(id) || String(row.processDefinitionCode) !== code ||
+        (row.projectCode != null && String(row.projectCode) !== project)) {
+      throw new Error('Trigger returned duplicate or unrelated instances');
+    }
+    ids.add(id);
+  }
+  return rows;
+}
+
+if (command === 'wait-run') {
+  await waitRun(opts, {readInstance, readInstanceTasks, readTrigger, isFinished});
+} else if (['start', 'backfill', 'instance-action'].includes(command)) {
+  await runLifecycle(command, opts, {
+    project, code, readWorkflow, readInstances, readInstance, readTrigger, isFinished, request, assertOp,
+  });
+} else if (command === 'monitor') {
+  const {definition: workflow} = await readWorkflow();
+  const [instances, schedules] = await Promise.all([
+    readInstances({startDate: opts.from, endDate: opts.to}),
+    readSchedules(workflow),
   ]);
+  const rows = instances.totalList.map(({id, name, state, startTime, endTime}) =>
+    ({id, name, state, startTime, endTime}));
+  const plans = [];
+  for (const row of schedules) {
+    const {id, releaseState, crontab, timezoneId, startTime, endTime} = row;
+    const schedule = {crontab, timezoneId, startTime, endTime};
+    const plan = {id, releaseState, ...schedule, previewTimes: null};
+    if (opts['preview-next'] === 'true' && releaseState === 'ONLINE' && workflow.releaseState === 'ONLINE') {
+      if (!Object.values(schedule).every(value => typeof value === 'string' && value.trim())) {
+        throw new Error(`Schedule ${id} lacks cron, timezone, or validity dates`);
+      }
+      assertOp('/projects/{projectCode}/schedules/preview', 'post', 'previewSchedule');
+      const times = await request('POST', `/projects/${project}/schedules/preview`, {schedule: JSON.stringify(schedule)});
+      if (!Array.isArray(times) || times.some(time => typeof time !== 'string')) {
+        throw new Error('Unexpected schedule preview response');
+      }
+      plan.previewTimes = times;
+    }
+    plans.push(plan);
+  }
+  console.log(JSON.stringify({
+    workflow: {code: workflow.code, name: workflow.name, version: workflow.version, releaseState: workflow.releaseState},
+    active: rows.filter(row => !isFinished(row)),
+    history: rows.filter(isFinished),
+    schedules: plans,
+    window: {from: opts.from ?? null, to: opts.to ?? null},
+  }, null, 2));
+} else if(command==='inspect') {
+  const {detail, definition: d} = await readWorkflow();
+  const [instances,schedules] = await Promise.all([readInstances(), readSchedules(d)]);
   const rows=instances?.totalList??instances?.totalList?.totalList??[];
   const terminal=new Set(['SUCCESS','FAILURE','FAILED','STOP','STOPPED','CANCEL','CANCELED']);
   const active=rows.filter(x=>!terminal.has(String(x.state).toUpperCase()));
@@ -93,20 +264,23 @@ if(command==='inspect') {
   });
   const relationStats=detail.processTaskRelationList.map(r=>({preTaskCode:r.preTaskCode,preTaskVersion:r.preTaskVersion,postTaskCode:r.postTaskCode,postTaskVersion:r.postTaskVersion}));
   if(opts.diagnose) { console.error(JSON.stringify({processKeys:Object.keys(d),locationsType:typeof d.locations,locationsLength:String(d.locations??'').length,taskParamTypes:detail.taskDefinitionList.map(t=>[t.code,typeof t.taskParams]),taskCount:tasks.length,relationStats},null,2)); if(opts['diagnose-only']==='true') process.exit(0); }
-  console.log(JSON.stringify({definition:{code:d?.code,name:d?.name,releaseState:d?.releaseState,version:d?.version,id:d?.id,taskCount:tasks.length},tasks,activeInstances:active.map(x=>({id:x.id,state:x.state,startTime:x.startTime})),schedules:schedules?.totalList??[]},null,2));
+  console.log(JSON.stringify({definition:{code:d?.code,name:d?.name,releaseState:d?.releaseState,version:d?.version,id:d?.id,taskCount:tasks.length},tasks,activeInstances:active.map(x=>({id:x.id,state:x.state,startTime:x.startTime})),schedules},null,2));
 } else if(command==='inspect-instance') {
   let id=opts.id;
   if(!id && opts.name) {
     assertOp('/projects/{projectCode}/process-instances','get','queryProcessInstanceList');
-    const page=await requestPages(actualInst,{processDefineCode:code,searchVal:opts.name,pageNo:1,pageSize:100});
+    const page=await readInstances({searchVal:opts.name});
     const matches=(page?.totalList??[]).filter(x=>x.name===opts.name);
     if(matches.length!==1) throw new Error(`Expected one exact-name instance, found ${matches.length}`);
     id=String(matches[0].id);
   }
-  if(!id) throw new Error('--id or exact --name required');
+  requireCode(id, '--id or resolved instance');
   assertOp('/projects/{projectCode}/process-instances/{id}','get','queryProcessInstanceById');
   assertOp('/projects/{projectCode}/process-instances/{id}/tasks','get','queryTaskListByProcessId');
   const detail=await request('GET',`/projects/${project}/process-instances/${id}`);
+  if (String(detail?.id) !== id || String(detail?.processDefinitionCode) !== code) {
+    throw new Error('Instance does not belong to the requested workflow');
+  }
   const tasks=await request('GET',`/projects/${project}/process-instances/${id}/tasks`);
   const taskRows=Array.isArray(tasks)?tasks:tasks?.taskList??[];
   assertOp('/log/detail','get','queryLog_1');
@@ -123,25 +297,74 @@ if(command==='inspect') {
 } else if(command==='release') {
   const path='/projects/{projectCode}/process-definition/{code}/release'; assertOp(path,'post','releaseProcessDefinition');
   const state=opts.state??'ONLINE'; if(!['ONLINE','OFFLINE'].includes(state)) throw new Error('--state must be ONLINE or OFFLINE');
-  const detail=await request('GET',actualDef); const before=detail?.processDefinition??detail; if(before?.releaseState===state) {console.log(`Already ${state}`);process.exit(0);}
-  const name=opts.name??before.name; await request('POST',`/projects/${project}/process-definition/${code}/release`,{releaseState:state,name});
-  const afterDetail=await request('GET',actualDef); const after=afterDetail?.processDefinition??afterDetail; if(after?.releaseState!==state) throw new Error(`Release readback is ${after?.releaseState}`); console.log(JSON.stringify({code:after.code,name:after.name,releaseState:after.releaseState,version:after.version}));
+  const {definition: before} = await readWorkflow();
+  if (before.releaseState === state) {
+    console.log(JSON.stringify({code: before.code, releaseState: state, changed: false}));
+    process.exit(0);
+  }
+  await requireIdle();
+  const scheduleBaseline = await readSchedules(before);
+  const name = opts.name ?? before.name;
+  await request('POST', `/projects/${project}/process-definition/${code}/release`, {releaseState: state, name});
+  const {definition: after} = await readWorkflow();
+  if (after.releaseState !== state) throw new Error(`Release readback is ${after.releaseState}`);
+  const schedules = await readSchedules(after);
+  console.log(JSON.stringify({code: after.code, name: after.name, releaseState: state, version: after.version, scheduleBaseline, schedules}));
 } else if(command==='create-schedule') {
   const path='/projects/{projectCode}/schedules'; assertOp(path,'post','createSchedule_1');
-  const s=JSON.parse(opts.schedule); if(s.processDefinitionCode!==Number(code)||s.timezoneId!=='Asia/Shanghai'||s.crontab!=='0 0 16 * * ? *') throw new Error('Schedule must target this workflow at 16:00 Asia/Shanghai');
-  const created=await request('POST',`/projects/${project}/schedules`,{processDefinitionCode:code,schedule:JSON.stringify(s),warningType:opts['warning-type']??'NONE',warningGroupId:opts['warning-group-id'],failureStrategy:opts['failure-strategy']??'END',workerGroup:opts['worker-group'],tenantCode:opts.tenant});
-  console.log(JSON.stringify(created));
-} else if(command==='online-schedule') {
-  const path='/projects/{projectCode}/schedules/{id}/online'; assertOp(path,'post','publishScheduleOnline');
-  const schedule=await request('POST',`/projects/${project}/schedules/${opts.id}/online`); console.log(JSON.stringify(schedule));
-} else if(command==='offline-schedule') {
-  const path='/projects/{projectCode}/schedules/{id}/offline'; assertOp(path,'post','offlineSchedule');
-  const schedule=await request('POST',`/projects/${project}/schedules/${opts.id}/offline`); console.log(JSON.stringify(schedule));
+  const s=JSON.parse(opts.schedule);
+  if (String(s?.processDefinitionCode) !== code || (s.releaseState && s.releaseState !== 'OFFLINE')) {
+    throw new Error('Schedule must target this workflow and be created OFFLINE');
+  }
+  for (const field of ['crontab', 'timezoneId', 'startTime', 'endTime']) {
+    if (typeof s[field] !== 'string' || !s[field].trim()) throw new Error(`Missing schedule field: ${field}`);
+  }
+  new Intl.DateTimeFormat('en', {timeZone: s.timezoneId});
+  const datePattern = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+  if (!datePattern.test(s.startTime) || !datePattern.test(s.endTime) || s.startTime >= s.endTime) {
+    throw new Error('Schedule requires an ordered validity window in yyyy-MM-dd HH:mm:ss format');
+  }
+  const {definition: workflow} = await readWorkflow();
+  await requireIdle();
+  const sameSchedule = row =>
+    row.crontab === s.crontab && row.timezoneId === s.timezoneId &&
+    row.startTime === s.startTime && row.endTime === s.endTime;
+  if ((await readSchedules(workflow)).some(sameSchedule)) {
+    throw new Error('Identical schedule already exists for this workflow');
+  }
+  const created = await request('POST', `/projects/${project}/schedules`, {
+    processDefinitionCode: code, schedule: JSON.stringify({...s, releaseState: 'OFFLINE'}),
+    warningType: opts['warning-type'] ?? 'NONE', warningGroupId: opts['warning-group-id'],
+    failureStrategy: opts['failure-strategy'] ?? 'END', workerGroup: opts['worker-group'], tenantCode: opts.tenant,
+  });
+  const id = created?.id ?? created?.schedule?.id;
+  if (!id) throw new Error('Schedule creation was accepted without an ID; inspect before retrying');
+  const after = await readSchedule(workflow, id);
+  if (after.releaseState !== 'OFFLINE' || !sameSchedule(after)) throw new Error('Created schedule readback mismatch');
+  console.log(JSON.stringify(after));
+} else if (command === 'online-schedule' || command === 'offline-schedule') {
+  const online = command === 'online-schedule';
+  const action = online ? 'online' : 'offline';
+  const target = online ? 'ONLINE' : 'OFFLINE';
+  assertOp(`/projects/{projectCode}/schedules/{id}/${action}`, 'post', online ? 'publishScheduleOnline' : 'offlineSchedule');
+  requireCode(opts.id, '--id');
+  const {definition: workflow} = await readWorkflow();
+  const before = await readSchedule(workflow, opts.id);
+  if (before.releaseState === target) {
+    console.log(JSON.stringify({id: before.id, releaseState: target, changed: false}));
+    process.exit(0);
+  }
+  if (online && workflow.releaseState !== 'ONLINE') throw new Error('Workflow must be ONLINE before enabling its schedule');
+  await requireIdle();
+  await request('POST', `/projects/${project}/schedules/${opts.id}/${action}`);
+  const after = await readSchedule(workflow, opts.id);
+  if (after.releaseState !== target) throw new Error('Schedule state readback mismatch');
+  console.log(JSON.stringify(after));
 } else if(command==='update-workflow-info') {
-  const detail=await request('GET',actualDef); const p=detail?.processDefinition;
+  const {detail, definition: p} = await readWorkflow();
   if(!p||p.releaseState!=='OFFLINE') throw new Error('Target workflow must be OFFLINE');
   if(opts.description===undefined||typeof opts.description!=='string') throw new Error('--description string is required');
-  const instances=await requestPages(actualInst,{processDefineCode:code,pageNo:1,pageSize:100});
+  const instances=await readInstances();
   const terminal=new Set(['SUCCESS','FAILURE','FAILED','STOP','STOPPED','CANCEL','CANCELED']);
   if((instances?.totalList??[]).some(x=>!terminal.has(String(x.state).toUpperCase()))) throw new Error('Active instances exist; refusing update');
   const payload={name:p.name,description:opts.description,releaseState:'OFFLINE',globalParams:typeof p.globalParams==='string'?p.globalParams:JSON.stringify(p.globalParams??[]),warningGroupId:p.warningGroupId??undefined,timeout:p.timeout??0,executionType:p.executionType??'PARALLEL',location:typeof p.locations==='string'?p.locations:JSON.stringify(p.locations??[])};
@@ -167,9 +390,9 @@ if(command==='inspect') {
   // containing workflow/relation versions. Use it for one uniquely referenced
   // SQL or SHELL task when updateProcessDefinition cannot persist the full DAG.
   const taskCode=opts['task-code']; if(!/^\d+$/.test(String(taskCode??''))) throw new Error('--task-code is required');
-  const detail=await request('GET',actualDef); const p=detail?.processDefinition;
+  const {detail, definition: p} = await readWorkflow();
   if(!p||p.releaseState!=='OFFLINE') throw new Error('Target workflow must be OFFLINE before task update');
-  const inst=await requestPages(actualInst,{processDefineCode:code,pageNo:1,pageSize:100});
+  const inst=await readInstances();
   const terminal=new Set(['SUCCESS','FAILURE','FAILED','STOP','STOPPED','CANCEL','CANCELED']);
   if((inst?.totalList??[]).some(x=>!terminal.has(String(x.state).toUpperCase()))) throw new Error('Active instances exist; refusing task update');
   const selected=detail.taskDefinitionList.find(t=>String(t.code)===String(taskCode));
@@ -224,10 +447,10 @@ if(command==='inspect') {
   console.log(JSON.stringify({result,diff,task:{code:tr.code,version:tr.version,parametersVerified:true},workflow:{code:wr.code,version:wr.version,releaseState:wr.releaseState}},null,2));
 } else if(command==='update-definition') {
   const path='/projects/{projectCode}/process-definition/{code}'; assertOp(path,'put','updateProcessDefinition');
-  const detail=await request('GET',actualDef); const p=detail?.processDefinition;
+  const {detail, definition: p} = await readWorkflow();
   if(!p || !Array.isArray(detail.taskDefinitionList) || !Array.isArray(detail.processTaskRelationList)) throw new Error('Definition payload is incomplete; refusing update');
   if(p.releaseState!=='OFFLINE') throw new Error('Definition must be OFFLINE before update; offline it, retain the schedule baseline, then restore both states after readback.');
-  const inst=await requestPages(actualInst,{processDefineCode:code,pageNo:1,pageSize:100});
+  const inst=await readInstances();
   const rows=inst?.totalList??[]; const terminal=new Set(['SUCCESS','FAILURE','FAILED','STOP','STOPPED','CANCEL','CANCELED']);
   if(rows.some(x=>!terminal.has(String(x.state).toUpperCase()))) throw new Error('Active instances exist; refusing update');
   const globals=typeof p.globalParams==='string'?JSON.parse(p.globalParams):(p.globalParams??[]);

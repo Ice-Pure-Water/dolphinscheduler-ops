@@ -1,15 +1,27 @@
-# DS 3.2.0 工作流发布与定时 CLI
+# DolphinScheduler 3.2.0 CLI
 
-凭据必须由环境安全注入：优先 `DS_URL` + `DS_TOKEN`（请求头 `token`，跳过 `/login`）；兼容方式为 `DS_URL` + `DS_USER` + `DS_PASSWORD`。使用密码登录可能使 DS 服务端已有的同账号网页会话失效；避免用个人网页账号运行 CLI。脚本会重新读取 `/v3/api-docs`，只在版本为 3.2.0 且 operationId 匹配时工作。不得把凭据写进命令行、文件或日志。Token 需由有权限的管理员/用户预先在 DS Token 管理中安全创建，不由脚本自动生成或撤销。
+日常 API 使用 `DS_URL` + `DS_TOKEN`，通过 `token` 请求头认证；包装器从仓库外的本机初始化配置取得 `DS_URL`、`DS_DEFAULT_UPLOAD_DIR`，并从 macOS Keychain 注入 Token。首次签发按 [SKILL.md](../SKILL.md) 在终端交互完成。直接运行底层 CLI 时，须由受控进程注入环境变量，不能将凭据写入命令行、文件或日志。脚本重新读取 `/v3/api-docs`，只在版本为 3.2.0 且 operationId 匹配时工作。
+
+## 项目、工作流与任务监控
 
 ```bash
-node scripts/ds_ops.mjs inspect --project PROJECT_CODE --code WORKFLOW_CODE
-node scripts/ds_ops.mjs release --project PROJECT_CODE --code WORKFLOW_CODE
-node scripts/ds_ops.mjs create-schedule --project PROJECT_CODE --code WORKFLOW_CODE --schedule '{"processDefinitionCode":WORKFLOW_CODE,"crontab":"0 0 16 * * ? *","startTime":"2026-10-28 16:00:00","endTime":"2099-12-31 23:59:59","timezoneId":"Asia/Shanghai","releaseState":"OFFLINE"}'
-node scripts/ds_ops.mjs online-schedule --project PROJECT_CODE --code WORKFLOW_CODE --id SCHEDULE_ID
+python3 scripts/run_with_keychain_token.py ds-ops projects --search PROJECT_NAME
+python3 scripts/run_with_keychain_token.py ds-ops workflows --project PROJECT_CODE
+python3 scripts/run_with_keychain_token.py ds-ops monitor --project PROJECT_CODE --code WORKFLOW_CODE --from '2035-01-01 00:00:00' --to '2035-01-31 23:59:59' --preview-next true
 ```
 
-流程：先 `inspect` 确认定义、零活动实例、无重复调度并记录版本；`release` 只将目标定义置为 ONLINE；随后创建 OFFLINE schedule，确认返回唯一 schedule id 和所需 Cron/时区后才上线；最后再次查询 schedule 列表核验 ONLINE、Cron、时区和工作流引用。任何 API 或版本/身份校验失败即停止。脚本不启动工作流实例，不验证业务结果。
+搜索结果可能包含重名或部分匹配，后续操作前用唯一项目和工作流代码定位目标。`monitor` 分别输出活动实例、已结束实例与调度。日期窗口按 DS 实例 API 解释，并约束两类实例。省略日期窗口可检查窗口之外仍未结束的实例。只有工作流和定时均为 ONLINE 时，才可用 `--preview-next true` 让 DS 计算接下来的触发时刻。预览使用无状态变更的 POST 接口，结果可能为空，也可能受引擎可用性和定时状态变化影响。[DS 3.2.0 调度控制器](https://github.com/apache/dolphinscheduler/blob/3.2.0/dolphinscheduler-api/src/main/java/org/apache/dolphinscheduler/api/controller/SchedulerController.java)
+
+## 发布和定时
+
+```bash
+python3 scripts/run_with_keychain_token.py ds-ops inspect --project PROJECT_CODE --code WORKFLOW_CODE
+python3 scripts/run_with_keychain_token.py ds-ops release --project PROJECT_CODE --code WORKFLOW_CODE
+python3 scripts/run_with_keychain_token.py ds-ops create-schedule --project PROJECT_CODE --code WORKFLOW_CODE --schedule '{"processDefinitionCode":WORKFLOW_CODE,"crontab":"0 0 16 * * ? *","startTime":"2035-01-01 00:00:00","endTime":"2099-12-31 23:59:59","timezoneId":"Asia/Shanghai","releaseState":"OFFLINE"}'
+python3 scripts/run_with_keychain_token.py ds-ops online-schedule --project PROJECT_CODE --code WORKFLOW_CODE --id SCHEDULE_ID
+```
+
+先 `inspect` 确认定义、实例和调度基线，再执行获授权的变更。`release` 在状态变化前检查目标和活动实例，写后回读定义和调度。`create-schedule` 拒绝重复配置并回读 OFFLINE 状态、Cron、时区和有效期。上下线定时前，CLI 核对调度 ID 的工作流归属并检查活动实例，写后回读目标状态。需要验证工作流运行和业务结果时，另行查询实际实例、任务和结果数据。
 
 ## 其他已有命令与限制
 
