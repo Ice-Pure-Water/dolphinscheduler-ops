@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://data-dev-governance.local/contracts/task-definition.schema.json",
+  "title": "TaskDefinition",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "projectId", "status", "revision", "isDemo", "description", "nodes", "edges"],
+  "properties": {
+    "id": { "type": "string" },
+    "name": { "type": "string" },
+    "projectId": { "type": "string" },
+    "status": { "type": "string" },
+    "revision": { "type": "string" },
+    "isDemo": { "type": "boolean" },
+    "description": { "type": "string" },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "type", "position", "data"],
+        "properties": {
+          "id": { "type": "string" },
+          "type": { "type": "string" },
+          "position": {
+            "type": "object",
+            "required": ["x", "y"],
+            "properties": { "x": { "type": "number" }, "y": { "type": "number" } }
+          },
+          "data": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["label", "unitId", "version", "detail", "inputs", "outputs", "executor"],
+            "properties": {
+              "label": { "type": "string" },
+              "unitId": { "type": "string" },
+              "version": { "type": "string" },
+              "detail": { "type": "string" },
+              "inputs": { "type": "array", "items": { "type": "string" } },
+              "outputs": { "type": "array", "items": { "type": "string" } },
+              "executor": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "source", "target"],
+        "properties": {
+          "id": { "type": "string" },
+          "source": { "type": "string" },
+          "target": { "type": "string" },
+          "label": { "type": ["string", "null"] }
+        }
+      }
+    }
+  }
+}

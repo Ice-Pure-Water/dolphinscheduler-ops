@@ -8,6 +8,12 @@
 
 本 Skill 对应 DolphinScheduler 3.2.0。对生产写操作，必须先明确授权目标和范围，再查询当前状态、保存可回退基线、预览请求、执行并复查。加载 skill 不代表对发布、运行、重跑、删除等操作的授权。
 
+## 与 Agent 工作台协作
+
+本仓库的 `platform/` 是可选的 DS Agent 工作台和 MCP 服务。需要 Agent 使用具名只读 DS 工具时，先检查 [`platform/README.md`](../platform/README.md) 和 [Skill 集成约定](../platform/specs/003-agent-ds-orchestration/skill-integration.md)，再确认平台服务端的 DS 地址、Access Token 和项目白名单来自受保护配置。平台 MCP 可查询能力、工作流摘要、实例/任务状态、计划配置和脱敏日志，也可生成定义变更预览；预览不代表执行。
+
+本机 Skill 的 Keychain Token 与平台服务端凭据是两套独立配置。不要把 Token 作为模型输入或 MCP 参数。定义发布、调度变更、运行控制、重跑、补数与修复，仍须通过本 Skill 的操作门禁及目标 DS API 回读；平台未实现的工具不应假定可用。真实 DS 权限需在目标环境单独验证，fake DS 回归不能替代真实验收。
+
 ## 安装
 
 把本仓库根目录复制到 Codex 的用户 skills 目录：

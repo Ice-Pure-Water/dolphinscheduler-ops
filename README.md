@@ -2,6 +2,8 @@
 
 本仓库发布 `dolphinscheduler-ops` skill，通过交互式 CLI 初始化 DS Access Token 并安全写入本机 Keychain；初始化取得的服务地址和资源默认上传目录保存在仓库外的本机配置中，并由包装器注入环境变量。日常 API 只用 `token` 请求头。Skill 覆盖查询诊断、变更预览、受控写入和写后验收；本地 CLI 面向 DS 3.2.0，所有连接和写能力仍以目标服务 `/v3/api-docs` 为准。
 
+本仓库还包含 [`platform/`](platform/)，用于构建基于 DolphinScheduler 原生能力的 Agent 任务管理平台。Skill 是可复用的 DS 操作能力层；平台提供本地 API、Agent 作业状态和工作台入口。平台不会替代 DS 的 DAG、调度或运行记录页面。
+
 skill 的执行规则以 [`SKILL.md`](SKILL.md) 为准；安装步骤见[使用指南](docs/usage.md)，发布步骤见[维护说明](docs/maintenance.md)。
 
 ## 快速使用
@@ -46,5 +48,6 @@ Skill 自带 REST API 客户端与终端初始化脚本。日常调用由本机�
 - [`agents/openai.yaml`](agents/openai.yaml)：助手界面元数据。
 - [`docs/usage.md`](docs/usage.md)：安装、调用和脚本使用细节。
 - [`docs/maintenance.md`](docs/maintenance.md)：校验、主题分支和 PR 发布流程。
+- [`platform/README.md`](platform/README.md)：平台架构、开发启动和验证命令。
 
 本仓库当前公开。部分参考内容源于私有部署环境；提交公开反馈或修复前，请去除凭据、Webhook、内网地址、实例标识和未脱敏运行证据。

@@ -1,0 +1,117 @@
+"""Default-deny policy checks for future DolphinScheduler mutations."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+
+
+_HIGH_IMPACT = {
+    "definition.update", "definition.release", "schedule.update", "schedule.online",
+    "schedule.offline", "workflow.start", "workflow.backfill", "instance.stop",
+    "instance.pause", "instance.resume", "instance.rerun", "resource.write", "resource.delete",
+}
+_NEVER_ENABLED = {"task.force_success", "task.skip", "raw_http"}
+
+
+@dataclass(frozen=True)
+class PolicyDecision:
+    outcome: str
+    action: str
+    risk: str
+    reason: str
+    requires_approval: bool
+
+
+@dataclass(frozen=True)
+class PolicySettings:
+    write_enabled: bool
+    allowed_projects: frozenset[str]
+    allowed_workflows: frozenset[str]
+    allowed_actions: frozenset[str]
+    production_projects: frozenset[str]
+    approval_required: bool = True
+    hourly_action_limit: int = 20
+    production_hourly_limit: int = 5
+
+    @classmethod
+    def from_environment(cls) -> "PolicySettings":
+        def csv(name: str) -> frozenset[str]:
+            return frozenset(value.strip() for value in os.getenv(name, "").split(",") if value.strip())
+
+        return cls(
+            write_enabled=os.getenv("DS_WRITE_ENABLED", "false").lower() == "true",
+            allowed_projects=csv("DS_ALLOWED_PROJECT_CODES"),
+            allowed_workflows=csv("DS_ALLOWED_WORKFLOW_CODES"),
+            allowed_actions=csv("DS_ALLOWED_WRITE_ACTIONS"),
+            production_projects=csv("DS_PRODUCTION_PROJECT_CODES"),
+            approval_required=os.getenv("DS_APPROVAL_REQUIRED", "true").lower() != "false",
+            hourly_action_limit=_positive_int("DS_HOURLY_ACTION_LIMIT", 20),
+            production_hourly_limit=_positive_int("DS_PRODUCTION_HOURLY_ACTION_LIMIT", 5),
+        )
+
+
+class PolicyService:
+    def __init__(self, settings: PolicySettings):
+        self.settings = settings
+
+    def evaluate(
+        self,
+        *,
+        action: str,
+        project_code: str,
+        workflow_code: str,
+        operation_id: str,
+        operation_reviewed: bool,
+        approval_id: str | None = None,
+        approval_change_digest: str | None = None,
+        proposed_change_digest: str | None = None,
+        baseline_present: bool = False,
+        no_active_instances: bool = False,
+        idempotency_key: str | None = None,
+        recent_action_count: int = 0,
+        cooldown_elapsed: bool = True,
+    ) -> PolicyDecision:
+        risk = "high" if action in _HIGH_IMPACT else "unknown"
+
+        def deny(reason: str) -> PolicyDecision:
+            return PolicyDecision("denied", action, risk, reason, False)
+
+        if action in _NEVER_ENABLED:
+            return deny("该动作不通过 Agent 写工具执行")
+        if action not in _HIGH_IMPACT:
+            return deny("动作类型未受支持或未完成风险分级")
+        if not self.settings.write_enabled:
+            return deny("DS 写操作总开关关闭")
+        if not operation_reviewed or not operation_id:
+            return deny("目标 API operation 未经过版本契约与副作用审核")
+        if action not in self.settings.allowed_actions:
+            return deny("动作未列入服务端 allowlist")
+        if project_code not in self.settings.allowed_projects:
+            return deny("项目不在服务端 allowlist")
+        if not self.settings.allowed_workflows or workflow_code not in self.settings.allowed_workflows:
+            return deny("工作流不在服务端 allowlist")
+        if not baseline_present:
+            return deny("缺少已回读的变更基线")
+        if not idempotency_key or len(idempotency_key) < 16:
+            return deny("缺少有效幂等键")
+        limit = self.settings.production_hourly_limit if project_code in self.settings.production_projects else self.settings.hourly_action_limit
+        if recent_action_count >= limit:
+            return deny("超过每小时动作额度")
+        if not cooldown_elapsed:
+            return deny("操作冷却时间尚未结束")
+        if action in {"definition.update", "definition.release", "schedule.update", "schedule.online", "schedule.offline"} and not no_active_instances:
+            return deny("未证明没有冲突的活动实例")
+        in_production = project_code in self.settings.production_projects
+        requires_approval = self.settings.approval_required or in_production
+        if requires_approval and (not approval_id or not approval_change_digest or approval_change_digest != proposed_change_digest):
+            return PolicyDecision("approval_required", action, risk, "需要针对当前变更摘要的有效审批", True)
+        return PolicyDecision("allowed", action, risk, "策略门禁通过；仍需执行层完成回读与终态验收", requires_approval)
+
+
+def _positive_int(name: str, default: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+    return value if value > 0 else default
