@@ -46,6 +46,8 @@ uv run --project apps/api pytest apps/api/tests -q
 - [脱敏 DS 3.2.0 OpenAPI 合约摘录](apps/api/tests/fixtures/ds-3.2.0-openapi-contract.json)记录当前实例已观察到的六个只读操作；工作流权限和任务插件覆盖仍需按具体部署验证。
 - [Skill 集成约定](specs/003-agent-ds-orchestration/skill-integration.md)说明工具用法、分页和日志边界。
 - fake DS 只用于隔离测试；目标 DS 版本、API 权限及插件类型必须现场验证。
+- Agent 对话首个可用适配器为 Pi CLI JSONL RPC，禁用内置工具、MCP、扩展、skills、上下文文件和会话持久化；聊天记录仅保留在浏览器组件内存，不写入平台数据库。Codex、Claude 当前只做版本发现，安全适配完成前不可对话。
+- `/api/v1/agents/chat` 是本机开发接口：API 只能绑定 loopback，且检查 loopback 客户端与 `AGENT_CHAT_ALLOWED_ORIGINS`。这不是生产身份认证；远程部署前必须接入真实认证/授权和 CSRF 防护。CLI 默认只继承最小环境；只有明确列在 `AGENT_CLI_ENV_ALLOWLIST` 的变量才会传入子进程。
 
 ## 设计资料
 

@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 from typing import Any
 import logging
+import os
 import re
 from pathlib import Path
 
@@ -184,7 +185,7 @@ async def lifespan(_app):
 
 
 app = FastAPI(title="织流数据开发平台 API", version="0.2.0", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"], allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=[origin.strip() for origin in os.getenv("AGENT_CHAT_ALLOWED_ORIGINS", "http://127.0.0.1:5173,http://localhost:5173").split(",") if origin.strip()], allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"], allow_headers=["*"])
 app.include_router(agents_router)
 app.include_router(ds_router)
 

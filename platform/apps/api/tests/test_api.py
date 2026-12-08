@@ -267,7 +267,8 @@ def test_agent_provider_discovery_reports_installed_and_missing_clis(client, mon
     assert items["pi"]["status"] == "installed_unverified"
     assert items["pi"]["version"] == "pi 1.8.0"
     assert items["pi"]["authentication"] == "not_checked"
-    assert items["pi"]["canChat"] is False
+    assert items["pi"]["canChat"] is True
+    assert items["codex"]["canChat"] is False
     assert "executablePath" not in items["pi"]
     assert items["codex"]["status"] == "not_installed"
     assert items["claude"]["authentication"] == "not_checked"

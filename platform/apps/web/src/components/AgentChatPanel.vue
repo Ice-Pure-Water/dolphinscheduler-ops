@@ -24,6 +24,8 @@ interface AgentJob {
   createdAt: string
 }
 
+interface ChatMessage { role: 'user' | 'assistant'; content: string }
+
 const providers = ref<Provider[]>([])
 const selectedId = ref('')
 const loading = ref(false)
@@ -34,6 +36,10 @@ const dsStatus = ref<{ status: string; version: string | null; message: string |
 const jobs = ref<AgentJob[]>([])
 const jobsLoading = ref(false)
 const jobsError = ref('')
+const messages = ref<ChatMessage[]>([])
+const draft = ref('')
+const sending = ref(false)
+const chatError = ref('')
 const selected = computed(() => providers.value.find(provider => provider.id === selectedId.value) ?? null)
 
 function statusText(provider: Provider) {
@@ -91,6 +97,29 @@ function jobStatusText(status: string) {
   return ({ queued: '排队中', planning: '处理中', approval_required: '等待审批', executing: '执行中', succeeded: '已完成', failed: '失败', reconcile_required: '待核对', cancelled: '已取消' } as Record<string, string>)[status] ?? `未知状态：${status}`
 }
 
+async function sendMessage() {
+  const content = draft.value.trim()
+  if (!content || !selected.value?.canChat || sending.value) return
+  messages.value.push({ role: 'user', content })
+  draft.value = ''
+  chatError.value = ''
+  sending.value = true
+  try {
+    const response = await fetch('/api/v1/agents/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider_id: selectedId.value, messages: messages.value.slice(-40) }),
+    })
+    const payload = await response.json()
+    if (!response.ok) throw new Error(payload.detail?.message ?? `API 返回 ${response.status}`)
+    messages.value.push({ role: 'assistant', content: payload.response })
+  } catch (cause) {
+    chatError.value = cause instanceof Error ? cause.message : 'Agent CLI 请求失败'
+  } finally {
+    sending.value = false
+  }
+}
+
 function dsStatusText(status: string) {
   if (status === 'openapi_reachable' && dsStatus.value?.projectScopeConfigured === false) return 'OpenAPI 可读 · 项目白名单缺失'
   return ({ openapi_reachable: 'OpenAPI 可读', not_configured: '未配置', error: '连接失败' } as Record<string, string>)[status] ?? '状态未知'
@@ -105,7 +134,7 @@ onMounted(() => { void loadProviders(); void loadDsStatus(); void loadJobs() })
       <div>
         <p class="agent-eyebrow">AI 协作</p>
         <h2 id="agent-chat-title">Agent 对话</h2>
-        <p>选择本机 CLI，并通过只读 MCP 查询 DolphinScheduler；DS 的任务操作仍在原生页面完成。</p>
+        <p>选择本机 CLI 进行对话。当前对话不连接终端或 DS MCP；DS 查询由独立 MCP 客户端承担，生命周期操作由 DolphinScheduler 原生界面承接。</p>
       </div>
       <button type="button" class="refresh-providers" :disabled="loading" @click="loadProviders">
         {{ loading ? '检查中…' : '刷新 CLI 状态' }}
@@ -158,19 +187,28 @@ onMounted(() => { void loadProviders(); void loadDsStatus(); void loadJobs() })
           <div><dt>认证</dt><dd>未检查</dd></div>
           <div><dt>协议</dt><dd>{{ selected.protocol }}</dd></div>
         </dl>
-        <p v-if="selected && !selected.installed" class="provider-hint">安装 {{ selected.name }} 后可重新检查。</p>
+        <p v-if="selected && selected.installed && !selected.canChat" class="provider-hint">{{ selected.name }} 已安装；该 CLI 的安全聊天适配器尚未就绪。</p>
+        <p v-else-if="selected && !selected.installed" class="provider-hint">安装 {{ selected.name }} 后可重新检查。</p>
       </aside>
 
       <div class="agent-conversation">
-        <div class="conversation-state" role="status" aria-live="polite">
+        <div v-if="!messages.length" class="conversation-state" role="status" aria-live="polite">
           <span class="conversation-mark" aria-hidden="true">✳</span>
           <strong>{{ selected?.installed ? `${selected.name} 已检测到` : '选择一个已安装的 Agent' }}</strong>
-          <p>{{ selected?.installed ? '本机执行器已发现。登录状态和聊天通道尚未验证，完成安全接入前不会启动 CLI。' : '可扩展接入 Pi CLI、Codex CLI、Claude CLI 及其他 provider。' }}</p>
+          <p>{{ selected?.canChat ? '使用本机 CLI 配置的登录或 API Key。对话不写入平台数据库；本阶段不会执行终端工具或调用 DS 工具。' : selected?.installed ? '此 CLI 已检测到，但安全隔离适配器尚未通过验证，暂不可对话。' : '安装并完成安全适配的 Agent CLI 后，可通过本机认证开始对话。' }}</p>
         </div>
-        <form class="agent-composer" @submit.prevent>
+        <div v-else class="conversation-transcript" aria-live="polite" aria-relevant="additions text">
+          <article v-for="(message, index) in messages" :key="index" class="chat-message" :class="message.role">
+            <span>{{ message.role === 'user' ? '你' : selected?.name ?? 'Agent' }}</span>
+            <p>{{ message.content }}</p>
+          </article>
+          <p v-if="sending" class="chat-thinking" role="status">{{ selected?.name }} 正在回复…</p>
+        </div>
+        <p v-if="chatError" class="chat-error" role="alert">{{ chatError }}</p>
+        <form class="agent-composer" @submit.prevent="sendMessage">
           <label class="sr-only" for="agent-message">发送给 Agent 的消息</label>
-          <textarea id="agent-message" disabled rows="2" placeholder="Agent 对话接入完成后可在这里提问…"></textarea>
-          <button type="submit" disabled aria-label="发送消息">发送</button>
+          <textarea id="agent-message" v-model="draft" :disabled="!selected?.canChat || sending" rows="2" placeholder="输入消息，Ctrl/⌘ + Enter 发送…" @keydown.ctrl.enter.prevent="sendMessage" @keydown.meta.enter.prevent="sendMessage"></textarea>
+          <button type="submit" :disabled="!selected?.canChat || sending || !draft.trim()" aria-label="发送消息">{{ sending ? '等待…' : '发送' }}</button>
         </form>
       </div>
     </div>
@@ -220,6 +258,12 @@ onMounted(() => { void loadProviders(); void loadDsStatus(); void loadJobs() })
 .conversation-mark { width: 32px; height: 32px; margin-bottom: 9px; display: grid; place-items: center; border-radius: 9px; background: #e7f2ed; color: #167765; font-size: 16px; }
 .conversation-state strong { color: #273b34; font-size: 14px; }
 .conversation-state p { max-width: 58ch; margin: 6px 0 0; color: #7a8882; font-size: 12px; line-height: 1.5; }
+.conversation-transcript { min-height: 182px; max-height: 420px; flex: 1; overflow-y: auto; padding: 2px 2px 12px; display: flex; flex-direction: column; gap: 12px; }
+.chat-message { max-width: min(84%, 760px); padding: 10px 13px; border: 1px solid #e5ece8; border-radius: 10px; background: #fafcfb; }
+.chat-message.user { align-self: flex-end; border-color: #d3e8de; background: #edf6f1; }
+.chat-message>span { color: #658076; font-size: 10px; font-weight: 650; }
+.chat-message p { margin: 5px 0 0; color: #30443c; font-size: 13px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-thinking { margin: 0; color: #71817b; font-size: 12px; }.chat-error { margin: 8px 0; color: #a6473e; font-size: 12px; }
 .agent-composer { display: flex; align-items: flex-end; gap: 10px; padding: 8px; border: 1px solid #e1e9e5; border-radius: 9px; background: #fafcfb; }
 .agent-composer textarea { min-width: 0; flex: 1; resize: vertical; padding: 7px; border: 0; outline: none; background: transparent; color: #53645d; font: inherit; font-size: 13px; }
 .agent-composer button { min-height: 34px; padding: 0 12px; border: 0; border-radius: 6px; background: #167765; color: #fff; font-size: 12px; font-weight: 650; }

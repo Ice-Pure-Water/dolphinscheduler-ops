@@ -8,6 +8,7 @@ import subprocess
 from dataclasses import dataclass
 
 from fastapi import APIRouter
+from app.agent_chat import router as chat_router
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ PROVIDERS = (
 )
 
 router = APIRouter(prefix="/api/v1/agents", tags=["agents"])
+router.include_router(chat_router)
 
 
 def _version(executable: str, path: str) -> str | None:
@@ -67,7 +69,8 @@ def list_agent_providers():
                 "version": version,
                 "status": "installed_unverified" if installed else "not_installed",
                 "authentication": "not_checked",
-                "canChat": False,
+                # Only Pi currently has a bounded, tool-disabled RPC adapter.
+                "canChat": installed and provider.id == "pi",
                 "protocol": provider.protocol,
             }
         )
