@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import http.cookiejar
 import json
 import os
 import re
@@ -12,7 +11,10 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from graphlib import CycleError, TopologicalSorter
 from typing import Any
+
+from ds_transport import opener, validate_endpoint
 
 SAFE_GET = {
     "/v3/api-docs": None,
@@ -24,21 +26,14 @@ SAFE_GET = {
 
 
 class ReadOnlyClient:
-    def __init__(self, url: str, user: str, password: str) -> None:
-        parsed = urllib.parse.urlsplit(url)
-        if (
-            parsed.scheme not in ("http", "https")
-            or not parsed.netloc
-            or parsed.username
-            or parsed.password
-            or parsed.query
-            or parsed.fragment
-        ):
-            raise ValueError("--url 必须是无凭据的 HTTP(S) DS 根地址")
-        self.base = url.rstrip("/")
-        self.opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
-        )
+    def __init__(self, url: str, token: str) -> None:
+        base = validate_endpoint(url)
+        if not token:
+            raise ValueError("必须通过 DS_TOKEN 提供 DolphinScheduler Access Token")
+        self.configured_url = url
+        self.base = base
+        self.opener = opener()
+        self.token = token
         self.spec = self._request("GET", "/v3/api-docs")
         if self.spec.get("info", {}).get("version") != "3.2.0":
             raise ValueError("目标 OpenAPI 不是已核验的 DS 3.2.0，停止检查")
@@ -53,40 +48,25 @@ class ReadOnlyClient:
             )
             if actual != operation:
                 raise ValueError(f"只读接口语义发生变化：{path}")
-        login = self.spec.get("paths", {}).get("/login", {}).get("post", {})
-        if login.get("operationId") != "login":
-            raise ValueError("登录接口语义发生变化")
-        response = self._request(
-            "POST", "/login", {"userName": user, "userPassword": password}
-        )
-        self._check(response, "登录")
 
     def _request(
         self, method: str, path: str, form: dict[str, str] | None = None
     ) -> dict[str, Any]:
         if method == "GET" and path != "/v3/api-docs":
             raise ValueError("只能通过已核验的只读接口调用 GET")
-        if method == "POST" and path != "/login":
-            raise ValueError("只允许 POST /login")
-        if method == "POST" and path == "/login" and form is not None:
-            # DS 3.2.0 OpenAPI declares these as required query parameters.
-            path = path + "?" + urllib.parse.urlencode(form)
-            body = None
-        else:
-            body = urllib.parse.urlencode(form).encode() if form is not None else None
+        if method != "GET" or form is not None:
+            raise ValueError("结构预检客户端只允许只读 GET 请求")
         request = urllib.request.Request(
             self.base + path,
-            data=body,
+            data=None,
             method=method,
-            headers={"Content-Type": "application/x-www-form-urlencoded"}
-            if body
-            else {},
+            headers={"token": self.token},
         )
         try:
             with self.opener.open(request, timeout=20) as response:
                 result = json.load(response)
         except (OSError, ValueError) as exc:
-            raise RuntimeError(f"请求失败：{type(exc).__name__}") from None
+            raise RuntimeError(f"请求失败：{self.configured_url} ({exc})") from None
         if not isinstance(result, dict):
             raise TypeError("API 未返回 JSON 对象")
         return result
@@ -110,7 +90,7 @@ class ReadOnlyClient:
         template = "/projects/{projectCode}/process-definition/{code}/tasks"
         tasks = self.get(template, project=project, code=code)
         if not isinstance(tasks, list):
-            raise RuntimeError("工作流 Task 列表接口未返回列表")
+            raise TypeError("工作流 Task 列表接口未返回列表")
         return tasks
 
     def schedules(self, project: int, code: int, definition_id: int) -> list[dict]:
@@ -128,6 +108,8 @@ class ReadOnlyClient:
         if data.get("total", 0) > 100:
             raise RuntimeError("调度超过一页，停止：需要扩展分页检查")
         schedules = data["totalList"]
+        if not isinstance(schedules, list) or data.get("total") != len(schedules):
+            raise RuntimeError("调度列表数量与总数不一致")
         if any(item["processDefinitionCode"] != code for item in schedules):
             raise RuntimeError("调度查询返回了其他工作流的数据")
         return schedules
@@ -139,7 +121,9 @@ class ReadOnlyClient:
         detail = re.fullmatch(
             r"/projects/\d+/(?:process-definition|task-definition)/\d+", parsed.path
         )
-        task_list = re.fullmatch(r"/projects/\d+/process-definition/\d+/tasks", parsed.path)
+        task_list = re.fullmatch(
+            r"/projects/\d+/process-definition/\d+/tasks", parsed.path
+        )
         schedule = re.fullmatch(r"/projects/\d+/schedules", parsed.path)
         if detail and parsed.query:
             raise ValueError("详情接口不接受额外查询参数")
@@ -160,11 +144,12 @@ class ReadOnlyClient:
         if not detail and not task_list and not schedule:
             raise ValueError("接口不在只读白名单")
         request = urllib.request.Request(self.base + path, method="GET")
+        request.add_unredirected_header("token", self.token)
         try:
             with self.opener.open(request, timeout=20) as response:
                 result = json.load(response)
         except (OSError, ValueError) as exc:
-            raise RuntimeError(f"只读请求失败：{type(exc).__name__}") from None
+            raise RuntimeError(f"只读请求失败：{self.configured_url} ({exc})") from None
         if not isinstance(result, dict):
             raise TypeError("API 未返回 JSON 对象")
         return result
@@ -197,15 +182,26 @@ def validate_definition(data: dict[str, Any]) -> list[str]:
                     break
     except (ValueError, TypeError, KeyError):
         problems.append("画布坐标不是有效的节点位置列表")
+    graph = TopologicalSorter({code: set() for code in versions})
+    edges = set()
     for relation in relations:
         before, after = relation["preTaskCode"], relation["postTaskCode"]
         if after not in versions or (before != 0 and before not in versions):
             problems.append("依赖边引用了不存在的 Task Code")
             continue
+        if (before, after) in edges:
+            problems.append("存在重复依赖边")
+        edges.add((before, after))
+        if before != 0:
+            graph.add(after, before)
         if relation["postTaskVersion"] != versions[after] or (
             before != 0 and relation["preTaskVersion"] != versions[before]
         ):
             problems.append("依赖边的 Task 版本与当前定义不一致")
+    try:
+        graph.prepare()
+    except CycleError:
+        problems.append("工作流依赖存在环")
     return sorted(set(problems))
 
 
@@ -251,7 +247,7 @@ def run(client: ReadOnlyClient, project: int, code: int) -> list[str]:
         if any(task.get("projectCode") != project for task in listed_tasks):
             problems.append("工作流 Task 列表接口返回了其他项目的任务")
         problems.extend(validate_task_list(data["taskDefinitionList"], listed_tasks))
-    except RuntimeError as exc:
+    except (RuntimeError, TypeError) as exc:
         problems.append(f"工作流 Task 列表不可读：{exc}")
     for task in data["taskDefinitionList"]:
         if task["taskType"] != "SUB_PROCESS":
@@ -299,13 +295,12 @@ def main() -> int:
     parser.add_argument("--project-code", required=True, type=int)
     parser.add_argument("--workflow-code", required=True, type=int)
     args = parser.parse_args()
-    user = os.environ.get("DS_USER")
-    password = os.environ.get("DS_PASSWORD")
-    if not user or not password:
-        parser.error("需通过环境变量 DS_USER 和 DS_PASSWORD 提供凭据")
+    token = os.environ.get("DS_TOKEN")
+    if not token:
+        parser.error("需通过 DS_TOKEN 环境变量提供 DolphinScheduler Access Token")
     try:
         issues = run(
-            ReadOnlyClient(args.url, user, password),
+            ReadOnlyClient(args.url, token),
             args.project_code,
             args.workflow_code,
         )
