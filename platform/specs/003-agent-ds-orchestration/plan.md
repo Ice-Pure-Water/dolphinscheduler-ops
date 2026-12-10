@@ -6,7 +6,7 @@
 - **Agent 以 API/MCP 操作 DS**：FastAPI 承担版本化 DS Adapter、MCP 工具、动作策略、作业记录与审计；Agent CLI 作为可配置模型提供方，不能绕过适配器直接请求 DS。
 - **Skill 作为流程说明**：复用现有 `dolphinscheduler-ops` Skill，逐步补入本平台 MCP 工具用法。Skill 不持有凭据，不是授权边界。
 - **任务类型可插拔**：通用工作流结构保留 DS 原始 payload；任务类型适配器可按 DS 版本与插件版本独立注册。未知类型只读，不尝试重建。
-- **凭据只在服务端**：首期从部署环境变量注入 `DS_API_URL` / `DS_ACCESS_TOKEN`；上线部署需迁移到系统 SecretStore。远程地址必须 HTTPS；本机 loopback fake DS 可用 HTTP。请求不跟随重定向。
+- **凭据只在服务端**：首期从部署环境变量注入 `DS_API_URL` / `DS_ACCESS_TOKEN`；上线部署需迁移到系统 SecretStore。公网远程地址必须 HTTPS；loopback 与私有/链路本地内网 IP 按部署信任约定允许 HTTP。HTTP 会明文传送 Token。请求不跟随重定向。
 
 ## 模块边界
 
@@ -23,7 +23,7 @@
 ## 首期只读 API 契约
 
 1. `DSSettings.from_environment()` 同时要求 API 地址和 Token；两项均未设置返回 `not_configured`，不触发网络请求。
-2. 连接探测只请求 `{DS_API_URL}/v3/api-docs`，经 `token` header 发送 Access Token。仅允许 HTTPS 远程 URL；不允许 URL 中含凭据、query、fragment；拒绝重定向。
+2. 连接探测只请求 `{DS_API_URL}/v3/api-docs`，经 `token` header 发送 Access Token。公网远程 URL 使用 HTTPS；内网私有地址按部署信任策略允许 HTTP；不允许 URL 中含凭据、query、fragment；拒绝重定向。
 3. 发现结果只包含 title/version/operationId/method/path/summary/tags 和默认 `unclassified` 风险。HTTP GET 不因此自动变安全工具。
 4. 连接层错误不回传 DS 响应正文或请求 headers；MCP schema 不能传 Token。
 5. 真实 DS 权限验证由目标环境最小权限只读调用完成；未验证前能力状态不是“可执行”。

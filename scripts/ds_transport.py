@@ -1,7 +1,24 @@
 """Endpoint validation and redirect policy shared by DolphinScheduler clients."""
 
+import ipaddress
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
+
+_TRUSTED_V4 = tuple(ipaddress.ip_network(value) for value in (
+    "10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+))
+_TRUSTED_V6 = tuple(ipaddress.ip_network(value) for value in (
+    "::1/128", "fc00::/7", "fe80::/10",
+))
+
+
+def _trusted_intranet_host(host: str) -> bool:
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host == "localhost" or host.endswith(".localhost")
+    networks = _TRUSTED_V4 if address.version == 4 else _TRUSTED_V6
+    return any(address in network for network in networks)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -29,10 +46,7 @@ def validate_endpoint(url: str, *, offline: bool = False) -> str:
     ):
         raise ValueError("DS_URL must be a credential-free DS service root")
     _ = parsed.port
-    if (
-        not offline
-        and parsed.scheme == "http"
-        and parsed.hostname not in {"127.0.0.1", "::1", "localhost"}
-    ):
+    trusted_intranet = _trusted_intranet_host(parsed.hostname.lower())
+    if not offline and parsed.scheme == "http" and not trusted_intranet:
         raise ValueError(f"HTTPS required for remote DS credentials: {url}")
     return url.rstrip("/")

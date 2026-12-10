@@ -43,7 +43,7 @@ Apache DolphinScheduler 官方项目介绍列出可视化工作流、API/Python/
 ## 当前实现状态
 
 - **已观察（2026-12-08）**：当前已登录 DS Web 的同源 `/dolphinscheduler/v3/api-docs` 返回 OpenAPI 3.0.1、DS 3.2.0。只读 API 元数据，不含业务对象/运行数据。脱敏六操作合约摘录在 `apps/api/tests/fixtures/ds-3.2.0-openapi-contract.json`。此观察不验证 API Token 权限。
-- **已实现**：本仓库 API 的 `/v3/api-docs` 能力发现、operation 参数与响应摘要、业务 code/HTTP/TLS 错误分类、远端 HTTPS 限制、loopback fake DS、Token header、拒绝重定向、60 次/分钟客户端请求预算和操作脱敏分级。
+- **已实现**：本仓库 API 的 `/v3/api-docs` 能力发现、operation 参数与响应摘要、业务 code/HTTP/TLS 错误分类、公网 HTTPS 与内网 HTTP 地址校验、loopback fake DS、Token header、拒绝重定向、60 次/分钟客户端请求预算和操作脱敏分级。内网 HTTP 按部署信任约定放行，Token 不加密传输。
 - **已实现首批**：官方 MCP SDK 2.x 本机 stdio server，提供能力发现、工作流摘要、实例分页、任务状态、计划配置分页和脱敏日志摘要；工具按 `DS_ALLOWED_PROJECT_CODES` 限定项目。MCP 调用仅记录工具名和结果。
 - **已实现 Web 边界**：Agent 操作台显示 API/MCP 工具目录状态与审计入口；DS 工作流、DAG、调度、运行和日志页面仍由 DS 原生 Web 提供。
 - **未实现**：完整 task type adapters、写操作策略与审批、Agent 长作业恢复、修复回测与自动生命周期。

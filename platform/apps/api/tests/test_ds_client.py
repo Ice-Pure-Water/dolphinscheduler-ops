@@ -65,10 +65,13 @@ def test_sanitized_live_contract_fixture_lists_reviewed_get_operations_only():
         assert _operation_risk("GET", path, operation["operationId"]) == "read_only_reviewed"
 
 
-def test_remote_http_url_is_rejected_before_sending_token():
+def test_public_http_url_is_rejected_and_private_intranet_http_is_allowed():
     with pytest.raises(DSClientError, match="HTTPS") as error:
         DolphinSchedulerClient(DSSettings("http://ds.example.test", "secret"))
     assert error.value.code == "https_required"
+
+    client = DolphinSchedulerClient(DSSettings("http://172.16.1.35:12345/dolphinscheduler", "secret"))
+    assert client.base_url == "http://172.16.1.35:12345/dolphinscheduler"
 
 
 def test_per_client_request_budget_is_bounded():

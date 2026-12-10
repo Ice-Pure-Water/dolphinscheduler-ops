@@ -37,3 +37,18 @@
 ## 当前未覆盖的能力
 
 本阶段未提供 definition/schedule 写入、发布、启动、补数、暂停/恢复/停止、重跑、资源写入或自动修复工具。Skill 遇到这些操作时，应继续使用它自己已验证的 API/CLI 流程并遵守原有授权门禁；不得把本平台的预览结果解释为已经执行。未来写能力须先完成策略、审批、幂等、回读和隔离环境回归。
+
+## 当前 Codex CLI 注册
+
+使用 Codex CLI 的用户级 MCP 配置注册 stdio server：
+
+```sh
+codex mcp add dolphinscheduler-platform \
+  --env DS_API_URL= \
+  --env DS_ACCESS_TOKEN= \
+  --env DS_ALLOWED_PROJECT_CODES= \
+  -- uv run --project /absolute/path/to/dolphinscheduler-ops-unified/platform/apps/api \
+  python -m app.mcp.server
+```
+
+初始空配置下可以发现工具，但 DS 查询会因凭据缺失而拒绝，不会发起网络请求。真实连接时，凭据和项目 allowlist 必须来自 Codex 启动环境或受保护的 SecretStore；不要放进仓库、命令行参数或会话文本。查看状态使用 `codex mcp get dolphinscheduler-platform`；移除使用 `codex mcp remove dolphinscheduler-platform`。

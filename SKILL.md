@@ -36,11 +36,11 @@ python3 "<SKILL_DIR>/scripts/init_ds_token.py"
 
 需要离线初始化时，运行 `python3 "<SKILL_DIR>/scripts/init_ds_token.py" --offline --environment ds-current`。它原样保存 `DS_URL`，只检查 Keychain 项是否存在，不发起网络请求。已知默认目录时，通过 `DS_DEFAULT_UPLOAD_DIR` 一并录入。目录未知时留空，上传前须在本机环境配置中填入明确的目录。离线保存不验证 API 或 Token 有效性。日常运行只使用原配置地址调用 DS API，连通性检查失败时报告该地址和错误，不改写地址。
 
-`<SKILL_DIR>` 是当前加载的 `SKILL.md` 所在目录，命令不依赖当前工作目录。若脚本缺失则重新安装本 Skill；Python、Swift 或 Node.js 22+ 缺失时停止并请用户安装相应运行时。脚本要求 DS 3.2.0 OpenAPI 和交互式终端。DS 地址必须使用 HTTPS；仅 localhost 可用 HTTP。若目标环境只有非本机 HTTP，停止，不通过明文网络发送密码。
+`<SKILL_DIR>` 是当前加载的 `SKILL.md` 所在目录，命令不依赖当前工作目录。若脚本缺失则重新安装本 Skill；Python、Swift 或 Node.js 22+ 缺失时停止并请用户安装相应运行时。脚本要求 DS 3.2.0 OpenAPI 和交互式终端。按当前部署约定，loopback 与 RFC1918/ULA/link-local 内网 IP 可使用 HTTP；公网远端必须使用 HTTPS。内网 HTTP 会明文传输密码或 Token，应只在用户信任的内网中使用。
 
 首次初始化时，脚本以隐藏输入提示获取密码，通过 HTTPS 表单建立一次性 DS 会话，核对 DS 用户、读取文件资源默认目录并创建有效期 3650 天的 Token；随后用 `token` 请求头验证，并通过 stdin 将 Token 写入 macOS Keychain。密码、Cookie 和 Token 不进入 shell 参数、环境文件、命令历史或输出。脚本会在创建本机环境配置和 Keychain 项目前检查同名目标；已存在时拒绝覆盖。写入失败时不打印 Token；若 DS 已签发但 Keychain 保存失败，提示仅撤销本次新 Token。复用已有 Token 时只执行身份和资源目录只读校验，再生成环境配置。
 
-初始化后，日常 CLI 只从 Keychain 读取 Token。所有携带凭据的请求均拒绝重定向，远程地址须使用 HTTPS。离线可以保存尚未就绪的配置，配置为远程 HTTP 时 CLI 会在读取 Token 前停止并报告原地址。已有 Token 而本机配置写入失败时，用 `--reuse-existing-keychain` 恢复。
+初始化后，日常 CLI 只从 Keychain 读取 Token。所有携带凭据的请求均拒绝重定向。内网 IP 可按部署信任策略使用 HTTP；公网地址使用 HTTPS。离线可以保存尚未就绪的配置。已有 Token 而本机配置写入失败时，用 `--reuse-existing-keychain` 恢复。
 
 本机配置已存在但默认上传目录为空时，运行 `python3 "<SKILL_DIR>/scripts/init_ds_token.py" --refresh`。它使用配置原地址与 Keychain 项做只读身份验证，读取 DS 文件资源根目录，再补填缺失值。仅在明确取得新的服务地址时更新本机 `DS_URL`，并确认 Keychain 凭据属于该环境。
 

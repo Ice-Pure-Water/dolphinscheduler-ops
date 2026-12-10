@@ -33,7 +33,7 @@ export async function runLifecycle(command, opts, api) {
   if (command === 'instance-action') {
     const action = Object.hasOwn(actions, opts.action) ? actions[opts.action] : null;
     if (!action) throw new Error('Select pause, stop, resume, rerun, or retry-failed');
-    assertOp('/projects/{projectCode}/executors/execute', 'post', 'execute');
+    assertOp('/projects/{projectCode}/executors/execute', 'post', 'execute_1');
     const before = await readInstance(opts.id);
     const [executeType, states] = action;
     if (!states.includes(before.state)) throw new Error('Action is incompatible with instance state: ' + before.state);
@@ -72,6 +72,16 @@ export async function runLifecycle(command, opts, api) {
     command, project, workflow: code, version: workflow.version, from: opts.from, to: opts.to,
     workerGroup, tenantCode, failureStrategy: 'END', warningType: 'NONE',
   };
+  let startParams;
+  if (opts['global-param']) {
+    startParams = {};
+    for (const assignment of Array.isArray(opts['global-param']) ? opts['global-param'] : [opts['global-param']]) {
+      const separator = assignment.indexOf('=');
+      if (separator < 1) throw new Error('--global-param must be name=value');
+      startParams[assignment.slice(0, separator)] = assignment.slice(separator + 1);
+    }
+    plan.startParams = startParams;
+  }
   if (!shouldApply(opts, plan)) return;
   const trigger = await request('POST', prefix + 'start-process-instance', {
     processDefinitionCode: code,
@@ -84,6 +94,7 @@ export async function runLifecycle(command, opts, api) {
     execType: backfill ? 'COMPLEMENT_DATA' : 'START_PROCESS',
     runMode: backfill ? 'RUN_MODE_SERIAL' : undefined,
     version: workflow.version,
+    startParams: startParams ? JSON.stringify(startParams) : undefined,
   }, true, false, {}, true);
   let triggerCode;
   try {

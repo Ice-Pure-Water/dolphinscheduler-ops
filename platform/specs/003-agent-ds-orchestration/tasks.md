@@ -5,7 +5,7 @@
 ## 阶段 0：API 连接与能力发现
 
 - [x] T001 按“DS 原生任务 Web + Agent API/MCP”重定向规格，移除自建任务运行监控面板和 endpoint；任务管理路由改由 DS 原生 Web 承接。
-- [x] T002 在 `apps/api/app/ds/client.py` 实现仅请求 `/v3/api-docs` 的异步客户端、Token header、HTTPS/loopback URL 校验、重定向拒绝和错误脱敏。
+- [x] T002 在 `apps/api/app/ds/client.py` 实现仅请求 `/v3/api-docs` 的异步客户端、Token header、公网 HTTPS/内网 HTTP 地址校验、重定向拒绝和错误脱敏。
 - [x] T003 在 `apps/api/app/ds/router.py` 提供 `/api/v1/ds/capabilities`，从服务端环境读取配置并返回版本及未分级的 OpenAPI operation 清单。
 - [x] T004 在 `apps/api/tests/test_ds_client.py` 覆盖 OpenAPI 发现、Token 不回显、远程 HTTP 拒绝、重定向拒绝和认证错误分类。
 - [x] T005 在 `apps/web/src/pages/DolphinSchedulerPage.vue` 和 Agent 首页加入只链接 DS 原生 Web 的入口，使用 `VITE_DS_WEB_URL`，不嵌入 DS 或自建任务页面。

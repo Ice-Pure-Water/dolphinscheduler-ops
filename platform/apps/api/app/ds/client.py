@@ -20,6 +20,19 @@ class DSClientError(Exception):
         self.status_code = status_code
 
 
+def _trusted_intranet_host(host: str) -> bool:
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host == "localhost" or host.endswith(".localhost")
+    ranges = (
+        (ipaddress.ip_network("10.0.0.0/8"), ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("169.254.0.0/16"), ipaddress.ip_network("172.16.0.0/12"), ipaddress.ip_network("192.168.0.0/16"))
+        if address.version == 4 else
+        (ipaddress.ip_network("::1/128"), ipaddress.ip_network("fc00::/7"), ipaddress.ip_network("fe80::/10"))
+    )
+    return any(address in network for network in ranges)
+
+
 @dataclass(frozen=True)
 class DSSettings:
     api_url: str
@@ -46,12 +59,8 @@ def _validate_base_url(value: str) -> str:
         raise DSClientError("invalid_base_url", "DS API 地址不能包含查询参数或片段")
     if parsed.scheme == "http":
         host = parsed.hostname.lower()
-        try:
-            is_loopback = ipaddress.ip_address(host).is_loopback
-        except ValueError:
-            is_loopback = host == "localhost"
-        if not is_loopback:
-            raise DSClientError("https_required", "DS API 远程连接必须使用 HTTPS")
+        if not _trusted_intranet_host(host):
+            raise DSClientError("https_required", "DS API 公网连接必须使用 HTTPS；内网地址允许 HTTP")
     return value.rstrip("/")
 
 
