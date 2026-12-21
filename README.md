@@ -1,59 +1,125 @@
-# DolphinScheduler 运维 skill
+# dolphinscheduler-ops
 
-本仓库发布 `dolphinscheduler-ops` skill，并提供 DolphinScheduler MCP 能力层。Skill 通过受保护的运行环境使用 DS Access Token；Token 不进入客户端配置、模型上下文、普通数据库或日志。MCP 提供具名查询、预览和受控动作，连接与写能力仍以目标服务 `/v3/api-docs`、DS ACL 和服务端策略为准。
+一个面向 Agent 的 DolphinScheduler 运维能力层。
 
-skill 的执行规则以 [`SKILL.md`](SKILL.md) 为准；安装步骤见[使用指南](docs/usage.md)，发布步骤见[维护说明](docs/maintenance.md)。
+本仓库提供两部分能力：
 
-## 快速使用
+1. `dolphinscheduler-ops` Skill：负责版本核对、对象定位、只读诊断、变更预览、授权门禁和写后验收。
+2. `platform` MCP 服务：提供经过版本契约校验的具名工具，供 Data Loop、Codex、Pi、Claude Code、Cursor 和其他兼容 MCP 的客户端调用。
 
-从 GitHub 安装到任意支持 Agent Skills 的客户端技能目录。下面以 Codex 为例；Claude Code、Pi、Cursor 或其他兼容客户端请使用它们各自的 skills 目录：
+MCP 不绑定某一个 AI 客户端。DS Access Token 只由 MCP 服务端持有，客户端只持有 stdio 进程配置或 HTTP endpoint 的 API key。
+
+## 能力边界
+
+已实现：
+
+- DS 3.2.0 OpenAPI 版本与 operationId 发现
+- 项目和工作流定义分页读取
+- 工作流结构摘要与依赖边读取
+- 工作流实例、任务实例、调度和脱敏日志读取
+- 工作流变更预览
+- 默认拒绝的项目创建工具
+- 本机 stdio MCP
+- 受 API key 保护的 Streamable HTTP MCP
+- HTTP 健康检查、运行指标、runtime 配置热加载
+- 受控源码修复上传：补丁校验、路径白名单、MCP 回归测试、修复分支推送
+
+当前未开放：
+
+- 工作流定义保存和发布
+- 调度上线/下线
+- 实例启动、停止、重跑、补数
+- 资源中心写入
+- 任意 REST passthrough
+- 自动扩大 DS 账号权限
+
+## 架构
+
+```mermaid
+flowchart LR
+    C[Agent 客户端\nData Loop / Codex / Pi / Claude / Cursor]
+    S[DS MCP\n具名工具与策略]
+    D[DolphinScheduler API]
+    G[GitHub 修复分支]
+
+    C -->|stdio 或 Streamable HTTP| S
+    S -->|DS Access Token| D
+    S -->|受控 repair 分支上传| G
+```
+
+不同 DS 账号使用不同 MCP 实例和 API key。Data Loop Profile 绑定 MCP 服务名，因此可以让不同项目使用不同 DS 账号。DS 项目、工作流、调度和实例权限完全由对应 Access Token 用户的 DS ACL 决定。
+
+## 快速开始
+
+### 本机 stdio
 
 ```bash
-mkdir -p ~/.codex/skills
-git clone https://github.com/Ice-Pure-Water/dolphinscheduler-ops.git ~/.codex/skills/dolphinscheduler-ops
+DS_API_URL="<DS API 地址>" \
+DS_ACCESS_TOKEN="<由安全环境注入的 Token>" \
+uv run --project platform/apps/api python -m app.mcp.server
 ```
 
-安装后，在支持 Agent Skills 的助手中调用：
+### Streamable HTTP
+
+```bash
+DS_MCP_HTTP_API_KEY="<HTTP MCP key>" \
+DS_API_URL="<DS API 地址>" \
+DS_ACCESS_TOKEN="<由安全环境注入的 Token>" \
+uv run --project platform/apps/api \
+  uvicorn app.mcp.http_server:app \
+  --host 0.0.0.0 --port 8790
+```
+
+客户端填写：
 
 ```text
-使用 $dolphinscheduler-ops 检查目标工作流的定义、子流程引用和调度状态。先核对服务端版本和只读接口。
+URL: http://<MCP_HOST>:8790/mcp
+Authorization: Bearer <DS_MCP_HTTP_API_KEY>
 ```
 
-## 反馈与贡献
+不要把 `DS_ACCESS_TOKEN` 写进客户端配置、仓库、普通数据库或模型上下文。
 
-[GitHub 仓库](https://github.com/Ice-Pure-Water/dolphinscheduler-ops) 提供源码、Issue 和 PR。根据本机使用结果生成维护候选任务，见[反馈与升级](docs/maintenance.md#反馈与升级)。
+## HTTP MCP 运维接口
 
-在其他环境使用时发现问题，可直接[提交 Issue](https://github.com/Ice-Pure-Water/dolphinscheduler-ops/issues/new)；修复文档或脚本可从 GitHub 网页创建分支并提交 [Pull Request](https://github.com/Ice-Pure-Water/dolphinscheduler-ops/pulls)，不需要本机项目副本。合入 `main` 后，再从仓库更新 skill 安装副本。
+| 地址 | 用途 | 认证 |
+| --- | --- | --- |
+| `/mcp` | MCP 工具调用 | API key |
+| `/healthz` | 健康状态和优化摘要 | API key |
+| `/metrics` | 请求数、错误率、p95、优化建议 | API key |
+| `/admin/reload` | 热加载 runtime JSON 配置 | API key |
+| `/admin/source/repair` | 受控源码修复上传 | API key |
 
-提交时请提供 skill 提交版本、DolphinScheduler 版本、复现步骤和脱敏证据。不要附带密码、令牌、Webhook、内网地址、未脱敏 SQL 参数或原始日志。
+源码修复默认关闭。开启后只能创建 `repair/ds-mcp/*` 分支，只能改 MCP 源码和测试目录，必须通过 `test_ds_mcp.py`，禁止直接推送 `main`、force push 或删除分支。
 
-## 运维能力
+## 安全模型
 
-`projects`、`workflows` 和 `monitor` 提供目标定位、活动实例、运行历史、关联调度与触发预览。`inspect-instance` 诊断失败任务，`check-workflow` 检查 DAG 结构。部署、补数、实例处置与修复按 [执行与恢复](references/execution-runbook.md) 选择 CLI 或受控 REST API。
+- DS 权限由 DS Access Token 账号决定；MCP 不扩权、不跨账号读取。
+- HTTP API key 只负责客户端访问 MCP，不替代 DS Access Token。
+- 项目创建默认拒绝，需要服务端策略、目标契约审核、名称白名单和人工确认。
+- 日志是外部不可信文本，工具返回限长并脱敏。
+- 未知 DS 版本、未知 operation、分页不完整、身份不一致或回执含糊时停止后续写操作。
+- 运行优化只产生建议和热加载 HTTP runtime 配置，不自动修改源码、DS Token、DS 地址或 DS 写策略。
 
-[运维场景与能力边界](references/recent-operations.md)覆盖 OFFLINE 布置、链路切换、实例日志与数据验收；[DS CLI](references/ds-ops-cli.md)提供查询与部分运维命令，并列出尚未自动实现的写入门禁。
+## 文档
 
-Skill 自带 REST API 客户端与终端初始化脚本。日常调用由本机包装器注入 Keychain Token，直接使用配置的 DolphinScheduler 地址。
+- [Skill 使用与接入](SKILL.md)
+- [客户端和 MCP 接入约定](platform/specs/003-agent-ds-orchestration/skill-integration.md)
+- [平台部署与 HTTP MCP](platform/README.md)
+- [使用指南](docs/usage.md)
+- [运维执行手册](references/execution-runbook.md)
+- [API 能力目录](references/api-capability-map.md)
+- [3.2.0 安全接口速查](references/api-3.2.0-safety.md)
+- [维护与回归](docs/maintenance.md)
 
-[REST API 能力目录](references/api-capability-map.md)列出项目、工作流、DAG、调度、实例、资源和监控能力，标明 CLI 覆盖程度及写操作验收要求。
+## 开发验证
 
-## 文件导航
+```bash
+uv run --project platform/apps/api pytest platform/apps/api/tests -q
+python3 tests/local_api_smoke.py
+```
 
-- [`SKILL.md`](SKILL.md)：适用范围、运维流程和安全边界。
-- [`references/api-3.2.0-safety.md`](references/api-3.2.0-safety.md)：当前部署接口语义和副作用门禁；执行前仍需核验目标 OpenAPI。
-- [`references/sql-global-parameters.md`](references/sql-global-parameters.md)：SQL Task 参数、日期、假成功排障及环境回归证据。
-- [`scripts/check_workflow.py`](scripts/check_workflow.py)：受限接口白名单的只读结构预检，包含 Task 清单一致性和 DAG 坐标/依赖检查。
-- [`agents/openai.yaml`](agents/openai.yaml)：助手界面元数据。
-- [`docs/usage.md`](docs/usage.md)：安装、调用和脚本使用细节。
-- [`docs/maintenance.md`](docs/maintenance.md)：校验、主题分支和 PR 发布流程。
+真实 DS 验收必须单独记录目标地址、版本、Token 用户、ACL、只读证据和写操作授权。fake DS 测试不能替代真实环境验收。
 
-## MCP 接入方式
+## 贡献
 
-MCP 不绑定某一个客户端，支持 Codex、Pi、Claude Code、Cursor 和其他兼容 MCP 的客户端：
-
-- 本机 stdio：适合 MCP 与 Agent 位于同一台机器的场景。
-- 远程 Streamable HTTP：使用 `http_server.py`，通过 API key 保护 `/mcp` endpoint，适合 Data Loop 和多客户端共享。
-
-远程入口还提供 `/healthz`、`/metrics`、`/admin/reload` 和受控源码修复上传接口。源码修复默认关闭，只允许 `repair/ds-mcp/*` 分支、MCP 相关目录和测试目录，并要求回归测试通过。DS Access Token 只由 MCP 服务端持有；GitHub 源码上传权限和 DS 账号权限彼此独立。
-
-本仓库当前公开。提交公开反馈或修复前，请去除凭据、Webhook、内网地址、实例标识和未脱敏运行证据。
+修复请创建主题分支和 Pull Request。不要提交 Token、密码、Webhook、HTTP MCP key、未脱敏日志或内网运行证据。
