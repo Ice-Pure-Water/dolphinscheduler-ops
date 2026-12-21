@@ -1,0 +1,77 @@
+# DolphinScheduler MCP 与 Skill 接入约定
+
+本文规定 Skill、MCP 和不同 Agent 客户端之间的边界。MCP 不绑定 Codex；任何兼容 MCP 的客户端都可以使用同一组具名工具。
+
+## 职责
+
+- Skill 负责 DS 版本确认、对象定位、证据核对、操作顺序和业务验收说明。
+- MCP 负责提供经过版本契约验证的具名 API 能力。
+- DS API 地址和 Access Token 只由 MCP 服务端运行环境持有。
+- 项目、工作流、资源、调度和实例权限由当前 DS Access Token 用户的 DS ACL 决定。
+- DS 原生 Web 负责人工工作流管理；本平台不复制 DS 管理页面。
+
+## 传输方式
+
+### stdio
+
+适合 MCP 与 Agent 在同一台机器：
+
+```text
+command: uv
+args: [run, --project, /path/to/platform/apps/api, python, -m, app.mcp.server]
+env: DS_API_URL / DS_ACCESS_TOKEN 由安全启动器注入
+```
+
+Codex、Pi、Claude Code、Cursor 和其他兼容客户端都可以注册该进程。
+
+### Streamable HTTP
+
+适合 Data Loop 和多客户端共享：
+
+```text
+URL: http://<MCP_HOST>:8790/mcp
+Header: Authorization: Bearer <DS_MCP_HTTP_API_KEY>
+```
+
+服务端启动：
+
+```bash
+DS_MCP_HTTP_API_KEY='<HTTP MCP key>' \
+DS_API_URL='<DS API 地址>' \
+DS_ACCESS_TOKEN='<DS Access Token>' \
+uv run --project apps/api uvicorn app.mcp.http_server:app --host 0.0.0.0 --port 8790
+```
+
+HTTP MCP 的 API key 只认证客户端到 MCP 的访问；它不替代 DS Access Token，也不改变 DS ACL。
+
+## 具名工具边界
+
+项目和工作流读取直接由 DS 按当前 Token 用户权限返回。401、403、业务错误、分页不完整和版本契约不一致必须保留并停止后续动作。工具不提供 raw HTTP passthrough，不把 Token 或任务脚本回传给客户端。
+
+当前提供项目/工作流读取、能力发现、工作流摘要、实例和任务状态、调度读取、脱敏日志、变更预览、写策略状态和默认拒绝的项目创建工具。工作流定义写入、发布、调度上线、实例启动和资源写入仍未开放。
+
+## 运行优化和热加载
+
+HTTP MCP 提供：
+
+- `/healthz`：健康状态与优化摘要。
+- `/metrics`：请求数、错误数、错误率、p95 和建议。
+- `/admin/reload`：热加载 runtime JSON 配置。
+- `/admin/source/repair`：受控源码修复上传，默认关闭。
+
+运行指标只生成建议，不自动修改 DS Token、DS 地址、DS ACL 或 DS 写策略。Python 源码修复通过临时 worktree、路径白名单和 MCP 测试后推送 `repair/ds-mcp/*` 分支；它不直接推送 `main`，上传后由 supervisor/systemd 重启服务加载新源码。
+
+## 多账号
+
+一个 DS 账号对应一个 MCP HTTP 实例和一个 API key。Data Loop Profile 绑定 MCP 服务名，从而可以让不同 Profile 使用不同 DS 账号。MCP 不跨账号读取对象，不把 GitHub 账号权限映射为 DS 权限。
+
+## 客户端接入验收
+
+每种客户端都应至少验证：
+
+1. 能发现 MCP 工具。
+2. 能读取能力版本和项目列表。
+3. 能读取指定工作流摘要和实例状态。
+4. Token 不出现在客户端配置、模型上下文、返回内容或日志中。
+5. 未授权客户端收到 401。
+6. DS 账号无权限时保留 DS 的 401/403，不切换身份或扩大范围。

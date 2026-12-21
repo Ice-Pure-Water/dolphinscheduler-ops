@@ -63,8 +63,14 @@ python3 "<SKILL_DIR>/scripts/run_with_keychain_token.py" check-workflow --projec
 
 1. 有现成 CLI 命令时，从本仓库的 `run_with_keychain_token.py` 进入。
 2. CLI 未覆盖时，按 [REST API 能力目录](references/api-capability-map.md) 和对应操作手册核对目标 OpenAPI 方法、路径、参数及副作用，使用本项目维护的客户端直接请求 DS。需要反复执行时，将该动作实现为仓库内的命名命令并添加本地回归。
-3. 地址以初始化配置为准。连接失败时报告原地址和错误。第三方 MCP、Skill、Web UI 和 SSH 均不参与 DS 操作。
-4. 目前采用 CLI 与 REST API。若需要让多个 Agent 宿主共用同一组结构化工具或集中管理权限与审计，可把本仓库的 API 客户端封装为自建 MCP；沿用相同的授权、预览和读回规则。
+3. 地址以初始化配置为准。连接失败时报告原地址和错误。第三方 Web UI 和 SSH 均不参与 DS API 操作；MCP 只通过具名工具提供结构化能力。
+4. 本仓库平台提供本机 stdio 和受 API key 保护的 Streamable HTTP MCP。Codex、Pi、Claude Code、Cursor、Data Loop 或其他兼容 MCP 的客户端都可以接入。客户端只持有 MCP endpoint 的访问凭据，DS Access Token 只由 MCP 服务端持有。
+
+### MCP 与多账号
+
+不同 DS 账号运行不同 MCP 实例，并使用不同 HTTP endpoint/API key。Data Loop Profile 绑定 MCP 服务名后，所有项目、工作流、实例、日志和写策略检查都在该 MCP 服务对应的 DS Access Token 权限内完成。MCP 不扩展 DS ACL、不跨账号读取对象，也不把 GitHub 权限映射成 DS 权限。
+
+HTTP MCP 还提供运行指标、runtime 配置热加载和受控源码修复上传。源码修复默认关闭，只能推送 `repair/ds-mcp/*` 分支，并且必须通过 MCP 测试；不会直接修改 `main` 或自动打开 DS 写权限。
 
 ## 技能来源与反馈
 

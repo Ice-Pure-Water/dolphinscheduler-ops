@@ -10,7 +10,7 @@
 
 ## 安装
 
-把本仓库根目录复制到 Codex 的用户 skills 目录：
+把本仓库根目录复制到客户端的 skills 目录。下面以 Codex 为例；其他 Agent 客户端使用各自的技能目录：
 
 ```bash
 mkdir -p ~/.codex/skills
@@ -21,7 +21,7 @@ cp -R ~/Downloads/projects/dolphinscheduler-ops ~/.codex/skills/dolphinscheduler
 
 ## 本地回归
 
-在 macOS 安装 Python 3.10+ 和 Node.js 22+ 后，从仓库或 Skill 目录运行 `python3 tests/local_api_smoke.py`。脚本使用临时配置、模拟 Keychain 和本机回环 API。覆盖离线初始化、Token 注入、目录发现、实例分页、日志摘要、DAG 预检、变更预览、启动、补数、实例处置、上传校验、接口版本与失败退出。回归结果仅适用于模拟服务。真实 Token、资源写入、调度执行和自动修复需单独验收。
+在 macOS 安装 Python 3.10+ 和 Node.js 22+ 后，从仓库或 Skill 目录运行 `python3 tests/local_api_smoke.py`。脚本使用临时配置、模拟 Keychain 和本机回环 API。覆盖离线初始化、Token 注入、目录发现、实例分页、日志摘要、DAG 预检、变更预览、启动、补数、实例处置、上传校验、接口版本与失败退出。回归结果仅适用于模拟服务。真实 Token、资源写入、调度执行和源码自动修复需单独验收。MCP 工具面可由 Codex、Pi、Claude Code、Cursor 或其他兼容客户端调用；客户端类型不改变 DS 账号 ACL。
 
 ## 只读工作流预检
 
@@ -60,6 +60,10 @@ python3 scripts/run_with_keychain_token.py check-workflow \
 
 - 当前部署为 3.2.0 时，从 [`api-3.2.0-safety.md`](../references/api-3.2.0-safety.md) 查接口语义、副作用和操作前检查；使用前重新核对部署 OpenAPI。
 - 排查 SQL Task 全局参数、日期或假成功时，阅读 [`sql-global-parameters.md`](../references/sql-global-parameters.md)。其中部署实测结论只适用于文档标注的环境与时间。
+
+## MCP 与自动修复边界
+
+远程 MCP 使用 `platform/apps/api/app/mcp/http_server.py` 提供的 Streamable HTTP 入口，客户端通过 API key 认证，DS Access Token 只在 MCP 服务端环境中存在。HTTP MCP 的 `/metrics` 和 `/admin/reload` 用于运行观测与配置热加载；源码修复上传接口默认关闭，仅允许修复分支和 MCP 相关路径，测试通过后才推送 GitHub 修复分支，不直接修改 `main`。
 
 ## 安全边界
 

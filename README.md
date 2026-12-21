@@ -1,12 +1,12 @@
 # DolphinScheduler 运维 skill
 
-本仓库发布 `dolphinscheduler-ops` skill，通过交互式 CLI 初始化 DS Access Token 并安全写入本机 Keychain；初始化取得的服务地址和资源默认上传目录保存在仓库外的本机配置中，并由包装器注入环境变量。日常 API 只用 `token` 请求头。Skill 覆盖查询诊断、变更预览、受控写入和写后验收；本地 CLI 面向 DS 3.2.0，所有连接和写能力仍以目标服务 `/v3/api-docs` 为准。
+本仓库发布 `dolphinscheduler-ops` skill，并提供 DolphinScheduler MCP 能力层。Skill 通过受保护的运行环境使用 DS Access Token；Token 不进入客户端配置、模型上下文、普通数据库或日志。MCP 提供具名查询、预览和受控动作，连接与写能力仍以目标服务 `/v3/api-docs`、DS ACL 和服务端策略为准。
 
 skill 的执行规则以 [`SKILL.md`](SKILL.md) 为准；安装步骤见[使用指南](docs/usage.md)，发布步骤见[维护说明](docs/maintenance.md)。
 
 ## 快速使用
 
-从 GitHub 安装到 Codex 用户技能目录：
+从 GitHub 安装到任意支持 Agent Skills 的客户端技能目录。下面以 Codex 为例；Claude Code、Pi、Cursor 或其他兼容客户端请使用它们各自的 skills 目录：
 
 ```bash
 mkdir -p ~/.codex/skills
@@ -47,4 +47,13 @@ Skill 自带 REST API 客户端与终端初始化脚本。日常调用由本机�
 - [`docs/usage.md`](docs/usage.md)：安装、调用和脚本使用细节。
 - [`docs/maintenance.md`](docs/maintenance.md)：校验、主题分支和 PR 发布流程。
 
-本仓库当前公开。部分参考内容源于私有部署环境；提交公开反馈或修复前，请去除凭据、Webhook、内网地址、实例标识和未脱敏运行证据。
+## MCP 接入方式
+
+MCP 不绑定某一个客户端，支持 Codex、Pi、Claude Code、Cursor 和其他兼容 MCP 的客户端：
+
+- 本机 stdio：适合 MCP 与 Agent 位于同一台机器的场景。
+- 远程 Streamable HTTP：使用 `http_server.py`，通过 API key 保护 `/mcp` endpoint，适合 Data Loop 和多客户端共享。
+
+远程入口还提供 `/healthz`、`/metrics`、`/admin/reload` 和受控源码修复上传接口。源码修复默认关闭，只允许 `repair/ds-mcp/*` 分支、MCP 相关目录和测试目录，并要求回归测试通过。DS Access Token 只由 MCP 服务端持有；GitHub 源码上传权限和 DS 账号权限彼此独立。
+
+本仓库当前公开。提交公开反馈或修复前，请去除凭据、Webhook、内网地址、实例标识和未脱敏运行证据。
