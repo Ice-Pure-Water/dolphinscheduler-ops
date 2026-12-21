@@ -20,6 +20,7 @@ from starlette.routing import Route
 
 from app.mcp.runtime import RuntimeController
 from app.mcp.server import server
+from app.mcp.source_repair import repair_and_upload
 
 
 class ApiKeyAndMetricsMiddleware(BaseHTTPMiddleware):
@@ -30,7 +31,7 @@ class ApiKeyAndMetricsMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: Any) -> Response:
         config = self.controller.config
-        protected = request.url.path in {self.mcp_path, "/metrics", "/admin/reload"}
+        protected = request.url.path in {self.mcp_path, "/metrics", "/admin/reload", "/admin/source/repair"}
         if protected:
             supplied = request.headers.get("x-api-key", "")
             if not supplied:
@@ -73,10 +74,28 @@ def build_app() -> Any:
         changed = controller.force_reload()
         return JSONResponse({"reloaded": changed, "optimization": controller.report()})
 
+    async def repair_source(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+            result = repair_and_upload(
+                patch=str(body.get("patch", "")),
+                branch=str(body.get("branch", "")),
+                commit_message=str(body.get("commitMessage", "")),
+                run_tests=bool(body.get("runTests", True)),
+            )
+            return JSONResponse(result, status_code=201)
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, RuntimeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        except Exception:
+            return JSONResponse({"error": "source repair failed"}, status_code=500)
+
     app.routes.extend([
         Route("/healthz", healthz, methods=["GET"]),
         Route("/metrics", metrics, methods=["GET"]),
         Route("/admin/reload", reload_runtime, methods=["POST"]),
+        Route("/admin/source/repair", repair_source, methods=["POST"]),
     ])
     app.add_middleware(ApiKeyAndMetricsMiddleware, controller=controller, mcp_path=path)
     return app
