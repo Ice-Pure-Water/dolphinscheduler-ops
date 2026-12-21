@@ -1,5 +1,4 @@
 from fastapi import APIRouter, HTTPException, Query
-import os
 from sqlalchemy import select
 
 from app.database import SessionLocal
@@ -29,6 +28,8 @@ async def discover_ds_capabilities():
 async def ds_workbench_status():
     """Return API connection state and named MCP surface for the Agent workbench."""
     tools = [
+        {"name": "dolphinscheduler_list_projects", "access": "read_only"},
+        {"name": "dolphinscheduler_list_workflow_definitions", "access": "read_only"},
         {"name": "dolphinscheduler_discover_capabilities", "access": "read_only"},
         {"name": "dolphinscheduler_get_workflow_summary", "access": "read_only"},
         {"name": "dolphinscheduler_list_workflow_instances", "access": "read_only"},
@@ -36,24 +37,30 @@ async def ds_workbench_status():
         {"name": "dolphinscheduler_list_schedules", "access": "read_only"},
         {"name": "dolphinscheduler_get_task_log", "access": "read_only"},
         {"name": "dolphinscheduler_preview_workflow_change", "access": "preview_only"},
+        {"name": "dolphinscheduler_get_write_policy_status", "access": "read_only_local_policy"},
+        {"name": "dolphinscheduler_create_project", "access": "write_default_deny"},
+        {"name": "dolphinscheduler_create_workflow_offline", "access": "write_default_deny"},
+        {"name": "dolphinscheduler_save_workflow_offline", "access": "write_default_deny"},
+        {"name": "dolphinscheduler_release_workflow", "access": "write_default_deny"},
+        {"name": "dolphinscheduler_set_schedule_state", "access": "write_default_deny"},
     ]
     policy = PolicySettings.from_environment()
     policy_status = {
         "writeEnabled": policy.write_enabled,
         "allowedActionCount": len(policy.allowed_actions),
-        "projectScopeConfigured": bool(policy.allowed_projects),
+        "writeProjectScopeConfigured": bool(policy.allowed_projects),
         "workflowScopeConfigured": bool(policy.allowed_workflows),
         "approvalRequired": policy.approval_required,
+        "projectCreateNameAllowlistConfigured": bool(policy.allowed_project_create_names),
     }
     try:
         settings = DSSettings.from_environment()
         if settings is None:
-            return {"status": "not_configured", "version": None, "projectScopeConfigured": False, "policy": policy_status, "tools": tools, "message": "服务端 DS_API_URL / DS_ACCESS_TOKEN 未配置"}
+            return {"status": "not_configured", "version": None, "policy": policy_status, "tools": tools, "message": "服务端 DS_API_URL / DS_ACCESS_TOKEN 未配置"}
         capabilities = await DolphinSchedulerClient(settings).discover_capabilities()
-        scope = {value.strip() for value in os.getenv("DS_ALLOWED_PROJECT_CODES", "").split(",") if value.strip()}
-        return {"status": "openapi_reachable", "version": capabilities["version"], "projectScopeConfigured": bool(scope), "projectScopeCount": len(scope), "policy": policy_status, "tools": tools, "message": None if scope else "DS OpenAPI 可读；读取工具因缺少项目白名单而不可用"}
+        return {"status": "openapi_reachable", "version": capabilities["version"], "policy": policy_status, "tools": tools, "message": None}
     except DSClientError as exc:
-        return {"status": "error", "version": None, "projectScopeConfigured": False, "policy": policy_status, "tools": tools, "message": exc.message, "errorCode": exc.code}
+        return {"status": "error", "version": None, "policy": policy_status, "tools": tools, "message": exc.message, "errorCode": exc.code}
 
 
 @router.get("/audit")

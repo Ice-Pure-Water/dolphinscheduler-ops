@@ -40,7 +40,7 @@
 
 ### 阶段 1：只读 MCP 和 Skill 复用
 
-接入官方 MCP SDK，以本机 stdio 为首个传输，避免未认证网络监听；提供版本能力、工作流安全摘要、分页实例和任务实例状态、schedule 查询、脱敏日志摘要及变更预览工具。按目标 OpenAPI 校验 operationId；不回传任务参数/脚本。项目数据查询必须通过 `DS_ALLOWED_PROJECT_CODES` 白名单；日志内容视为不可信文本。跨机部署认证、独立审计服务和写入仍在后续阶段。
+接入官方 MCP SDK，提供本机 stdio 和受 API key 保护的 Streamable HTTP 两种传输；提供版本能力、工作流安全摘要、分页实例和任务实例状态、schedule 查询、脱敏日志摘要及变更预览工具。按目标 OpenAPI 校验 operationId；不回传任务参数/脚本。只读项目/工作流查询直接由 DolphinScheduler 按当前 Access Token 用户权限授权，保留并清楚返回 DS 的认证、ACL 和业务拒绝；`DS_ALLOWED_PROJECT_CODES` 仅属于未来写策略门禁。日志内容视为不可信文本。HTTP 入口使用独立 API key，DS Access Token 仍只由服务端持有；跨机运行指标、配置热加载和受控源码修复上传已实现，独立审计服务和其他 DS 写入仍需后续阶段。
 
 ### 阶段 2：任务类型适配和变更预览
 

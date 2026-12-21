@@ -32,7 +32,7 @@ const loading = ref(false)
 const error = ref('')
 const dsLoading = ref(false)
 const dsError = ref('')
-const dsStatus = ref<{ status: string; version: string | null; message: string | null; projectScopeConfigured?: boolean; policy?: { writeEnabled: boolean; allowedActionCount: number; approvalRequired: boolean }; tools: { name: string; access: string }[] } | null>(null)
+const dsStatus = ref<{ status: string; version: string | null; message: string | null; policy?: { writeEnabled: boolean; allowedActionCount: number; approvalRequired: boolean }; tools: { name: string; access: string }[] } | null>(null)
 const jobs = ref<AgentJob[]>([])
 const jobsLoading = ref(false)
 const jobsError = ref('')
@@ -121,7 +121,6 @@ async function sendMessage() {
 }
 
 function dsStatusText(status: string) {
-  if (status === 'openapi_reachable' && dsStatus.value?.projectScopeConfigured === false) return 'OpenAPI 可读 · 项目白名单缺失'
   return ({ openapi_reachable: 'OpenAPI 可读', not_configured: '未配置', error: '连接失败' } as Record<string, string>)[status] ?? '状态未知'
 }
 

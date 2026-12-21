@@ -48,7 +48,17 @@ HTTP MCP 的 API key 只认证客户端到 MCP 的访问；它不替代 DS Acces
 
 项目和工作流读取直接由 DS 按当前 Token 用户权限返回。401、403、业务错误、分页不完整和版本契约不一致必须保留并停止后续动作。工具不提供 raw HTTP passthrough，不把 Token 或任务脚本回传给客户端。
 
-当前提供项目/工作流读取、能力发现、工作流摘要、实例和任务状态、调度读取、脱敏日志、变更预览、写策略状态和默认拒绝的项目创建工具。工作流定义写入、发布、调度上线、实例启动和资源写入仍未开放。
+当前提供项目/工作流读取、能力发现、工作流摘要、实例和任务状态、调度读取、脱敏日志、变更预览、写策略状态，以及默认拒绝的项目创建与工作流上线写工具：
+
+| 写工具 | 用途 | 边界 |
+|---|---|---|
+| `dolphinscheduler_create_project` | 创建指定名称的 DS 项目 | 默认拒绝；需 `project.create` 动作白名单、`DS_ALLOWED_PROJECT_CREATE_NAMES` 精确名称白名单和完全匹配的确认短语 |
+| `dolphinscheduler_create_workflow_offline` | 按步骤创建 OFFLINE 工作流 | 默认拒绝；需 `definition.create` 动作白名单、项目白名单与新建工作流名称白名单 `DS_ALLOWED_WORKFLOW_CREATE_NAMES`；幂等，不覆盖 |
+| `dolphinscheduler_save_workflow_offline` | 核对既有 OFFLINE 工作流与步骤一致后保存 | 目标不存在或定义不一致时拒绝，不覆盖其他工作流 |
+| `dolphinscheduler_release_workflow` | 发布工作流为 ONLINE | 默认拒绝；需 `definition.release` 动作白名单与项目/工作流白名单；幂等 |
+| `dolphinscheduler_set_schedule_state` | 启用或停用工作流定时 | 默认拒绝；需 `schedule.create/update/online/offline` 动作白名单；按现有告警/失败策略基线更新并写后回读验收，多条调度时拒绝自动变更 |
+
+其他实例启动、重跑、补数、资源写入仍未开放。写后回读验收未通过或回执不明时停止并读回，不盲目重试。
 
 ## 运行优化和热加载
 

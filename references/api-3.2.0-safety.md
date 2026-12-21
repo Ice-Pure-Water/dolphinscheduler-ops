@@ -5,6 +5,8 @@
 | 路径和方法 | `operationId` | 作用与限制 |
 |---|---|---|
 | `GET /projects/{projectCode}/process-definition/{code}` | `queryProcessDefinitionByCode` | 查询**当前**定义、Task、relation 和 `locations`；不会获取任意历史版本。 |
+| `GET /projects?pageNo=1&pageSize=50` | `queryProjectListPaging_1` | 分页枚举当前 Token 用户可见项目；DS 3.2.0 的 v1 路由使用 `_1` 后缀，`GET /v2/projects` 的 `queryProjectListPaging` 是独立路由，未单独审核前不得混用。 |
+| `GET /projects/{projectCode}/process-definition?pageNo=1&pageSize=50` | `queryProcessDefinitionListPaging` | 分页枚举项目内当前 Token 用户可读的工作流定义；仅返回编码、名称、版本和发布状态。 |
 | `GET /projects/{projectCode}/process-definition/{code}/tasks` | `getNodeListByDefinitionCode` | 查询当前定义下的完整 Task 列表；与工作流详情内嵌的 Task 列表交叉核对。 |
 | `GET /projects/{projectCode}/process-definition/{code}/versions?pageNo=1&pageSize=50` | `queryProcessDefinitionVersions` | 分页查看历史版本**元数据**，需翻页核对总数；不保证包含每版完整 Task/DAG。 |
 | `GET /projects/{projectCode}/process-definition/{code}/versions/{version}` | `switchProcessDefinitionVersion` | **写操作！切换当前版本，并可能将定义变为 OFFLINE；严禁用于读取历史。** 仅在明确授权的版本恢复/切换操作中使用，随后回读状态、父引用和调度。 |

@@ -17,9 +17,9 @@
 
 ## 阶段 1：具名只读 MCP 与 Skill 复用
 
-- [x] T009 在 `apps/api/pyproject.toml` 接入官方 MCP Python SDK 2.x，创建本机 stdio MCP server，避免无认证网络监听。
+- [x] T009 在 `apps/api/pyproject.toml` 接入官方 MCP Python SDK 2.x，提供具名 MCP server；默认本机 stdio，并增加受 API key 保护的 Streamable HTTP 入口。
 - [x] T010 在 `apps/api/app/mcp/server.py` 注册首批具名只读 tools：能力发现、工作流摘要、分页实例及任务实例状态；只返回白名单字段。
-- [x] T011 为每个 tool 固定输入输出 schema、项目白名单、分页上限、超时、速率和敏感信息过滤；禁止 raw HTTP tool。
+- [x] T011 为每个 tool 固定输入输出 schema、由 DS 当前 Token 用户权限控制项目/工作流读取、分页上限、超时、速率和敏感信息过滤；禁止 raw HTTP tool。
 - [x] T012 用 fake DS 合约测试覆盖工具参数、任务参数/脚本不回传、跨工作流实例拒绝和历史分页不完整标识。
 - [x] T012a 增加 schedule/log 分页能力、错误状态与未知字段的 fake DS 回归覆盖。
 - [x] T013 更新本仓库部署文档及 `dolphinscheduler-ops` Skill 接入说明；Skill 调用具名 MCP 并按证据闭环工作，不复制 Skill 或传递 DS Token。
@@ -56,7 +56,7 @@
 - [ ] T029 实现 AgentJob worker 持久化、检查点、取消、人工接管与重启恢复。
 - [ ] T030 用 fake DS 与隔离 DS 工作流完成端到端验收：读定义、改动 diff、验证、审批、发布/调度、运行、故障诊断、修复和业务结果回读。
 - [ ] T031 按 task type 和动作 allowlist 逐步启用可审计的自主处理；未覆盖类型和未确认业务逻辑禁止自动改写。
-- [ ] T032 接入 Pi、Codex、Claude CLI 的安全对话适配器；各自验证认证继承、无工具/MCP 模式、会话隔离、超时/取消和输出限制。首版仅启用已验证的 Pi；其余 CLI 仅发现，不可对话。
+- [ ] T032 接入 Pi、Codex、Claude CLI 的安全对话适配器；各自验证认证继承、无工具/MCP 模式、会话隔离、超时/取消和输出限制。MCP 工具面不绑定特定 CLI，任何兼容 MCP 的客户端均可使用；对话适配器仍按客户端分别验收。
 
 **验收门槛**：完成一类代表性任务完整闭环后再推广；仅报告有 DS 与业务证据支持的结果。
 

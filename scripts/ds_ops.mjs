@@ -126,7 +126,7 @@ if (command === 'upload-resource') {
   process.exit(0);
 }
 if (command === 'projects') {
-  assertOp('/projects', 'get', 'queryProjectListPaging');
+  assertOp('/projects', 'get', 'queryProjectListPaging_1');
   const page = await requestPages('/projects', { searchVal: opts.search });
   console.log(JSON.stringify(page.totalList.map(({code, name}) => ({code, name})), null, 2));
   process.exit(0);

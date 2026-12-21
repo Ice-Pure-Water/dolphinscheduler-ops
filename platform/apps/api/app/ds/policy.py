@@ -7,8 +7,9 @@ import os
 
 
 _HIGH_IMPACT = {
+    "definition.create", "schedule.create",
     "definition.update", "definition.release", "schedule.update", "schedule.online",
-    "schedule.offline", "workflow.start", "workflow.backfill", "instance.stop",
+    "schedule.offline", "project.create", "workflow.start", "workflow.backfill", "instance.stop",
     "instance.pause", "instance.resume", "instance.rerun", "resource.write", "resource.delete",
 }
 _NEVER_ENABLED = {"task.force_success", "task.skip", "raw_http"}
@@ -30,6 +31,9 @@ class PolicySettings:
     allowed_workflows: frozenset[str]
     allowed_actions: frozenset[str]
     production_projects: frozenset[str]
+    allowed_project_create_names: frozenset[str] = frozenset()
+    project_create_contract_reviewed: bool = False
+    allowed_workflow_create_names: frozenset[str] = frozenset()
     approval_required: bool = True
     hourly_action_limit: int = 20
     production_hourly_limit: int = 5
@@ -43,8 +47,11 @@ class PolicySettings:
             write_enabled=os.getenv("DS_WRITE_ENABLED", "false").lower() == "true",
             allowed_projects=csv("DS_ALLOWED_PROJECT_CODES"),
             allowed_workflows=csv("DS_ALLOWED_WORKFLOW_CODES"),
+            allowed_workflow_create_names=csv("DS_ALLOWED_WORKFLOW_CREATE_NAMES"),
             allowed_actions=csv("DS_ALLOWED_WRITE_ACTIONS"),
             production_projects=csv("DS_PRODUCTION_PROJECT_CODES"),
+            allowed_project_create_names=csv("DS_ALLOWED_PROJECT_CREATE_NAMES"),
+            project_create_contract_reviewed=os.getenv("DS_PROJECT_CREATE_CONTRACT_REVIEWED", "false").lower() == "true",
             approval_required=os.getenv("DS_APPROVAL_REQUIRED", "true").lower() != "false",
             hourly_action_limit=_positive_int("DS_HOURLY_ACTION_LIMIT", 20),
             production_hourly_limit=_positive_int("DS_PRODUCTION_HOURLY_ACTION_LIMIT", 5),
@@ -55,6 +62,23 @@ class PolicyService:
     def __init__(self, settings: PolicySettings):
         self.settings = settings
 
+    def evaluate_project_create(self, *, name: str, operation_id: str, confirmation: str) -> PolicyDecision:
+        action = "project.create"
+        risk = "high"
+        def deny(reason: str) -> PolicyDecision:
+            return PolicyDecision("denied", action, risk, reason, False)
+        if not self.settings.write_enabled:
+            return deny("DS 写操作总开关关闭")
+        if action not in self.settings.allowed_actions:
+            return deny("project.create 未列入 DS_ALLOWED_WRITE_ACTIONS")
+        if not self.settings.project_create_contract_reviewed or operation_id != "createProject":
+            return deny("目标 DS createProject operation 尚未完成版本契约审核")
+        if name not in self.settings.allowed_project_create_names:
+            return deny("项目名称不在 DS_ALLOWED_PROJECT_CREATE_NAMES 白名单")
+        if confirmation != f"CREATE PROJECT: {name}":
+            return deny("缺少与项目名称完全匹配的人工确认短语")
+        return PolicyDecision("allowed", action, risk, "写入开关、精确项目名称白名单和本次人工确认均匹配", False)
+
     def evaluate(
         self,
         *,
@@ -63,6 +87,7 @@ class PolicyService:
         workflow_code: str,
         operation_id: str,
         operation_reviewed: bool,
+        created_name: str | None = None,
         approval_id: str | None = None,
         approval_change_digest: str | None = None,
         proposed_change_digest: str | None = None,
@@ -89,7 +114,10 @@ class PolicyService:
             return deny("动作未列入服务端 allowlist")
         if project_code not in self.settings.allowed_projects:
             return deny("项目不在服务端 allowlist")
-        if not self.settings.allowed_workflows or workflow_code not in self.settings.allowed_workflows:
+        if created_name is not None:
+            if created_name not in self.settings.allowed_workflow_create_names:
+                return deny("新建工作流名称未授权")
+        elif workflow_code not in self.settings.allowed_workflows:
             return deny("工作流不在服务端 allowlist")
         if not baseline_present:
             return deny("缺少已回读的变更基线")
@@ -100,7 +128,7 @@ class PolicyService:
             return deny("超过每小时动作额度")
         if not cooldown_elapsed:
             return deny("操作冷却时间尚未结束")
-        if action in {"definition.update", "definition.release", "schedule.update", "schedule.online", "schedule.offline"} and not no_active_instances:
+        if action in {"schedule.create", "definition.update", "definition.release", "schedule.update", "schedule.online", "schedule.offline"} and not no_active_instances:
             return deny("未证明没有冲突的活动实例")
         in_production = project_code in self.settings.production_projects
         requires_approval = self.settings.approval_required or in_production

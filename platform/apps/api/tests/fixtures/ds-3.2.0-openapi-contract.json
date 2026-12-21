@@ -4,7 +4,7 @@
     "targetVersion": "3.2.0",
     "source": "authorized current DS Web OpenAPI metadata",
     "capturedOn": "2026-12-08",
-    "scope": "six explicitly reviewed read operations; no server URL, examples, credentials, or business records"
+    "scope": "eight explicitly reviewed read operations; no server URL, examples, credentials, or business records"
   },
   "openapi": "3.0.1",
   "info": {
@@ -12,6 +12,29 @@
     "version": "3.2.0"
   },
   "paths": {
+    "/projects": {
+      "get": {
+        "operationId": "queryProjectListPaging_1",
+        "parameters": [
+          {"name": "searchVal", "in": "query", "required": false, "schema": {"type": "string"}},
+          {"name": "pageNo", "in": "query", "required": true, "schema": {"type": "integer", "format": "int32"}},
+          {"name": "pageSize", "in": "query", "required": true, "schema": {"type": "integer", "format": "int32"}}
+        ],
+        "responses": {"200": {"content": {"*/*": {"schema": {"$ref": "#/components/schemas/Result"}}}}}
+      }
+    },
+    "/projects/{projectCode}/process-definition": {
+      "get": {
+        "operationId": "queryProcessDefinitionListPaging",
+        "parameters": [
+          {"name": "projectCode", "in": "path", "required": true, "schema": {"type": "integer", "format": "int64"}},
+          {"name": "searchVal", "in": "query", "required": false, "schema": {"type": "string"}},
+          {"name": "pageNo", "in": "query", "required": true, "schema": {"type": "integer", "format": "int32"}},
+          {"name": "pageSize", "in": "query", "required": true, "schema": {"type": "integer", "format": "int32"}}
+        ],
+        "responses": {"200": {"content": {"*/*": {"schema": {"$ref": "#/components/schemas/Result"}}}}}
+      }
+    },
     "/projects/{projectCode}/process-definition/{code}": {
       "get": {
         "operationId": "queryProcessDefinitionByCode",

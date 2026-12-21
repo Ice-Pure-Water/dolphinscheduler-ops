@@ -132,8 +132,10 @@ class DolphinSchedulerClient:
 
         if 300 <= response.status_code < 400:
             raise DSClientError("redirect_rejected", "DS OpenAPI 返回重定向，已拒绝转发 Access Token", response.status_code)
-        if response.status_code in {401, 403}:
-            raise DSClientError("authentication_failed", "DS API 认证失败或当前 Token 无权读取 OpenAPI", response.status_code)
+        if response.status_code == 401:
+            raise DSClientError("authentication_failed", f"DS API 拒绝请求：Access Token 未认证或已失效（HTTP {response.status_code}）", response.status_code)
+        if response.status_code == 403:
+            raise DSClientError("permission_denied", f"DS API 拒绝请求：当前 Token 用户无权读取 OpenAPI（HTTP {response.status_code}）", response.status_code)
         if not response.is_success:
             raise DSClientError("upstream_error", f"DS OpenAPI 返回 HTTP {response.status_code}", response.status_code)
         try:
@@ -144,6 +146,20 @@ class DolphinSchedulerClient:
             raise DSClientError("invalid_openapi", "DS OpenAPI 缺少 info 或 paths 字段")
         self._openapi = document
         return document
+
+    async def list_projects(self, page_no: int, page_size: int) -> dict:
+        # DS 3.2.0 declares GET /projects with OpenAPI operationId
+        # queryProjectListPaging_1. GET /v2/projects uses the unsuffixed id
+        # queryProjectListPaging and is a separate route/contract, not a fallback.
+        return await self._get_read_operation("queryProjectListPaging_1", "/projects", "/projects", {
+            "pageNo": page_no, "pageSize": page_size,
+        })
+
+    async def list_workflow_definitions(self, project_code: str, page_no: int, page_size: int) -> dict:
+        path = f"/projects/{quote(project_code, safe='')}/process-definition"
+        return await self._get_read_operation("queryProcessDefinitionListPaging", "/projects/{projectCode}/process-definition", path, {
+            "pageNo": page_no, "pageSize": page_size,
+        })
 
     async def get_workflow_definition(self, project_code: str, definition_code: str) -> dict:
         path = f"/projects/{quote(project_code, safe='')}/process-definition/{quote(definition_code, safe='')}"
@@ -180,6 +196,95 @@ class DolphinSchedulerClient:
             "taskInstanceId": task_instance_id, "skipLineNum": skip_line_num, "limit": limit,
         })
 
+    async def check_deployment_contract(self, operation_id: str, fields: set[str]) -> None:
+        method, template = _DEPLOYMENT_OPERATIONS[operation_id]
+        spec = await self._get_openapi()
+        op = spec["paths"].get(template, {}).get(method, {})
+        if spec["info"].get("version") != "3.2.0" or op.get("operationId") != operation_id or op.get("requestBody"):
+            raise DSClientError("contract_mismatch", f"DS 3.2.0 接口不匹配 {operation_id}")
+        params = op.get("parameters", [])
+        declared = {p["name"] for p in params if p.get("in") == "query"}
+        required = {p["name"] for p in params if p.get("required") and p.get("in") != "path"}
+        # DS 3.2.0 documents a phantom 'name' without an 'in' on release.
+        if operation_id == "releaseProcessDefinition" and any(p.get("name") == "name" and not p.get("in") for p in params):
+            required.discard("name")
+        if not required <= fields <= declared:
+            raise DSClientError("contract_mismatch", f"DS 参数不匹配 {operation_id}")
+
+    async def deploy_operation(self, operation_id: str, project: str, target: str, fields: dict) -> dict:
+        await self.check_deployment_contract(operation_id, set(fields))
+        method, template = _DEPLOYMENT_OPERATIONS[operation_id]
+        if not project.isdecimal() or (target and not target.isdecimal()):
+            raise DSClientError("invalid_target", "项目或对象编号无效")
+        path = template.format(projectCode=project, code=target, id=target)
+        self._claim_request()
+        try:
+            async with httpx.AsyncClient(transport=self._transport, follow_redirects=False,
+                                         timeout=15, headers={"token": self._token}) as client:
+                # Keep scripts out of URLs, including in proxy logs.
+                response = await client.request(method, self.base_url + path, params=fields)
+            if response.status_code in (401, 403):
+                raise DSClientError("permission_denied", f"DS 拒绝 {operation_id} (HTTP {response.status_code})")
+            response.raise_for_status()
+            body = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise DSClientError("outcome_unknown", f"{operation_id} 结果未知，需要回读") from exc
+        if not isinstance(body, dict) or str(body.get("code")) != "0" or body.get("success") is False:
+            raise DSClientError("business_error", f"DS 未确认成功 {operation_id}")
+        return body
+
+    async def create_project(self, name: str, description: str = "") -> dict:
+        """Create one DS project only under the exact reviewed 3.2.0 operation contract."""
+        document = await self._get_openapi()
+        operation = document.get("paths", {}).get("/projects", {}).get("post")
+        if not isinstance(operation, dict) or operation.get("operationId") != "createProject":
+            raise DSClientError("operation_unavailable", "目标 DS 未声明预期项目创建接口 createProject")
+        if operation.get("requestBody"):
+            raise DSClientError("contract_mismatch", "项目创建接口变为 requestBody 契约，当前客户端拒绝猜测参数映射")
+        parameters = [
+            item for item in operation.get("parameters", [])
+            if isinstance(item, dict) and item.get("in") == "query" and isinstance(item.get("name"), str)
+        ]
+        declared = {item["name"] for item in parameters}
+        if "name" not in declared:
+            raise DSClientError("contract_mismatch", "createProject 未声明 name 查询参数")
+        query = {"name": name}
+        if "description" in declared:
+            query["description"] = description
+        required = {item["name"] for item in parameters if item.get("required") is True}
+        if not required.issubset(query):
+            raise DSClientError("contract_mismatch", "createProject 存在当前客户端未支持的必需参数")
+        self._claim_request()
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(12.0, connect=3.0),
+                follow_redirects=False,
+                transport=self._transport,
+                headers={"token": self._token, "accept": "application/json"},
+            ) as client:
+                response = await client.post(f"{self.base_url}/projects", params=query)
+        except httpx.TimeoutException as exc:
+            raise DSClientError("outcome_unknown", "DS 项目创建请求超时；先按名称回读项目列表，不要重试") from exc
+        except httpx.HTTPError as exc:
+            raise _network_error(exc) from exc
+        if 300 <= response.status_code < 400:
+            raise DSClientError("redirect_rejected", "DS API 返回重定向，已拒绝转发 Access Token", response.status_code)
+        if response.status_code == 401:
+            raise DSClientError("authentication_failed", f"DS API 拒绝请求：Access Token 未认证或已失效（HTTP {response.status_code}）", response.status_code)
+        if response.status_code == 403:
+            raise DSClientError("permission_denied", f"DS API 拒绝请求：当前 Token 用户无权创建项目（HTTP {response.status_code}）", response.status_code)
+        if not response.is_success:
+            raise DSClientError("upstream_error", f"DS 项目创建返回 HTTP {response.status_code}", response.status_code)
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise DSClientError("invalid_response", "DS 项目创建响应不是有效 JSON") from exc
+        if not isinstance(payload, dict):
+            raise DSClientError("invalid_response", "DS 项目创建响应结构无法识别")
+        if "code" in payload and str(payload["code"]) != "0":
+            raise DSClientError("business_error", f"DS 项目创建返回业务错误码 {payload['code']}")
+        return payload
+
     async def _get_read_operation(self, operation_id: str, path_template: str, path: str, query: dict) -> dict:
         document = await self._get_openapi()
         operation = document["paths"].get(path_template, {}).get("get")
@@ -213,8 +318,10 @@ class DolphinSchedulerClient:
             raise _network_error(exc) from exc
         if 300 <= response.status_code < 400:
             raise DSClientError("redirect_rejected", "DS API 返回重定向，已拒绝转发 Access Token", response.status_code)
-        if response.status_code in {401, 403}:
-            raise DSClientError("authentication_failed", "DS API 认证失败或当前 Token 无权读取该对象", response.status_code)
+        if response.status_code == 401:
+            raise DSClientError("authentication_failed", f"DS API 拒绝请求：Access Token 未认证或已失效（HTTP {response.status_code}）", response.status_code)
+        if response.status_code == 403:
+            raise DSClientError("permission_denied", f"DS API 拒绝请求：当前 Token 用户无权读取该对象（HTTP {response.status_code}）", response.status_code)
         if not response.is_success:
             raise DSClientError("upstream_error", f"DS API 返回 HTTP {response.status_code}", response.status_code)
         try:
@@ -230,7 +337,20 @@ class DolphinSchedulerClient:
 
 # Only operations explicitly reviewed in the bundled DS 3.2.0 safety map receive
 # a risk label. Runtime tool calls still require exact operationId/path matching.
+_PROJECT = "/projects/{projectCode}"
+_DEPLOYMENT_OPERATIONS = {
+    "genTaskCodeList": ("get", _PROJECT + "/task-definition/gen-task-codes"),
+    "createProcessDefinition": ("post", _PROJECT + "/process-definition"),
+    "releaseProcessDefinition": ("post", _PROJECT + "/process-definition/{code}/release"),
+    "createSchedule_1": ("post", _PROJECT + "/schedules"),
+    "updateSchedule_1": ("put", _PROJECT + "/schedules/{id}"),
+    "offlineSchedule": ("post", _PROJECT + "/schedules/{id}/offline"),
+    "publishScheduleOnline": ("post", _PROJECT + "/schedules/{id}/online"),
+}
+
 _READ_ONLY_OPERATIONS = {
+    ("GET", "/projects", "queryProjectListPaging_1"),
+    ("GET", "/projects/{projectCode}/process-definition", "queryProcessDefinitionListPaging"),
     ("GET", "/projects/{projectCode}/process-definition/{code}", "queryProcessDefinitionByCode"),
     ("GET", "/projects/{projectCode}/process-instances", "queryProcessInstanceList"),
     ("GET", "/projects/{projectCode}/process-instances/{id}", "queryProcessInstanceById"),
@@ -241,7 +361,9 @@ _READ_ONLY_OPERATIONS = {
 
 
 def _operation_risk(method: str, path: str, operation_id: str | None) -> str:
-    return "read_only_reviewed" if (method, path, operation_id) in _READ_ONLY_OPERATIONS else "unclassified"
+    if (method, path, operation_id) in _READ_ONLY_OPERATIONS:
+        return "read_only_reviewed"
+    return "unclassified"
 
 
 def _network_error(exc: httpx.HTTPError) -> DSClientError:

@@ -53,6 +53,8 @@ def test_sanitized_live_contract_fixture_lists_reviewed_get_operations_only():
     assert fixture["info"]["version"] == "3.2.0"
     assert "servers" not in fixture
     assert set(fixture["paths"]) == {
+        "/projects",
+        "/projects/{projectCode}/process-definition",
         "/projects/{projectCode}/process-definition/{code}",
         "/projects/{projectCode}/process-instances",
         "/projects/{projectCode}/process-instances/{id}",
@@ -63,6 +65,51 @@ def test_sanitized_live_contract_fixture_lists_reviewed_get_operations_only():
     for path, item in fixture["paths"].items():
         operation = item["get"]
         assert _operation_risk("GET", path, operation["operationId"]) == "read_only_reviewed"
+
+
+def test_create_project_uses_only_exact_reviewed_contract_and_never_follows_redirects():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path, dict(request.url.params), request.headers.get('token')))
+        if request.url.path.endswith('/v3/api-docs'):
+            return httpx.Response(200, json={
+                'info': {'title': 'DolphinScheduler API', 'version': '3.2.0'},
+                'paths': {'/projects': {'post': {
+                    'operationId': 'createProject',
+                    'parameters': [
+                        {'name': 'name', 'in': 'query', 'required': True},
+                        {'name': 'description', 'in': 'query', 'required': False},
+                    ],
+                    'responses': {'200': {'description': 'ok'}},
+                }}},
+            })
+        return httpx.Response(200, json={'code': 0, 'data': {'code': 123, 'name': 'Example Project'}})
+
+    client = DolphinSchedulerClient(
+        DSSettings('https://ds.example.test/dolphinscheduler', 'test-token'),
+        transport=httpx.MockTransport(handler),
+    )
+    result = asyncio.run(client.create_project('Example Project', 'local test'))
+    assert result['data'] == {'code': 123, 'name': 'Example Project'}
+    assert calls[-1] == ('POST', '/dolphinscheduler/projects', {'name': 'Example Project', 'description': 'local test'}, 'test-token')
+    assert _operation_risk('POST', '/projects', 'createProject') == 'unclassified'
+
+
+def test_create_project_refuses_unreviewed_or_body_contracts():
+    for operation in [
+        {'operationId': 'createProject_2', 'parameters': [{'name': 'name', 'in': 'query', 'required': True}]},
+        {'operationId': 'createProject', 'parameters': [], 'requestBody': {'required': True}},
+    ]:
+        client = DolphinSchedulerClient(
+            DSSettings('https://ds.example.test/dolphinscheduler', 'secret'),
+            transport=httpx.MockTransport(lambda request, op=operation: httpx.Response(200, json={
+                'info': {'title': 'DolphinScheduler API', 'version': '3.2.0'},
+                'paths': {'/projects': {'post': op}},
+            })),
+        )
+        with pytest.raises(DSClientError):
+            asyncio.run(client.create_project('Example Project'))
 
 
 def test_public_http_url_is_rejected_and_private_intranet_http_is_allowed():
@@ -184,6 +231,131 @@ def test_schedule_contract_requires_exact_operation_and_query_arguments_and_hand
     with pytest.raises(DSClientError) as mismatch:
         asyncio.run(other.list_schedules("123", "55", 1, 20))
     assert mismatch.value.code == "operation_unavailable"
+
+
+def test_project_and_workflow_definition_paging_use_exact_v1_contract():
+    paths = {
+        "/projects": {"get": {"operationId": "queryProjectListPaging_1", "parameters": [
+            {"name": "pageNo", "in": "query", "required": True},
+            {"name": "pageSize", "in": "query", "required": True},
+            {"name": "searchVal", "in": "query"},
+        ]}},
+        "/projects/{projectCode}/process-definition": {"get": {"operationId": "queryProcessDefinitionListPaging", "parameters": [
+            {"name": "projectCode", "in": "path", "required": True},
+            {"name": "pageNo", "in": "query", "required": True},
+            {"name": "pageSize", "in": "query", "required": True},
+        ]}},
+        "/v2/projects": {"get": {"operationId": "queryProjectListPaging", "parameters": [
+            {"name": "pageNo", "in": "query", "required": True},
+            {"name": "pageSize", "in": "query", "required": True},
+        ]}},
+    }
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        if request.url.path.endswith("/v3/api-docs"):
+            return httpx.Response(200, json={"info": {"version": "3.2.0"}, "paths": paths})
+        return httpx.Response(200, json={"code": 0, "data": {"total": 0, "totalList": []}})
+
+    client = DolphinSchedulerClient(DSSettings("https://ds.example.test/dolphinscheduler", "token"), httpx.MockTransport(handler))
+    asyncio.run(client.list_projects(2, 25))
+    asyncio.run(client.list_workflow_definitions("12", 3, 20))
+    assert [request.url.path for request in seen] == [
+        "/dolphinscheduler/v3/api-docs",
+        "/dolphinscheduler/projects",
+        "/dolphinscheduler/projects/12/process-definition",
+    ]
+    assert dict(seen[1].url.params.multi_items()) == {"pageNo": "2", "pageSize": "25"}
+    assert seen[1].headers["token"] == "token"
+    assert dict(seen[2].url.params.multi_items()) == {"pageNo": "3", "pageSize": "20"}
+    assert seen[2].headers["token"] == "token"
+
+    unsuffixed = {"info": {"version": "3.2.0"}, "paths": {
+        "/projects": {"get": {"operationId": "queryProjectListPaging", "parameters": []}},
+        "/v2/projects": {"get": {"operationId": "queryProjectListPaging_1", "parameters": []}},
+    }}
+    stale_client = DolphinSchedulerClient(
+        DSSettings("https://ds.example.test", "token"),
+        httpx.MockTransport(lambda _request: httpx.Response(200, json=unsuffixed)),
+    )
+    with pytest.raises(DSClientError) as error:
+        asyncio.run(stale_client.list_projects(1, 20))
+    assert error.value.code == "operation_unavailable"
+    assert "queryProjectListPaging_1" in error.value.message
+
+    wrong_workflow = {"info": {"version": "3.2.0"}, "paths": {
+        "/projects/{projectCode}/process-definition": {"get": {"operationId": "queryProcessDefinitionByCode", "parameters": []}},
+    }}
+    other = DolphinSchedulerClient(
+        DSSettings("https://ds.example.test", "token"),
+        httpx.MockTransport(lambda _request: httpx.Response(200, json=wrong_workflow)),
+    )
+    with pytest.raises(DSClientError) as workflow_error:
+        asyncio.run(other.list_workflow_definitions("12", 1, 20))
+    assert workflow_error.value.code == "operation_unavailable"
+
+
+def test_project_paging_rejects_incomplete_or_unreviewed_parameter_contracts():
+    def client_with(parameters):
+        document = {"info": {"version": "3.2.0"}, "paths": {
+            "/projects": {"get": {"operationId": "queryProjectListPaging_1", "parameters": parameters}},
+        }}
+        return DolphinSchedulerClient(
+            DSSettings("https://ds.example.test", "token"),
+            httpx.MockTransport(lambda _request: httpx.Response(200, json=document)),
+        )
+
+    with pytest.raises(DSClientError) as extra_required:
+        asyncio.run(client_with([
+            {"name": "pageNo", "in": "query", "required": True},
+            {"name": "pageSize", "in": "query", "required": True},
+            {"name": "searchVal", "in": "query", "required": True},
+        ]).list_projects(1, 20))
+    assert extra_required.value.code == "contract_mismatch"
+
+    with pytest.raises(DSClientError) as undeclared:
+        asyncio.run(client_with([
+            {"name": "pageNo", "in": "query", "required": True},
+        ]).list_projects(1, 20))
+    assert undeclared.value.code == "contract_mismatch"
+
+
+def test_read_operation_auth_and_permission_denials_are_distinct_without_body():
+    document = {"info": {"version": "3.2.0"}, "paths": {
+        "/projects": {"get": {"operationId": "queryProjectListPaging_1", "parameters": [
+            {"name": "pageNo", "in": "query", "required": True},
+            {"name": "pageSize", "in": "query", "required": True},
+        ]}},
+    }}
+
+    def failing(status):
+        def handler(request):
+            if request.url.path.endswith("/v3/api-docs"):
+                return httpx.Response(200, json=document)
+            return httpx.Response(status, text="secret-upstream-body")
+        return DolphinSchedulerClient(DSSettings("https://ds.example.test", "token"), httpx.MockTransport(handler))
+
+    with pytest.raises(DSClientError) as unauthorized:
+        asyncio.run(failing(401).list_projects(1, 20))
+    assert unauthorized.value.code == "authentication_failed"
+    assert unauthorized.value.status_code == 401
+    assert "HTTP 401" in unauthorized.value.message
+    assert "secret-upstream-body" not in unauthorized.value.message
+
+    with pytest.raises(DSClientError) as forbidden:
+        asyncio.run(failing(403).list_projects(1, 20))
+    assert forbidden.value.code == "permission_denied"
+    assert forbidden.value.status_code == 403
+    assert "HTTP 403" in forbidden.value.message
+    assert "secret-upstream-body" not in forbidden.value.message
+
+
+def test_project_list_risk_requires_the_suffixed_v1_operation_id():
+    assert _operation_risk("GET", "/projects", "queryProjectListPaging_1") == "read_only_reviewed"
+    assert _operation_risk("GET", "/projects", "queryProjectListPaging") == "unclassified"
+    assert _operation_risk("GET", "/v2/projects", "queryProjectListPaging") == "unclassified"
+    assert _operation_risk("GET", "/projects/{projectCode}/process-definition", "queryProcessDefinitionListPaging") == "read_only_reviewed"
 
 
 def test_log_contract_uses_bounded_paging_query_and_rejects_missing_required_fields():

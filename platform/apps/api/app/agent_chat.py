@@ -171,7 +171,7 @@ async def _run_cli(provider_id: str, messages: list[ChatMessage], workspace: Pat
                 continue
             if event.get("type") == "message_end":
                 message = event.get("message", {})
-                if message.get("role") == "assistant":
+                if isinstance(message, dict) and message.get("role") == "assistant":
                     content = message.get("content", [])
                     if isinstance(content, str):
                         response_text = content

@@ -52,6 +52,22 @@ def test_policy_requires_exact_change_approval_and_blocks_disallowed_actions():
     assert _evaluate(service, action="unclassified", approval_id="approval-1").outcome == "denied"
 
 
+def test_project_create_is_default_deny_and_requires_allowlist_and_confirmation():
+    service = PolicyService(_settings(
+        allowed_actions=frozenset({'project.create'}),
+        allowed_project_create_names=frozenset({'研发项目'}),
+        project_create_contract_reviewed=True,
+        approval_required=True,
+    ))
+    assert service.evaluate_project_create(name='研发项目', operation_id='createProject', confirmation='wrong').outcome == 'denied'
+    assert service.evaluate_project_create(name='其他项目', operation_id='createProject', confirmation='CREATE PROJECT: 其他项目').outcome == 'denied'
+    assert service.evaluate_project_create(name='研发项目', operation_id='unreviewed', confirmation='CREATE PROJECT: 研发项目').outcome == 'denied'
+    decision = service.evaluate_project_create(
+        name='研发项目', operation_id='createProject', confirmation='CREATE PROJECT: 研发项目',
+    )
+    assert decision.outcome == 'allowed' and decision.risk == 'high'
+
+
 def test_production_requires_approval_even_if_global_approval_disabled():
     service = PolicyService(_settings(approval_required=False, production_projects=frozenset({"12"})))
     decision = _evaluate(service)

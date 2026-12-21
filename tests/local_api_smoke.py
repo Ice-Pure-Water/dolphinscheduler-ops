@@ -57,7 +57,7 @@ definition = {
 project = "/projects/{projectCode}"
 defs = project + "/process-definition/{code}"
 paths = {
-    "/projects": "queryProjectListPaging",
+    "/projects": "queryProjectListPaging_1",
     project + "/process-definition": "queryProcessDefinitionListPaging",
     defs: "queryProcessDefinitionByCode",
     defs + "/tasks": "getNodeListByDefinitionCode",
