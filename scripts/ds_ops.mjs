@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // DolphinScheduler 3.2.0 operations with OpenAPI operationId guards.
 import process from 'node:process';
+import { isIP } from 'node:net';
 import { runLifecycle } from './ds_lifecycle.mjs';
 import { uploadResource } from './ds_resource.mjs';
 import { requireId, waitRun } from './ds_tracking.mjs';
@@ -9,13 +10,31 @@ import { readFile, writeFile } from 'node:fs/promises';
 const args = process.argv.slice(2);
 const command = args[0];
 const opts = {};
-for (let i=1;i<args.length;i++) if(args[i].startsWith('--')) opts[args[i].slice(2)]=args[++i];
+for (let i=1;i<args.length;i++) {
+  if(!args[i].startsWith('--')) continue;
+  const name=args[i].slice(2);
+  const value=args[++i];
+  if(name==='global-param' && Object.hasOwn(opts,name)) opts[name]=Array.isArray(opts[name])?[...opts[name],value]:[opts[name],value];
+  else opts[name]=value;
+}
 const base = process.env.DS_URL;
 const token = process.env.DS_TOKEN;
 if (!base || !token) throw new Error('Set DS_URL and DS_TOKEN in the environment');
 const url = new URL(base);
 if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('DS_URL must be a credential-free service root');
-if (url.protocol === 'http:' && !['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)) {
+function isTrustedIntranetHost(hostname) {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (isIP(host) === 4) {
+    const octets = host.split('.').map(Number);
+    return octets[0] === 10 || octets[0] === 127 ||
+      (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) ||
+      (octets[0] === 192 && octets[1] === 168) ||
+      (octets[0] === 169 && octets[1] === 254);
+  }
+  return isIP(host) === 6 && (/^(fc|fd)/i.test(host) || /^fe[89ab]/i.test(host) || host === '::1');
+}
+if (url.protocol === 'http:' && !isTrustedIntranetHost(url.hostname)) {
   throw new Error(`HTTPS required for remote DS credentials: ${base}`);
 }
 let spec;
@@ -260,7 +279,9 @@ if (command === 'wait-run') {
     let p=t.taskParams??{}; if(typeof p==='string'){try{p=JSON.parse(p)}catch{p={}}}
     const sql=String(p.sql??p.rawScript??p.script??'');
     const refs=[...sql.matchAll(/\b(FROM|JOIN|INTO|UPDATE|DELETE\s+FROM)\s+`?([A-Za-z0-9_]+\.[A-Za-z0-9_]+)`?/gi)].map(m=>({operation:m[1].toUpperCase().replace(/\s+/g,' '),table:m[2]}));
-    return {name:t.name,taskType:t.taskType,code:t.code,version:t.version,tableReferences:refs};
+    return {name:t.name,taskType:t.taskType,code:t.code,version:t.version,
+      ...(t.taskType==='SUB_PROCESS'?{subProcessCode:p.processDefinitionCode,subProcessVersion:p.processDefinitionVersion}:{}),
+      tableReferences:refs};
   });
   const relationStats=detail.processTaskRelationList.map(r=>({preTaskCode:r.preTaskCode,preTaskVersion:r.preTaskVersion,postTaskCode:r.postTaskCode,postTaskVersion:r.postTaskVersion}));
   if(opts.diagnose) { console.error(JSON.stringify({processKeys:Object.keys(d),locationsType:typeof d.locations,locationsLength:String(d.locations??'').length,taskParamTypes:detail.taskDefinitionList.map(t=>[t.code,typeof t.taskParams]),taskCount:tasks.length,relationStats},null,2)); if(opts['diagnose-only']==='true') process.exit(0); }

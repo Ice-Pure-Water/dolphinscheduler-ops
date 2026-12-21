@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://data-dev-governance.local/contracts/project-overview.schema.json",
+  "title": "ProjectOverview",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "isDemo", "taskCount", "modules", "recentRuns"],
+  "properties": {
+    "id": { "type": "string", "minLength": 1 },
+    "name": { "type": "string", "minLength": 1 },
+    "isDemo": { "type": "boolean" },
+    "taskCount": { "type": "integer", "minimum": 0 },
+    "modules": { "type": "array", "items": { "type": "string" } },
+    "recentRuns": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "taskName", "status", "summary", "happenedAt"],
+        "properties": {
+          "id": { "type": "string" },
+          "taskName": { "type": "string" },
+          "status": { "type": "string" },
+          "summary": { "type": "string" },
+          "happenedAt": { "type": "string" }
+        }
+      }
+    }
+  }
+}

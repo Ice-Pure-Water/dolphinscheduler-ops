@@ -207,7 +207,7 @@ class API(http.server.BaseHTTPRequestHandler):
                 "post": {"operationId": "startProcessInstance"}
             }
             data["paths"][project + "/executors/execute"] = {
-                "post": {"operationId": "execute"}
+                "post": {"operationId": "execute_1"}
             }
             data["paths"]["/resources"] = {"post": {"operationId": "createResource"}}
             data["paths"]["/resources/list"] = {
@@ -365,6 +365,32 @@ def check(label, ok):
     print(("PASS " if ok else "FAIL ") + label)
     if not ok:
         failures.append(label)
+
+
+transport = load("ds_transport")
+trusted_urls = [
+    "http://127.0.0.1:12345/dolphinscheduler",
+    "http://192.168.10.20:8080/dolphinscheduler",
+    "http://172.16.1.35:12345/dolphinscheduler",
+    "http://10.4.2.1:12345/dolphinscheduler",
+    "http://[fd00::1]:12345/dolphinscheduler",
+]
+rejected_urls = [
+    "http://192.0.2.10:8080/dolphinscheduler",
+    "http://ds.example.test:8080/dolphinscheduler",
+]
+def rejects_http(url):
+    try:
+        transport.validate_endpoint(url)
+    except ValueError:
+        return True
+    return False
+
+check(
+    "HTTP allowed for loopback and private intranet addresses only",
+    all(transport.validate_endpoint(url) == url for url in trusted_urls)
+    and all(rejects_http(url) for url in rejected_urls),
+)
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -723,6 +749,10 @@ with tempfile.TemporaryDirectory() as tmp:
         "2035-01-01 00:00:00",
         "--to",
         "2035-01-02 00:00:00",
+        "--global-param",
+        "batch=20260101",
+        "--global-param",
+        "label=first=second",
         "--apply",
         "true",
     )
@@ -731,7 +761,9 @@ with tempfile.TemporaryDirectory() as tmp:
         r.returncode == 0
         and state["start_form"]["execType"] == ["COMPLEMENT_DATA"]
         and json.loads(state["start_form"]["scheduleTime"][0])["complementEndDate"]
-        == "2035-01-02 00:00:00",
+        == "2035-01-02 00:00:00"
+        and json.loads(state["start_form"]["startParams"][0])
+        == {"batch": "20260101", "label": "first=second"},
     )
     before = len(calls)
     r = cli("instance-action", "--id", "6", "--action", "stop", "--apply", "true")

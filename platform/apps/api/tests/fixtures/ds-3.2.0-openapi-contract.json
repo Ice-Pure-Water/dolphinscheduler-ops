@@ -1,0 +1,97 @@
+{
+  "_fixture": {
+    "kind": "sanitized-live-contract-excerpt",
+    "targetVersion": "3.2.0",
+    "source": "authorized current DS Web OpenAPI metadata",
+    "capturedOn": "2026-12-08",
+    "scope": "six explicitly reviewed read operations; no server URL, examples, credentials, or business records"
+  },
+  "openapi": "3.0.1",
+  "info": {
+    "title": "DolphinScheduler API",
+    "version": "3.2.0"
+  },
+  "paths": {
+    "/projects/{projectCode}/process-definition/{code}": {
+      "get": {
+        "operationId": "queryProcessDefinitionByCode",
+        "parameters": [
+          {"name": "projectCode", "in": "path", "required": true, "schema": {"type": "integer", "format": "int64"}},
+          {"name": "code", "in": "path", "required": true, "schema": {"type": "integer", "format": "int64"}}
+        ],
+        "responses": {"200": {"content": {"*/*": {"schema": {"$ref": "#/components/schemas/Result"}}}}}
+      }
+    },
+    "/projects/{projectCode}/process-instances": {
+      "get": {
+        "operationId": "queryProcessInstanceList",
+        "parameters": [
+          {"name": "projectCode", "in": "path", "required": true, "schema": {"type": "integer", "format": "int64"}},
+          {"name": "processDefineCode", "in": "query", "required": false, "schema": {"type": "integer", "format": "int64"}},
+          {"name": "searchVal", "in": "query", "required": false, "schema": {"type": "string"}},
+          {"name": "executorName", "in": "query", "required": false, "schema": {"type": "string"}},
+          {"name": "stateType", "in": "query", "required": false, "schema": {"type": "string"}},
+          {"name": "host", "in": "query", "required": false, "schema": {"type": "string"}},
+          {"name": "startDate", "in": "query", "required": false, "schema": {"type": "string"}},
+          {"name": "endDate", "in": "query", "required": false, "schema": {"type": "string"}},
+          {"name": "otherParamsJson", "in": "query", "required": false, "schema": {"type": "string"}},
+          {"name": "pageNo", "in": "query", "required": true, "schema": {"type": "integer", "format": "int32"}},
+          {"name": "pageSize", "in": "query", "required": true, "schema": {"type": "integer", "format": "int32"}}
+        ],
+        "responses": {"200": {"content": {"*/*": {"schema": {"$ref": "#/components/schemas/Result"}}}}}
+      }
+    },
+    "/projects/{projectCode}/process-instances/{id}": {
+      "get": {
+        "operationId": "queryProcessInstanceById",
+        "parameters": [
+          {"name": "projectCode", "in": "path", "required": true, "schema": {"type": "integer", "format": "int64"}},
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "format": "int32"}}
+        ],
+        "responses": {"200": {"content": {"*/*": {"schema": {"$ref": "#/components/schemas/Result"}}}}}
+      }
+    },
+    "/projects/{projectCode}/process-instances/{id}/tasks": {
+      "get": {
+        "operationId": "queryTaskListByProcessId",
+        "parameters": [
+          {"name": "projectCode", "in": "path", "required": true, "schema": {"type": "integer", "format": "int64"}},
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "format": "int32"}}
+        ],
+        "responses": {"200": {"content": {"*/*": {"schema": {"$ref": "#/components/schemas/Result"}}}}}
+      }
+    },
+    "/projects/{projectCode}/schedules": {
+      "get": {
+        "operationId": "queryScheduleListPaging",
+        "parameters": [
+          {"name": "projectCode", "in": "path", "required": true, "schema": {"type": "integer", "format": "int64"}},
+          {"name": "processDefinitionCode", "in": "query", "required": false, "schema": {"type": "integer", "format": "int64"}},
+          {"name": "searchVal", "in": "query", "required": false, "schema": {"type": "string"}},
+          {"name": "pageNo", "in": "query", "required": true, "schema": {"type": "integer", "format": "int32"}},
+          {"name": "pageSize", "in": "query", "required": true, "schema": {"type": "integer", "format": "int32"}},
+          {"name": "processDefinitionId", "required": true, "schema": {"type": "integer", "format": "int32"}}
+        ],
+        "responses": {"200": {"content": {"*/*": {"schema": {"$ref": "#/components/schemas/Result"}}}}}
+      }
+    },
+    "/log/detail": {
+      "get": {
+        "operationId": "queryLog_1",
+        "parameters": [
+          {"name": "taskInstanceId", "in": "query", "required": true, "schema": {"type": "integer", "format": "int32"}},
+          {"name": "skipLineNum", "in": "query", "required": true, "schema": {"type": "integer", "format": "int32"}},
+          {"name": "limit", "in": "query", "required": true, "schema": {"type": "integer", "format": "int32"}}
+        ],
+        "responses": {"200": {"content": {"*/*": {"schema": {"$ref": "#/components/schemas/ResultResponseTaskLog"}}}}}
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Result": {"type": "object", "properties": {"code": {"type": "integer", "format": "int32"}, "msg": {"type": "string"}, "data": {"type": "object"}, "failed": {"type": "boolean"}, "success": {"type": "boolean"}}},
+      "ResultResponseTaskLog": {"type": "object", "properties": {"code": {"type": "integer", "format": "int32"}, "msg": {"type": "string"}, "data": {"$ref": "#/components/schemas/ResponseTaskLog"}, "failed": {"type": "boolean"}, "success": {"type": "boolean"}}},
+      "ResponseTaskLog": {"type": "object"}
+    }
+  }
+}

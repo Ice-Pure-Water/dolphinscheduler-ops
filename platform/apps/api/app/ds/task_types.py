@@ -1,0 +1,136 @@
+"""Versioned and fail-closed DolphinScheduler task-type contracts."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass, field
+from hashlib import sha256
+import json
+from typing import Any
+
+
+class TaskTypeError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class TaskTypeContract:
+    ds_version: str
+    task_type: str
+    schema: dict[str, Any]
+    verification: str = "unverified"
+    read_enabled: bool = True
+    write_enabled: bool = False
+    test_enabled: bool = False
+    writable_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TaskTypeView:
+    task_type: str
+    registration: str
+    verification: str
+    read_enabled: bool
+    write_enabled: bool
+    raw_digest: str
+    raw_definition: dict[str, Any] = field(repr=False)
+
+
+class TaskTypeRegistry:
+    """Register only contracts tied to the exact DS version and plugin manifest."""
+
+    def __init__(self, ds_version: str, contracts: list[TaskTypeContract] | None = None):
+        self.ds_version = ds_version
+        self._contracts: dict[str, TaskTypeContract] = {}
+        for contract in contracts or []:
+            self.register(contract)
+
+    def register(self, contract: TaskTypeContract) -> None:
+        if contract.ds_version != self.ds_version:
+            raise TaskTypeError("任务类型契约版本与当前 DS 版本不匹配")
+        if not contract.task_type or contract.task_type in self._contracts:
+            raise TaskTypeError("任务类型名为空或重复")
+        if contract.verification not in {"unverified", "verified"}:
+            raise TaskTypeError("verification 状态无效")
+        if contract.write_enabled and (contract.verification != "verified" or not contract.writable_paths):
+            raise TaskTypeError("未验证或未声明字段白名单的任务类型不得启用写入")
+        self._contracts[contract.task_type] = contract
+
+    def inspect(self, raw_definition: dict[str, Any]) -> TaskTypeView:
+        raw = deepcopy(raw_definition)
+        task_type = str(raw.get("taskType", "UNKNOWN"))
+        contract = self._contracts.get(task_type)
+        canonical = json.dumps(raw, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return TaskTypeView(
+            task_type=task_type,
+            registration="registered" if contract else "unknown",
+            verification=contract.verification if contract else "unverified",
+            read_enabled=contract.read_enabled if contract else True,
+            write_enabled=bool(contract and contract.write_enabled and contract.verification == "verified"),
+            raw_digest=sha256(canonical.encode("utf-8")).hexdigest(),
+            raw_definition=raw,
+        )
+
+    def validate_write(self, task_type: str, task_params: dict[str, Any]) -> None:
+        contract = self._contracts.get(task_type)
+        if contract is None:
+            raise TaskTypeError("未知任务类型保持只读，拒绝修改")
+        if not contract.write_enabled or contract.verification != "verified":
+            raise TaskTypeError("该 DS 版本的任务类型尚未通过写入验证")
+        _validate_schema(task_params, contract.schema)
+
+    def apply_patch(self, raw_definition: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+        """Apply a top-level patch only when every changed field is explicitly allowed."""
+        task_type = str(raw_definition.get("taskType", "UNKNOWN"))
+        contract = self._contracts.get(task_type)
+        if contract is None:
+            raise TaskTypeError("未知任务类型保持只读，拒绝修改")
+        if not contract.write_enabled or contract.verification != "verified":
+            raise TaskTypeError("该 DS 版本的任务类型尚未通过写入验证")
+        if not set(patch).issubset(set(contract.writable_paths)):
+            raise TaskTypeError("变更字段不在该任务类型的白名单中")
+        updated = deepcopy(raw_definition)
+        updated.update(deepcopy(patch))
+        params = updated.get("taskParams")
+        if isinstance(params, str):
+            try:
+                parsed = json.loads(params)
+            except ValueError as exc:
+                raise TaskTypeError("taskParams 不是有效 JSON，拒绝重建") from exc
+            self.validate_write(task_type, parsed)
+            # Preserve the DS string encoding when no explicit taskParams patch occurred.
+            if "taskParams" not in patch:
+                updated["taskParams"] = params
+        elif isinstance(params, dict):
+            self.validate_write(task_type, params)
+        return updated
+
+
+def _validate_schema(value: Any, schema: dict[str, Any], path: str = "taskParams") -> None:
+    expected_type = schema.get("type")
+    checks = {
+        "object": lambda item: isinstance(item, dict),
+        "array": lambda item: isinstance(item, list),
+        "string": lambda item: isinstance(item, str),
+        "integer": lambda item: isinstance(item, int) and not isinstance(item, bool),
+        "number": lambda item: isinstance(item, (int, float)) and not isinstance(item, bool),
+        "boolean": lambda item: isinstance(item, bool),
+    }
+    if expected_type in checks and not checks[expected_type](value):
+        raise TaskTypeError(f"{path} 应为 {expected_type}")
+    if "enum" in schema and value not in schema["enum"]:
+        raise TaskTypeError(f"{path} 的值不在枚举范围内")
+    if isinstance(value, dict):
+        properties = schema.get("properties", {})
+        required = schema.get("required", [])
+        missing = [key for key in required if key not in value]
+        if missing:
+            raise TaskTypeError(f"{path} 缺少必需字段")
+        if schema.get("additionalProperties") is False and set(value) - set(properties):
+            raise TaskTypeError(f"{path} 含未声明字段")
+        for key, item in value.items():
+            if key in properties:
+                _validate_schema(item, properties[key], f"{path}.{key}")
+    if isinstance(value, list) and isinstance(schema.get("items"), dict):
+        for index, item in enumerate(value):
+            _validate_schema(item, schema["items"], f"{path}[{index}]")
