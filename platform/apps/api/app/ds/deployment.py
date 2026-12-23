@@ -436,7 +436,9 @@ class Deployment:
         self.authorize(request, {'absent': True}, [('definition.create', 'genTaskCodeList'),
                                                    ('definition.create', 'createProcessDefinition')])
         codes = await self.send('genTaskCodeList', {'genNum': len(steps)})
-        fields = definition_fields(self.name, steps, codes, worker)
+        fields = definition_fields(self.name, steps, codes, worker, description=description,
+                                   global_params=global_params, timeout=timeout,
+                                   execution_type=execution_type)
         if await self.find():
             raise ToolError('同名工作流已出现')
         created = await self.send('createProcessDefinition', fields)
