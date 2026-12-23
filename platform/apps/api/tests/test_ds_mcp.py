@@ -511,11 +511,18 @@ def test_workflow_definition_fields_support_sql_and_subprocess_steps():
             "processDefinitionCode": 202, "localParams": [],
         }),
     ]
-    fields = definition_fields("Test SQL + 子流程", steps, [101, 102], "default")
+    fields = definition_fields(
+        "Test SQL + 子流程", steps, [101, 102], "default",
+        description="保留 run_date 参数", global_params=[
+            {"prop": "run_date", "value": "$[yyyyMMdd]", "direct": "IN", "type": "VARCHAR"}
+        ],
+    )
     tasks = json.loads(fields["taskDefinitionJson"])
     assert [task["taskType"] for task in tasks] == ["SQL", "SUB_PROCESS"]
     assert json.loads(tasks[0]["taskParams"])["datasource"] == 34
     assert json.loads(tasks[1]["taskParams"])["processDefinitionCode"] == 202
+    assert json.loads(fields["globalParams"])[0]["prop"] == "run_date"
+    assert fields["description"] == "保留 run_date 参数"
 
 
 def test_workflow_definition_fields_reject_unknown_task_params():

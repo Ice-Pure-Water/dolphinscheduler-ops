@@ -96,6 +96,49 @@ def test_create_project_uses_only_exact_reviewed_contract_and_never_follows_redi
     assert _operation_risk('POST', '/projects', 'createProject') == 'unclassified'
 
 
+def test_update_process_definition_sends_large_dag_fields_as_form_body():
+    from urllib.parse import parse_qs
+
+    seen = {}
+    fields = {
+        "name": "Test workflow", "description": "", "globalParams": "[]", "locations": "[]",
+        "timeout": 0, "taskRelationJson": "[{\"preTaskCode\":0}]",
+        "taskDefinitionJson": "[{\"taskType\":\"SQL\",\"taskParams\":\"{\\\"sql\\\":\\\"SELECT 1\\\"}\"}]",
+        "executionType": "PARALLEL",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/v3/api-docs"):
+            operation = {
+                "operationId": "updateProcessDefinition",
+                "parameters": [
+                    {"name": "projectCode", "in": "path", "required": True},
+                    {"name": "code", "in": "path", "required": True},
+                    *[{"name": key, "in": "query", "required": True} for key in fields],
+                ],
+                "responses": {"200": {"description": "ok"}},
+            }
+            return httpx.Response(200, json={
+                "info": {"title": "DS API", "version": "3.2.0"},
+                "paths": {"/projects/{projectCode}/process-definition/{code}": {"put": operation}},
+            })
+        seen["query"] = dict(request.url.params)
+        seen["body"] = parse_qs(request.content.decode())
+        return httpx.Response(200, json={"code": 0, "data": {"code": 44}})
+
+    client = DolphinSchedulerClient(
+        DSSettings("https://ds.example.test/dolphinscheduler", "test-token"),
+        transport=httpx.MockTransport(handler),
+    )
+    result = asyncio.run(client.deploy_operation("updateProcessDefinition", "12", "44", fields))
+    assert result["data"]["code"] == 44
+    assert seen["query"]["name"] == "Test workflow"
+    assert "taskDefinitionJson" not in seen["query"]
+    assert "taskRelationJson" not in seen["query"]
+    assert seen["body"]["taskDefinitionJson"] == [fields["taskDefinitionJson"]]
+    assert seen["body"]["taskRelationJson"] == [fields["taskRelationJson"]]
+
+
 def test_create_project_refuses_unreviewed_or_body_contracts():
     for operation in [
         {'operationId': 'createProject_2', 'parameters': [{'name': 'name', 'in': 'query', 'required': True}]},
