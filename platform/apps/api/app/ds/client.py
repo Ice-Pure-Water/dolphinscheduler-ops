@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 import time
 import threading
 from collections import deque
@@ -246,7 +247,15 @@ class DolphinSchedulerClient:
         if str(body.get("code")) != "0" or body.get("success") is False:
             raw_code = body.get("code")
             safe_code = str(raw_code)[:32] if isinstance(raw_code, (str, int)) else "missing"
-            raise DSClientError("business_error", f"DS 未确认成功 {operation_id}（业务码 {safe_code}）")
+            detail = ""
+            raw_message = body.get("msg", body.get("message"))
+            if isinstance(raw_message, str):
+                match = re.search(r"request parameter ['\"]?([A-Za-z][A-Za-z0-9_]*)['\"]? is not valid", raw_message, re.I)
+                if not match:
+                    match = re.search(r"请求参数\[([A-Za-z][A-Za-z0-9_]*)\]无效", raw_message)
+                if match:
+                    detail = f"，无效参数 {match.group(1)}"
+            raise DSClientError("business_error", f"DS 未确认成功 {operation_id}（业务码 {safe_code}{detail}）")
         return body
 
     async def create_project(self, name: str, description: str = "") -> dict:
