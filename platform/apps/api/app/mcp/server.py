@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from app.ds.client import DSClientError, DSSettings, DolphinSchedulerClient
 from app.ds.definition_diff import preview_definition_change
-from app.ds.deployment import Deployment, Schedule, Step
+from app.ds.deployment import Deployment, Schedule, Step, TaskParamsUpdate
 from app.ds.policy import PolicyService, PolicySettings
 from app.database import Base, SessionLocal, engine
 from app.ds.jobs import JobConflict, create_change_set, create_job, record_tool_call, transition_job
@@ -119,6 +119,25 @@ class WorkflowDeployResponse(BaseModel):
     verified: bool
     created: bool = False
     schedule: dict[str, Any] | None = None
+
+
+class WorkflowDeleteResponse(BaseModel):
+    source: str = "dolphinscheduler"
+    projectCode: str
+    definitionCode: str
+    deleted: bool
+    verified: bool
+
+
+class WorkflowUpdateResponse(BaseModel):
+    source: str = "dolphinscheduler"
+    projectCode: str
+    definitionCode: str
+    version: str
+    releaseState: str
+    updatedTaskCodes: list[str]
+    schedulePreserved: bool
+    verified: bool
 
 
 class ScheduleStateResponse(BaseModel):
@@ -911,7 +930,7 @@ async def dolphinscheduler_create_workflow_offline(
     try:
         steps_parsed = [Step.model_validate(item) for item in steps]
     except Exception as exc:
-        raise ToolError(f"steps 不符合 SHELL 工作流步骤契约：{exc}") from exc
+        raise ToolError(f"steps 不符合支持的 SHELL/SQL/SUB_PROCESS 步骤契约：{exc}") from exc
     if not steps_parsed:
         raise ToolError("steps 不能为空")
     deployment = _deployment_for("create_workflow_offline", project_code, "", workflow_name, "", idempotency_key)
@@ -945,7 +964,7 @@ async def dolphinscheduler_save_workflow_offline(
     try:
         steps_parsed = [Step.model_validate(item) for item in steps]
     except Exception as exc:
-        raise ToolError(f"steps 不符合 SHELL 工作流步骤契约：{exc}") from exc
+        raise ToolError(f"steps 不符合支持的 SHELL/SQL/SUB_PROCESS 步骤契约：{exc}") from exc
     if not steps_parsed:
         raise ToolError("steps 不能为空")
     deployment = _deployment_for("save_workflow_offline", project_code, definition_code, workflow_name, workflow_version, idempotency_key)
@@ -965,6 +984,63 @@ async def dolphinscheduler_save_workflow_offline(
                                   definitionCode=definition_code, workflowName=workflow_name,
                                   version=str(root["version"]), releaseState=root["releaseState"],
                                   verified=True)
+
+
+@server.tool(annotations=ToolAnnotations(destructive_hint=True, open_world_hint=False))
+async def dolphinscheduler_update_workflow_offline(
+    project_code: str,
+    definition_code: str,
+    workflow_name: str,
+    task_updates: list[dict[str, Any]],
+    idempotency_key: str,
+    workflow_version: str = "",
+) -> WorkflowUpdateResponse:
+    """更新 OFFLINE 工作流中的已验证 SQL/SHELL/SUB_PROCESS taskParams 字段；保留其他任务、DAG、全局参数及调度。"""
+    project_code = project_code.strip()
+    definition_code = definition_code.strip()
+    workflow_name = workflow_name.strip()
+    if not project_code.isdecimal() or not definition_code.isdecimal() or not workflow_name:
+        raise ToolError("project_code、definition_code 与 workflow_name 必填")
+    if len(idempotency_key) < 16 or len(idempotency_key) > 128:
+        raise ToolError("idempotency_key 长度必须在 16–128 字符之间")
+    try:
+        updates = [TaskParamsUpdate.model_validate(item) for item in task_updates]
+    except Exception as exc:
+        raise ToolError(f"task_updates 契约无效：{exc}") from exc
+    deployment = _deployment_for("update_workflow_offline", project_code, definition_code, workflow_name,
+                                 workflow_version, idempotency_key)
+    result = await deployment.update_task_params(updates)
+    root = result["definition"]
+    _record_tool_audit("dolphinscheduler_update_workflow_offline", "success_verified")
+    return WorkflowUpdateResponse(source="dolphinscheduler", projectCode=project_code,
+                                  definitionCode=definition_code, version=str(root["version"]),
+                                  releaseState=root["releaseState"],
+                                  updatedTaskCodes=result["updatedTaskCodes"],
+                                  schedulePreserved=result["schedulePreserved"], verified=True)
+
+
+@server.tool(annotations=ToolAnnotations(destructive_hint=True, open_world_hint=False))
+async def dolphinscheduler_delete_workflow_offline(
+    project_code: str,
+    definition_code: str,
+    workflow_name: str,
+    idempotency_key: str,
+    workflow_version: str = "",
+) -> WorkflowDeleteResponse:
+    """删除无活动实例、无调度、且无子流程引用的 OFFLINE 工作流。"""
+    project_code = project_code.strip()
+    definition_code = definition_code.strip()
+    workflow_name = workflow_name.strip()
+    if not project_code.isdecimal() or not definition_code.isdecimal() or not workflow_name:
+        raise ToolError("project_code、definition_code 与 workflow_name 必填")
+    if len(idempotency_key) < 16 or len(idempotency_key) > 128:
+        raise ToolError("idempotency_key 长度必须在 16–128 字符之间")
+    deployment = _deployment_for("delete_workflow_offline", project_code, definition_code, workflow_name,
+                                 workflow_version, idempotency_key)
+    result = await deployment.delete_workflow_offline()
+    _record_tool_audit("dolphinscheduler_delete_workflow_offline", "success_verified")
+    return WorkflowDeleteResponse(source="dolphinscheduler", projectCode=project_code,
+                                  definitionCode=definition_code, deleted=result["deleted"], verified=True)
 
 
 @server.tool(annotations=ToolAnnotations(destructive_hint=True, open_world_hint=False))

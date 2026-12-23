@@ -221,8 +221,16 @@ class DolphinSchedulerClient:
         try:
             async with httpx.AsyncClient(transport=self._transport, follow_redirects=False,
                                          timeout=15, headers={"token": self._token}) as client:
-                # Keep scripts out of URLs, including in proxy logs.
-                response = await client.request(method, self.base_url + path, params=fields)
+                # DS 3.2 accepts update definition fields as request params. Keep the
+                # two large JSON arrays in a form body to avoid URI limits and proxy logs.
+                if operation_id == "updateProcessDefinition":
+                    body_keys = {"taskRelationJson", "taskDefinitionJson"}
+                    query = {key: value for key, value in fields.items() if key not in body_keys}
+                    body = {key: value for key, value in fields.items() if key in body_keys}
+                    response = await client.request(method, self.base_url + path, params=query,
+                                                    data=body, headers={"content-type": "application/x-www-form-urlencoded"})
+                else:
+                    response = await client.request(method, self.base_url + path, params=fields)
             if response.status_code in (401, 403):
                 raise DSClientError("permission_denied", f"DS 拒绝 {operation_id} (HTTP {response.status_code})")
             response.raise_for_status()
@@ -341,6 +349,8 @@ _PROJECT = "/projects/{projectCode}"
 _DEPLOYMENT_OPERATIONS = {
     "genTaskCodeList": ("get", _PROJECT + "/task-definition/gen-task-codes"),
     "createProcessDefinition": ("post", _PROJECT + "/process-definition"),
+    "updateProcessDefinition": ("put", _PROJECT + "/process-definition/{code}"),
+    "deleteProcessDefinitionByCode": ("delete", _PROJECT + "/process-definition/{code}"),
     "releaseProcessDefinition": ("post", _PROJECT + "/process-definition/{code}/release"),
     "createSchedule_1": ("post", _PROJECT + "/schedules"),
     "updateSchedule_1": ("put", _PROJECT + "/schedules/{id}"),

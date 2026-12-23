@@ -11,7 +11,16 @@ from app.mcp import server as mcp_module
 
 def test_mcp_registers_named_reads_and_default_deny_project_create():
     names = {tool.name for tool in asyncio.run(mcp_module.server.list_tools())}
-    assert names == {
+    write_tools = {
+        "dolphinscheduler_create_project",
+        "dolphinscheduler_create_workflow_offline",
+        "dolphinscheduler_save_workflow_offline",
+        "dolphinscheduler_update_workflow_offline",
+        "dolphinscheduler_delete_workflow_offline",
+        "dolphinscheduler_release_workflow",
+        "dolphinscheduler_set_schedule_state",
+    }
+    read_tools = {
         "dolphinscheduler_discover_capabilities",
         "dolphinscheduler_list_projects",
         "dolphinscheduler_list_workflow_definitions",
@@ -22,21 +31,10 @@ def test_mcp_registers_named_reads_and_default_deny_project_create():
         "dolphinscheduler_get_task_log",
         "dolphinscheduler_preview_workflow_change",
         "dolphinscheduler_get_write_policy_status",
-        "dolphinscheduler_create_project",
-        "dolphinscheduler_create_workflow_offline",
-        "dolphinscheduler_save_workflow_offline",
-        "dolphinscheduler_release_workflow",
-        "dolphinscheduler_set_schedule_state",
     }
+    assert names == read_tools | write_tools
     tools = {tool.name: tool for tool in asyncio.run(mcp_module.server.list_tools())}
-    write_tools = {
-        "dolphinscheduler_create_project",
-        "dolphinscheduler_create_workflow_offline",
-        "dolphinscheduler_save_workflow_offline",
-        "dolphinscheduler_release_workflow",
-        "dolphinscheduler_set_schedule_state",
-    }
-    for name in names - write_tools:
+    for name in read_tools:
         assert tools[name].annotations.read_only_hint is True
         assert tools[name].annotations.destructive_hint is not True
     for name in write_tools:
@@ -486,6 +484,49 @@ def test_deployment_write_tools_are_default_deny_and_do_not_connect_without_poli
             "project_code": "12", "definition_code": "44", "workflow_name": "Test ETL",
             "idempotency_key": "0123456789abcdef",
         }))
+    with pytest.raises(ToolError, match="总开关关闭"):
+        asyncio.run(mcp_module.server.call_tool("dolphinscheduler_update_workflow_offline", {
+            "project_code": "12", "definition_code": "44", "workflow_name": "Test ETL",
+            "task_updates": [{"task_code": "101", "task_type": "SUB_PROCESS",
+                              "patch": {"processDefinitionCode": 202}}],
+            "idempotency_key": "0123456789abcdef",
+        }))
+    with pytest.raises(ToolError, match="总开关关闭"):
+        asyncio.run(mcp_module.server.call_tool("dolphinscheduler_delete_workflow_offline", {
+            "project_code": "12", "definition_code": "44", "workflow_name": "Test ETL",
+            "idempotency_key": "0123456789abcdef",
+        }))
+
+
+def test_workflow_definition_fields_support_sql_and_subprocess_steps():
+    from app.ds.deployment import Step, definition_fields
+
+    steps = [
+        Step(id="ods", name="ODS SQL", task_type="SQL", dependencies=[], task_params={
+            "type": "STARROCKS", "datasource": 34, "sqlType": "1", "sql": "INSERT INTO ...",
+            "localParams": [], "preStatements": ["SET query_timeout = 86400"],
+            "postStatements": [], "resourceList": [], "displayRows": 10,
+        }),
+        Step(id="child", name="DWS 子流程", task_type="SUB_PROCESS", dependencies=["ods"], task_params={
+            "processDefinitionCode": 202, "localParams": [],
+        }),
+    ]
+    fields = definition_fields("Test SQL + 子流程", steps, [101, 102], "default")
+    tasks = json.loads(fields["taskDefinitionJson"])
+    assert [task["taskType"] for task in tasks] == ["SQL", "SUB_PROCESS"]
+    assert json.loads(tasks[0]["taskParams"])["datasource"] == 34
+    assert json.loads(tasks[1]["taskParams"])["processDefinitionCode"] == 202
+
+
+def test_workflow_definition_fields_reject_unknown_task_params():
+    from app.ds.deployment import Step, definition_fields
+
+    step = Step(id="sql", name="SQL", task_type="SQL", dependencies=[], task_params={
+        "type": "STARROCKS", "datasource": 34, "sqlType": "1", "sql": "SELECT 1",
+        "unreviewedField": "not allowed",
+    })
+    with pytest.raises(ToolError, match="task_params 校验失败"):
+        definition_fields("Test SQL", [step], [101], "default")
 
 
 def test_schedule_state_default_deny_blocks_without_policy(monkeypatch):

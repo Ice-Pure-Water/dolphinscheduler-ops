@@ -41,6 +41,8 @@ async def ds_workbench_status():
         {"name": "dolphinscheduler_create_project", "access": "write_default_deny"},
         {"name": "dolphinscheduler_create_workflow_offline", "access": "write_default_deny"},
         {"name": "dolphinscheduler_save_workflow_offline", "access": "write_default_deny"},
+        {"name": "dolphinscheduler_update_workflow_offline", "access": "write_default_deny"},
+        {"name": "dolphinscheduler_delete_workflow_offline", "access": "write_default_deny"},
         {"name": "dolphinscheduler_release_workflow", "access": "write_default_deny"},
         {"name": "dolphinscheduler_set_schedule_state", "access": "write_default_deny"},
     ]

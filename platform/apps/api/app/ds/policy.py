@@ -8,7 +8,7 @@ import os
 
 _HIGH_IMPACT = {
     "definition.create", "schedule.create",
-    "definition.update", "definition.release", "schedule.update", "schedule.online",
+    "definition.update", "definition.delete", "definition.release", "schedule.update", "schedule.online",
     "schedule.offline", "project.create", "workflow.start", "workflow.backfill", "instance.stop",
     "instance.pause", "instance.resume", "instance.rerun", "resource.write", "resource.delete",
 }
@@ -128,7 +128,7 @@ class PolicyService:
             return deny("超过每小时动作额度")
         if not cooldown_elapsed:
             return deny("操作冷却时间尚未结束")
-        if action in {"schedule.create", "definition.update", "definition.release", "schedule.update", "schedule.online", "schedule.offline"} and not no_active_instances:
+        if action in {"schedule.create", "definition.update", "definition.delete", "definition.release", "schedule.update", "schedule.online", "schedule.offline"} and not no_active_instances:
             return deny("未证明没有冲突的活动实例")
         in_production = project_code in self.settings.production_projects
         requires_approval = self.settings.approval_required or in_production
