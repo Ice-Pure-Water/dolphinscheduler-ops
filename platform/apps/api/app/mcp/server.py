@@ -938,8 +938,17 @@ async def dolphinscheduler_create_workflow_offline(
     if not steps_parsed:
         raise ToolError("steps 不能为空")
     deployment = _deployment_for("create_workflow_offline", project_code, "", workflow_name, "", idempotency_key)
-    root = await deployment.create(steps_parsed, worker_group.strip(), description=description,
-                                   global_params=global_params, timeout=timeout, execution_type=execution_type)
+    try:
+        root = await deployment.create(steps_parsed, worker_group.strip(), description=description,
+                                       global_params=global_params, timeout=timeout, execution_type=execution_type)
+    except DSClientError as exc:
+        deployment.finish(False)
+        _record_tool_audit("dolphinscheduler_create_workflow_offline", f"error:{exc.code}")
+        raise ToolError(f"DS 工作流创建失败（{exc.code}）：{exc.message}") from exc
+    except ToolError:
+        deployment.finish(False)
+        _record_tool_audit("dolphinscheduler_create_workflow_offline", "error:deployment_reconcile_required")
+        raise
     _record_tool_audit("dolphinscheduler_create_workflow_offline", "success_verified")
     return WorkflowDeployResponse(source="dolphinscheduler", projectCode=project_code,
                                   definitionCode=root["definitionCode"], workflowName=workflow_name,
