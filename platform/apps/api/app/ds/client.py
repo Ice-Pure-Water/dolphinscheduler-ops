@@ -241,8 +241,12 @@ class DolphinSchedulerClient:
             raise DSClientError("upstream_rejected", f"DS 拒绝 {operation_id}（HTTP {status}）", status) from exc
         except (httpx.HTTPError, ValueError) as exc:
             raise DSClientError("outcome_unknown", f"{operation_id} 结果未知，需要回读") from exc
-        if not isinstance(body, dict) or str(body.get("code")) != "0" or body.get("success") is False:
-            raise DSClientError("business_error", f"DS 未确认成功 {operation_id}")
+        if not isinstance(body, dict):
+            raise DSClientError("invalid_response", f"DS {operation_id} 响应不是对象")
+        if str(body.get("code")) != "0" or body.get("success") is False:
+            raw_code = body.get("code")
+            safe_code = str(raw_code)[:32] if isinstance(raw_code, (str, int)) else "missing"
+            raise DSClientError("business_error", f"DS 未确认成功 {operation_id}（业务码 {safe_code}）")
         return body
 
     async def create_project(self, name: str, description: str = "") -> dict:
