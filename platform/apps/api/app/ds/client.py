@@ -221,9 +221,10 @@ class DolphinSchedulerClient:
         try:
             async with httpx.AsyncClient(transport=self._transport, follow_redirects=False,
                                          timeout=15, headers={"token": self._token}) as client:
-                # DS 3.2 accepts update definition fields as request params. Keep the
-                # two large JSON arrays in a form body to avoid URI limits and proxy logs.
-                if operation_id == "updateProcessDefinition":
+                # DS 3.2 binds definition fields from request parameters. Keep the
+                # two large JSON arrays in a form body for create and update to avoid
+                # URI limits and proxy logs.
+                if operation_id in {"createProcessDefinition", "updateProcessDefinition"}:
                     body_keys = {"taskRelationJson", "taskDefinitionJson"}
                     query = {key: value for key, value in fields.items() if key not in body_keys}
                     body = {key: value for key, value in fields.items() if key in body_keys}
@@ -235,6 +236,9 @@ class DolphinSchedulerClient:
                 raise DSClientError("permission_denied", f"DS 拒绝 {operation_id} (HTTP {response.status_code})")
             response.raise_for_status()
             body = response.json()
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            raise DSClientError("upstream_rejected", f"DS 拒绝 {operation_id}（HTTP {status}）", status) from exc
         except (httpx.HTTPError, ValueError) as exc:
             raise DSClientError("outcome_unknown", f"{operation_id} 结果未知，需要回读") from exc
         if not isinstance(body, dict) or str(body.get("code")) != "0" or body.get("success") is False:
