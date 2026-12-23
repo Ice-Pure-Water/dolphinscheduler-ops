@@ -53,12 +53,25 @@ HTTP MCP 的 API key 只认证客户端到 MCP 的访问；它不替代 DS Acces
 | 写工具 | 用途 | 边界 |
 |---|---|---|
 | `dolphinscheduler_create_project` | 创建指定名称的 DS 项目 | 默认拒绝；需 `project.create` 动作白名单、`DS_ALLOWED_PROJECT_CREATE_NAMES` 精确名称白名单和完全匹配的确认短语 |
-| `dolphinscheduler_create_workflow_offline` | 按步骤创建 OFFLINE 工作流 | 默认拒绝；需 `definition.create` 动作白名单、项目白名单与新建工作流名称白名单 `DS_ALLOWED_WORKFLOW_CREATE_NAMES`；幂等，不覆盖 |
-| `dolphinscheduler_save_workflow_offline` | 核对既有 OFFLINE 工作流与步骤一致后保存 | 目标不存在或定义不一致时拒绝，不覆盖其他工作流 |
+| `dolphinscheduler_create_workflow_offline` | 按步骤创建 OFFLINE 工作流；首批支持 SQL、SHELL、SUB_PROCESS | 默认拒绝；需 `definition.create` 动作白名单、项目白名单与新建工作流名称白名单 `DS_ALLOWED_WORKFLOW_CREATE_NAMES`；幂等，不覆盖 |
+| `dolphinscheduler_save_workflow_offline` | 核对既有 OFFLINE 工作流与步骤一致 | 目标不存在或定义不一致时拒绝，不覆盖其他工作流 |
+| `dolphinscheduler_update_workflow_offline` | 更新 OFFLINE 工作流中 SQL/SHELL/SUB_PROCESS 的类型参数 | 默认拒绝；保留其他任务和 DAG；要求无活动实例、版本基线一致和写后回读 |
+| `dolphinscheduler_delete_workflow_offline` | 删除 OFFLINE 工作流 | 默认拒绝；要求无活动实例、无调度、且项目内无 SUB_PROCESS 引用；定义读取不完整时拒绝 |
 | `dolphinscheduler_release_workflow` | 发布工作流为 ONLINE | 默认拒绝；需 `definition.release` 动作白名单与项目/工作流白名单；幂等 |
 | `dolphinscheduler_set_schedule_state` | 启用或停用工作流定时 | 默认拒绝；需 `schedule.create/update/online/offline` 动作白名单；按现有告警/失败策略基线更新并写后回读验收，多条调度时拒绝自动变更 |
 
-其他实例启动、重跑、补数、资源写入仍未开放。写后回读验收未通过或回执不明时停止并读回，不盲目重试。
+SQL/SHELL/SUB_PROCESS 是当前首批具名写任务类型；SWITCH 与其他任务类型仍只读。其他实例启动、重跑、补数、资源写入仍未开放。所有写工具还需通过服务端 `DS_WRITE_ENABLED`、项目/工作流/动作 allowlist 和审批策略；写后回读验收未通过或回执不明时停止并读回，不盲目重试。
+
+创建步骤契约示例（省略幂等键与项目参数）：
+
+```json
+[
+  {"id":"ods","name":"ODS同步","task_type":"SQL","dependencies":[],"task_params":{"type":"STARROCKS","datasource":34,"sqlType":"1","sql":"INSERT INTO ...","localParams":[],"preStatements":[],"postStatements":[],"resourceList":[],"displayRows":10}},
+  {"id":"dws","name":"DWS加工","task_type":"SQL","dependencies":["ods"],"task_params":{"type":"STARROCKS","datasource":34,"sqlType":"1","sql":"INSERT INTO ...","localParams":[],"preStatements":[],"postStatements":[],"resourceList":[],"displayRows":10}}
+]
+```
+
+`SHELL` 保持兼容现有 `command` 字段；`SUB_PROCESS` 使用 `task_type` 和 `task_params.processDefinitionCode`。更新任务参数时，`task_updates` 项包含 `task_code`、`task_type` 和字段白名单内的 `patch`，例如切换子流程 code：`{"task_code":"<task code>","task_type":"SUB_PROCESS","patch":{"processDefinitionCode":123456789}}`。目标子流程必须属于同项目且可读取。
 
 ## 运行优化和热加载
 

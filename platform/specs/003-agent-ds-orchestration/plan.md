@@ -30,7 +30,9 @@
 
 ## 任务类型覆盖策略
 
-先枚举目标实例实际安装类型，再按风险分批适配：控制流与子工作流、SQL/数据库、Shell/Python、Spark/Flink/大数据、HTTP/通用插件、自定义插件。每种类型的 adapter 包括 schema 版本、输入/输出字段、敏感字段、结构校验、差异生成、原始字段保留及 fake DS/隔离 DS 测试。插件新增或 DS 升级先进入 `unknown/unverified`，不自动写入。
+先枚举目标实例实际安装类型，再按风险分批适配。首批覆盖已从 DS 3.2.0 定义读取到的 `SQL`、`SHELL`、`SUB_PROCESS`；每种类型限制可写 `taskParams` 字段，保留未修改任务与 DAG。其他类型（包括控制流 SWITCH、Spark/Flink/大数据、HTTP/通用插件、自定义插件）仍只读，禁止自动重建。插件新增或 DS 升级先进入 `unknown/unverified`，不自动写入。
+
+工作流删除必须基于完整项目分页清单，确认目标 OFFLINE、无活动实例、无调度，并扫描全部 workflow 的 SUB_PROCESS 引用；存在引用或定义读取不完整时 fail closed。
 
 ## 分阶段路线
 
@@ -44,7 +46,7 @@
 
 ### 阶段 2：任务类型适配和变更预览
 
-按真实插件目录实现类型 registry、无损读写模型、definition diff、结构预检、隔离测试入口。逐类型验收；未覆盖类型拒写。
+按目标 DS 3.2.0 代表定义实现 SQL、SHELL、SUB_PROCESS 的 taskParams contract；新增 create/update 离线工作流具名写工具，完整定义无损回读；未知类型拒写。删除工具要求无活动、无调度、无 SUB_PROCESS 引用，并保持默认拒绝策略。
 
 ### 阶段 3：受控写入和 Agent 作业
 
