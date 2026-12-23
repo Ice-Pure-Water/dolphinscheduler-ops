@@ -213,7 +213,7 @@ def definition_fields(name, steps, codes, worker, *, description='', global_para
                           environmentCode=-1, delayTime=0))
         for pre in [mapping[d] for d in step.dependencies] or [0]:
             edges.append(dict(preTaskCode=pre, postTaskCode=code, preTaskVersion=0 if not pre else 1,
-                              postTaskVersion=1, conditionType=0, conditionParams='{}', name=''))
+                              postTaskVersion=1, conditionType='NONE', conditionParams={}, name=''))
     return dict(name=name, description=description, locations=json.dumps(locations),
                 taskDefinitionJson=json.dumps(tasks, ensure_ascii=False),
                 taskRelationJson=json.dumps(edges, ensure_ascii=False),
