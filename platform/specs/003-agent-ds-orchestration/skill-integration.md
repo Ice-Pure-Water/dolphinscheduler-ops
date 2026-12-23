@@ -62,7 +62,7 @@ HTTP MCP 的 API key 只认证客户端到 MCP 的访问；它不替代 DS Acces
 
 SQL/SHELL/SUB_PROCESS 是当前首批具名写任务类型；SWITCH 与其他任务类型仍只读。其他实例启动、重跑、补数、资源写入仍未开放。所有写工具还需通过服务端 `DS_WRITE_ENABLED`、项目/工作流/动作 allowlist 和审批策略；写后回读验收未通过或回执不明时停止并读回，不盲目重试。
 
-创建步骤契约示例（省略幂等键与项目参数）：
+创建步骤契约示例（省略幂等键与项目参数）；workflow-level `global_params`、`description`、`timeout`、`execution_type` 作为创建工具的独立参数传入并回读核验：
 
 ```json
 [
@@ -71,7 +71,7 @@ SQL/SHELL/SUB_PROCESS 是当前首批具名写任务类型；SWITCH 与其他任
 ]
 ```
 
-`SHELL` 保持兼容现有 `command` 字段；`SUB_PROCESS` 使用 `task_type` 和 `task_params.processDefinitionCode`。更新任务参数时，`task_updates` 项包含 `task_code`、`task_type` 和字段白名单内的 `patch`，例如切换子流程 code：`{"task_code":"<task code>","task_type":"SUB_PROCESS","patch":{"processDefinitionCode":123456789}}`。目标子流程必须属于同项目且可读取。
+`SHELL` 保持兼容现有 `command` 字段；`SUB_PROCESS` 使用 `task_type` 和 `task_params.processDefinitionCode`。全局参数示例：`[{"prop":"run_date","value":"$[yyyyMMdd]","direct":"IN","type":"VARCHAR"}]`。更新任务参数时，`task_updates` 项包含 `task_code`、`task_type` 和字段白名单内的 `patch`，例如切换子流程 code：`{"task_code":"<task code>","task_type":"SUB_PROCESS","patch":{"processDefinitionCode":123456789}}`。目标子流程必须属于同项目且可读取。
 
 ## 运行优化和热加载
 

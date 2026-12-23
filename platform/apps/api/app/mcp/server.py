@@ -919,6 +919,10 @@ async def dolphinscheduler_create_workflow_offline(
     steps: list[dict[str, Any]],
     idempotency_key: str,
     worker_group: str = "",
+    description: str = "",
+    global_params: list[dict[str, Any]] | None = None,
+    timeout: int = 0,
+    execution_type: str = "PARALLEL",
 ) -> WorkflowDeployResponse:
     """按步骤创建 OFFLINE 工作流；重复调用返回既有工作流验收结果，不覆盖。"""
     project_code = project_code.strip()
@@ -934,7 +938,8 @@ async def dolphinscheduler_create_workflow_offline(
     if not steps_parsed:
         raise ToolError("steps 不能为空")
     deployment = _deployment_for("create_workflow_offline", project_code, "", workflow_name, "", idempotency_key)
-    root = await deployment.create(steps_parsed, worker_group.strip())
+    root = await deployment.create(steps_parsed, worker_group.strip(), description=description,
+                                   global_params=global_params, timeout=timeout, execution_type=execution_type)
     _record_tool_audit("dolphinscheduler_create_workflow_offline", "success_verified")
     return WorkflowDeployResponse(source="dolphinscheduler", projectCode=project_code,
                                   definitionCode=root["definitionCode"], workflowName=workflow_name,
@@ -952,6 +957,10 @@ async def dolphinscheduler_save_workflow_offline(
     workflow_version: str = "",
     worker_group: str = "",
     creation_key: str = "",
+    description: str | None = None,
+    global_params: list[dict[str, Any]] | None = None,
+    timeout: int | None = None,
+    execution_type: str | None = None,
 ) -> WorkflowDeployResponse:
     """核对既有 OFFLINE 工作流与本次步骤一致后保存；不一致或身份缺失时拒绝。"""
     project_code = project_code.strip()
@@ -976,8 +985,20 @@ async def dolphinscheduler_save_workflow_offline(
     codes = {t["name"]: t["code"] for t in data["taskDefinitionList"]}
     if not codes:
         raise ToolError("工作流没有任务，拒绝保存")
+    root = data["processDefinition"]
+    if description is None:
+        description = root.get("description") or ""
+    if global_params is None:
+        current = root.get("globalParams") or "[]"
+        global_params = json.loads(current) if isinstance(current, str) else current
+    if timeout is None:
+        timeout = int(root.get("timeout") or 0)
+    if execution_type is None:
+        execution_type = root.get("executionType") or "PARALLEL"
     from app.ds.deployment import definition_fields, verify_definition
-    fields = definition_fields(workflow_name, steps_parsed, [codes[s.name] for s in steps_parsed], worker_group.strip())
+    fields = definition_fields(workflow_name, steps_parsed, [codes[s.name] for s in steps_parsed], worker_group.strip(),
+                               description=description, global_params=global_params, timeout=timeout,
+                               execution_type=execution_type)
     verify_definition(data, fields)
     _record_tool_audit("dolphinscheduler_save_workflow_offline", "success_verified")
     return WorkflowDeployResponse(source="dolphinscheduler", projectCode=project_code,

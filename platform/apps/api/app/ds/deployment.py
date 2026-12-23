@@ -171,11 +171,29 @@ async def pages(fetch, key):
     raise ToolError('DS 分页不完整或总数变化')
 
 
-def definition_fields(name, steps, codes, worker):
+def definition_fields(name, steps, codes, worker, *, description='', global_params=None, timeout=0,
+                      execution_type='PARALLEL'):
     if not steps or len(steps) > 100 or len(steps) != len(set(codes)) or len(codes) != len(steps):
         raise ToolError('工作流任务数量或编码无效')
     if len({s.name for s in steps}) != len(steps) or len({s.id for s in steps}) != len(steps):
         raise ToolError('任务名称或标识重复')
+    if not isinstance(description, str) or not isinstance(timeout, int) or timeout < 0 or execution_type not in {'PARALLEL', 'SERIAL'}:
+        raise ToolError('工作流说明、timeout 或 executionType 无效')
+    workflow_params = global_params or []
+    if not isinstance(workflow_params, list):
+        raise ToolError('global_params 必须为数组')
+    seen_props = set()
+    for item in workflow_params:
+        if (not isinstance(item, dict) or set(item) != {'prop', 'value', 'direct', 'type'}
+                or not isinstance(item.get('prop'), str) or not item['prop'].strip()
+                or not isinstance(item.get('value'), str) or item.get('direct') not in {'IN', 'OUT'}
+                or not isinstance(item.get('type'), str) or not item['type'].strip()):
+            raise ToolError('global_params 项必须包含 prop/value/direct/type 且类型有效')
+        if re.search(r'pass|token|secret|credential|private.?key', item['prop'], re.IGNORECASE):
+            raise ToolError('global_params 禁止包含凭据类参数名')
+        if item['prop'] in seen_props:
+            raise ToolError('global_params prop 不能重复')
+        seen_props.add(item['prop'])
     mapping, levels, tasks, edges, locations = {}, {}, [], [], []
     for step, raw in zip(steps, codes):
         if not step.name.strip() or not re.fullmatch('[1-9][0-9]*', str(raw)):
@@ -187,17 +205,19 @@ def definition_fields(name, steps, codes, worker):
         locations.append(dict(taskCode=code, x=100 + 500 * layer, y=100 + 180 * list(levels.values()).count(layer)))
         levels[step.id] = layer
         mapping[step.id] = code
-        params = task_params_for_step(step)
+        task_params = task_params_for_step(step)
         tasks.append(dict(code=code, name=step.name, taskType=step.task_type,
-                          taskParams=json.dumps(params, ensure_ascii=False),
+                          taskParams=json.dumps(task_params, ensure_ascii=False),
                           taskPriority='MEDIUM', workerGroup=worker or 'default', flag='YES',
                           failRetryTimes=0, failRetryInterval=1, timeoutFlag='CLOSE', timeout=0,
                           environmentCode=-1, delayTime=0))
         for pre in [mapping[d] for d in step.dependencies] or [0]:
             edges.append(dict(preTaskCode=pre, postTaskCode=code, preTaskVersion=0 if not pre else 1,
                               postTaskVersion=1, conditionType=0, conditionParams='{}', name=''))
-    return dict(name=name, locations=json.dumps(locations), taskDefinitionJson=json.dumps(tasks, ensure_ascii=False),
-                taskRelationJson=json.dumps(edges, ensure_ascii=False), globalParams='[]')
+    return dict(name=name, description=description, locations=json.dumps(locations),
+                taskDefinitionJson=json.dumps(tasks, ensure_ascii=False),
+                taskRelationJson=json.dumps(edges, ensure_ascii=False),
+                globalParams=json.dumps(workflow_params, ensure_ascii=False), timeout=timeout, executionType=execution_type)
 
 
 def verify_definition(data, fields):
@@ -214,10 +234,20 @@ def verify_definition(data, fields):
     def edges(rows):
         return sorted((int(t['preTaskCode']), int(t['postTaskCode'])) for t in rows)
 
-    if (tasks(data['taskDefinitionList']) != tasks(unpack(fields['taskDefinitionJson'])) or
-            edges(data['processTaskRelationList']) != edges(unpack(fields['taskRelationJson'])) or
-            unpack(data['processDefinition']['locations']) != unpack(fields['locations'])):
-        raise ToolError('工作流任务、依赖或布局回读不一致')
+    root = data['processDefinition']
+    root_params = root.get('globalParams') or '[]'
+    if tasks(data['taskDefinitionList']) != tasks(unpack(fields['taskDefinitionJson'])):
+        raise ToolError('工作流任务回读不一致')
+    if edges(data['processTaskRelationList']) != edges(unpack(fields['taskRelationJson'])):
+        raise ToolError('工作流依赖回读不一致')
+    if unpack(root.get('locations') or '[]') != unpack(fields['locations']):
+        raise ToolError('工作流布局回读不一致')
+    if unpack(root_params) != unpack(fields['globalParams']):
+        raise ToolError('工作流全局参数回读不一致')
+    if (root.get('description') or '') != fields['description'] or int(root.get('timeout') or 0) != fields['timeout']:
+        raise ToolError('工作流说明或 timeout 回读不一致')
+    if (root.get('executionType') or 'PARALLEL') != fields['executionType']:
+        raise ToolError('工作流 executionType 回读不一致')
 
 
 class Deployment:
@@ -378,10 +408,14 @@ class Deployment:
             if version is not None and int(version) < 1:
                 raise ToolError('SUB_PROCESS processDefinitionVersion 必须为正整数')
 
-    async def create(self, steps, worker):
+    async def create(self, steps, worker, *, description='', global_params=None, timeout=0,
+                     execution_type='PARALLEL'):
         self.scope = self.name
-        request = self.request(steps=[s.model_dump() for s in steps], worker=worker)
-        fields = definition_fields(self.name, steps, list(range(1, len(steps)+1)), worker)
+        request = self.request(steps=[s.model_dump() for s in steps], worker=worker, description=description,
+                               global_params=global_params or [], timeout=timeout, execution_type=execution_type)
+        fields = definition_fields(self.name, steps, list(range(1, len(steps)+1)), worker,
+                                   description=description, global_params=global_params,
+                                   timeout=timeout, execution_type=execution_type)
         await self._verify_subprocess_targets(steps)
         await self.client.check_deployment_contract('genTaskCodeList', {'genNum'})
         await self.client.check_deployment_contract('createProcessDefinition', set(fields))
@@ -395,7 +429,9 @@ class Deployment:
             self.code = existing
             data = await self.definition()
             codes = {t['name']: t['code'] for t in data['taskDefinitionList']}
-            verify_definition(data, definition_fields(self.name, steps, [codes[s.name] for s in steps], worker))
+            verify_definition(data, definition_fields(self.name, steps, [codes[s.name] for s in steps], worker,
+                                                       description=description, global_params=global_params,
+                                                       timeout=timeout, execution_type=execution_type))
             return self.result(data['processDefinition'])
         self.authorize(request, {'absent': True}, [('definition.create', 'genTaskCodeList'),
                                                    ('definition.create', 'createProcessDefinition')])

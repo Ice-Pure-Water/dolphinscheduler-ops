@@ -34,7 +34,7 @@
 - [ ] T017 按类型逐类实现输入 schema 校验、定义 diff、无损序列化与隔离测试；覆盖目标环境最常用类型。
 - [ ] T018 对 workflow code、task code、关系、参数、资源、tenant、worker group、发布和 schedule 进行基线对比及变更预检。
 - [ ] T019 加入 DS 版本升级兼容矩阵与代表性 definition round-trip 测试，确认未修改字段不丢失。
-- [x] T033 将 `create_workflow_offline` 步骤契约扩展为 SQL、SHELL、SUB_PROCESS；按 DS 3.2.0 类型 schema 校验 taskParams，未知字段/任务类型 fail closed。
+- [x] T033 将 `create_workflow_offline` 步骤契约扩展为 SQL、SHELL、SUB_PROCESS；按 DS 3.2.0 类型 schema 校验 taskParams，保留并回读 workflow-level globalParams/description/timeout/executionType，未知字段/任务类型 fail closed。
 - [x] T034 新增离线工作流任务参数更新工具；支持已验证类型的白名单字段更新、定义/DAG/调度基线检查和写后回读。
 - [x] T035 新增 OFFLINE 工作流删除工具；完整扫描项目引用并拒绝删除仍被 SUB_PROCESS 引用的流程。
 - [ ] T036 为 SQL/SHELL/SUB_PROCESS 创建、SUB_PROCESS 引用切换、无引用删除和更新失败回读补齐 fake DS 回归用例；在验证前不启用生产写 allowlist。
