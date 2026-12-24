@@ -18,6 +18,7 @@ class FakeDS:
         self.docs = {}
         self.calls = []
         self.reject = False
+        self.updated_resources = ""
         self.schedule = {}
 
     async def check_deployment_contract(self, operation, fields):
@@ -61,6 +62,7 @@ class FakeDS:
             task = json.loads(fields["taskDefinitionJsonObj"])
             assert task["version"] == 1 and task["taskType"] == "SUB_PROCESS"
             task["version"] += 1
+            task["resourceIds"] = self.updated_resources
             task["taskParams"] = json.loads(task["taskParams"])
             doc = self.docs["44"]
             doc["taskDefinitionList"][0] = task
@@ -175,6 +177,13 @@ def test_change_subprocess_preserves_schedule(ds):
     assert update().verified
     assert ds.docs["44"]["taskDefinitionList"][0]["taskParams"]["processDefinitionCode"] == 22
     assert ds.calls == ["updateTaskDefinition_1"]
+
+
+def test_real_resource_drift_still_blocks_acceptance(ds):
+    parent(ds)
+    ds.updated_resources = "901"
+    with pytest.raises(ToolError, match="执行配置"):
+        update()
 
 
 def test_shared_task_blocks_single_node_write(ds):
