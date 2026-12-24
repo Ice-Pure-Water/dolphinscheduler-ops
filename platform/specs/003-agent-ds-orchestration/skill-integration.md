@@ -73,6 +73,8 @@ SQL/SHELL/SUB_PROCESS 是当前首批具名写任务类型；SWITCH 与其他任
 
 `SHELL` 保持兼容现有 `command` 字段；`SUB_PROCESS` 使用 `task_type` 和 `task_params.processDefinitionCode`。全局参数示例：`[{"prop":"run_date","value":"$[yyyyMMdd]","direct":"IN","type":"VARCHAR"}]`。更新任务参数时，`task_updates` 项包含 `task_code`、`task_type` 和字段白名单内的 `patch`，例如切换子流程 code：`{"task_code":"<task code>","task_type":"SUB_PROCESS","patch":{"processDefinitionCode":123456789}}`。目标子流程必须属于同项目且可读取。
 
+创建步骤可传 `description`、`environment_code`、`fail_retry_times` 和 `fail_retry_interval`（分钟）。模板使用 BATCH 和 NO 缓存。创建后按 code 回读任务执行配置。发布新流程使用已验收的创建幂等键作为 `creation_key`，服务端仍校验项目、名称、动作和审批。调度权限独立控制。命中 `10001` 时按 `references/update-failure-diagnosis.md` 核对最终任务和关系 JSON。
+
 ## 运行优化和热加载
 
 HTTP MCP 提供：

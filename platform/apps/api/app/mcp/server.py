@@ -945,7 +945,7 @@ async def dolphinscheduler_create_workflow_offline(
         deployment.finish(False)
         _record_tool_audit("dolphinscheduler_create_workflow_offline", f"error:{exc.code}")
         raise ToolError(f"DS 工作流创建失败（{exc.code}）：{exc.message}") from exc
-    except ToolError:
+    except (ToolError, ValueError, KeyError, TypeError):
         deployment.finish(False)
         _record_tool_audit("dolphinscheduler_create_workflow_offline", "error:deployment_reconcile_required")
         raise
@@ -1039,7 +1039,14 @@ async def dolphinscheduler_update_workflow_offline(
         raise ToolError(f"task_updates 契约无效：{exc}") from exc
     deployment = _deployment_for("update_workflow_offline", project_code, definition_code, workflow_name,
                                  workflow_version, idempotency_key)
-    result = await deployment.update_task_params(updates)
+    try:
+        result = await deployment.update_task_params(updates)
+    except DSClientError as exc:
+        deployment.finish(False)
+        raise ToolError(f"DS 工作流更新失败（{exc.code}），请回读定义和调度") from exc
+    except (ToolError, ValueError, KeyError, TypeError):
+        deployment.finish(False)
+        raise
     root = result["definition"]
     _record_tool_audit("dolphinscheduler_update_workflow_offline", "success_verified")
     return WorkflowUpdateResponse(source="dolphinscheduler", projectCode=project_code,
@@ -1067,7 +1074,14 @@ async def dolphinscheduler_delete_workflow_offline(
         raise ToolError("idempotency_key 长度必须在 16–128 字符之间")
     deployment = _deployment_for("delete_workflow_offline", project_code, definition_code, workflow_name,
                                  workflow_version, idempotency_key)
-    result = await deployment.delete_workflow_offline()
+    try:
+        result = await deployment.delete_workflow_offline()
+    except DSClientError as exc:
+        deployment.finish(False)
+        raise ToolError(f"DS 工作流删除失败（{exc.code}），请回读工作流列表") from exc
+    except (ToolError, ValueError, KeyError, TypeError):
+        deployment.finish(False)
+        raise
     _record_tool_audit("dolphinscheduler_delete_workflow_offline", "success_verified")
     return WorkflowDeleteResponse(source="dolphinscheduler", projectCode=project_code,
                                   definitionCode=definition_code, deleted=result["deleted"], verified=True)
@@ -1091,7 +1105,14 @@ async def dolphinscheduler_release_workflow(
     if len(idempotency_key) < 16 or len(idempotency_key) > 128:
         raise ToolError("idempotency_key 长度必须在 16–128 字符之间")
     deployment = _deployment_for("release_workflow", project_code, definition_code, workflow_name, workflow_version, idempotency_key)
-    root = await deployment.apply(None, "", "", creation_key)
+    try:
+        root = await deployment.apply(None, "", "", creation_key)
+    except DSClientError as exc:
+        deployment.finish(False)
+        raise ToolError(f"DS 工作流发布失败（{exc.code}），请回读定义和调度") from exc
+    except (ToolError, ValueError, KeyError, TypeError):
+        deployment.finish(False)
+        raise
     _record_tool_audit("dolphinscheduler_release_workflow", "success_verified")
     return WorkflowDeployResponse(source="dolphinscheduler", projectCode=project_code,
                                   definitionCode=definition_code, workflowName=workflow_name,
