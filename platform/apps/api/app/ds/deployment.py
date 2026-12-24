@@ -641,8 +641,14 @@ class Deployment:
         for task in after_tasks:
             code = str(task['code'])
             original = task_by_code[code]
-            if any(task.get(k) != original.get(k) for k in task_keys
-                   if k not in {'id', 'version', 'taskParams', 'userId', 'dependence'}):
+            # DS recomputes resourceIds on a single task update. Empty bindings
+            # may round-trip as "" even if the workflow log originally used null.
+            ignored = {'id', 'version', 'taskParams', 'userId', 'dependence'}
+            if (operation == 'updateTaskDefinition_1' and code == target
+                    and original.get('resourceIds') in (None, '') and task.get('resourceIds') in (None, '')
+                    and not changed[code].get('resourceList')):
+                ignored.add('resourceIds')
+            if any(task.get(k) != original.get(k) for k in task_keys if k not in ignored):
                 raise ToolError('任务执行配置回读不一致')
             if code not in changed and (task.get('version') != original.get('version')
                                         or task.get('taskParams') != original.get('taskParams')):
