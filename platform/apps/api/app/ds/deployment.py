@@ -178,7 +178,7 @@ async def pages(fetch, key):
 
 
 def definition_fields(name, steps, codes, worker, *, description='', global_params=None, timeout=0,
-                      execution_type='PARALLEL'):
+                      execution_type='PARALLEL', task_layout=None):
     if not steps or len(steps) > 100 or len(steps) != len(set(codes)) or len(codes) != len(steps):
         raise ToolError('工作流任务数量或编码无效')
     if len({s.name for s in steps}) != len(steps) or len({s.id for s in steps}) != len(steps):
@@ -223,6 +223,18 @@ def definition_fields(name, steps, codes, worker, *, description='', global_para
         for pre in [mapping[d] for d in step.dependencies] or [0]:
             edges.append(dict(preTaskCode=pre, postTaskCode=code, preTaskVersion=0 if not pre else 1,
                               postTaskVersion=1, conditionType='NONE', conditionParams={}, name=''))
+    if task_layout is not None:
+        if not isinstance(task_layout, dict) or set(task_layout) != set(mapping):
+            raise ToolError('任务坐标必须与任务标识一一对应')
+        locations = []
+        for step in steps:
+            point = task_layout.get(step.id)
+            if (not isinstance(point, dict) or set(point) != {'x', 'y'}
+                    or any(type(point.get(axis)) is not int or abs(point[axis]) > 100000 for axis in ('x', 'y'))):
+                raise ToolError('任务坐标无效')
+            locations.append(dict(taskCode=mapping[step.id], x=point['x'], y=point['y']))
+        if len({(point['x'], point['y']) for point in locations}) != len(locations):
+            raise ToolError('任务坐标重复')
     return dict(name=name, description=description, locations=json.dumps(locations),
                 taskDefinitionJson=json.dumps(tasks, ensure_ascii=False),
                 taskRelationJson=json.dumps(edges, ensure_ascii=False),
@@ -272,13 +284,18 @@ class Deployment:
         self.definition_digest = ""
         self.approved_definition = ""
         self.dispatch_error = None
+        self.result_instance_id = None
+        self.result_trigger_code = None
+        self.rollback_version = None
+        self.expected_version = None
 
     async def definition(self):
         data = (await self.client.get_workflow_definition(self.project, self.code))['data']
         root = data['processDefinition']
         if (str(root['projectCode']) != self.project or str(root['code']) != self.code or
                 root['name'] != self.name or not root['id'] or root['releaseState'] not in ('ONLINE', 'OFFLINE') or
-                not root['version'] or (self.version and str(root['version']) != self.version)):
+                not root['version'] or
+                (self.version and self.expected_version != 'rollback' and str(root['version']) != self.version)):
             raise ToolError('工作流身份、版本或状态不匹配')
         return data
 
@@ -349,7 +366,7 @@ class Deployment:
                     approval_change_digest=approval.change_digest if approval else None)
                 if decision.outcome == 'approval_required':
                     if created:
-                        request_approval(session, job, change)
+                        request_approval(session, job, change, requested_by='mcp-agent')
                         session.commit()
                     raise ToolError(f'需要审批，作业 {job.id}')
                 if decision.outcome != 'allowed':
@@ -373,7 +390,10 @@ class Deployment:
                              operation_id=operation, request=fields, outcome='dispatched', ds_object_id=target or None)
             session.commit()
         try:
-            response = await self.client.deploy_operation(operation, self.project, target, fields)
+            if operation == 'switchProcessDefinitionVersion':
+                response = await self.client.switch_workflow_version(self.project, self.code, self.rollback_version)
+            else:
+                response = await self.client.deploy_operation(operation, self.project, target, fields)
         except DSClientError as exc:
             self.dispatch_error = exc.code
             raise
@@ -399,6 +419,9 @@ class Deployment:
                     call.error_code = self.dispatch_error or error_code or 'readback_failed'
                 if call.operation_id == 'createProcessDefinition' and self.code:
                     call.ds_object_id = self.code
+                if call.operation_id == 'startProcessInstance' and self.result_trigger_code:
+                    call.ds_object_id = self.result_trigger_code
+            job.ds_instance_id = self.result_instance_id
             job.workflow_code = self.code
             transition_job(session, job, status=status, stage=stage, expected_revision=job.revision)
             session.commit()
@@ -457,13 +480,14 @@ class Deployment:
                 raise ToolError('SUB_PROCESS processDefinitionVersion 必须为正整数')
 
     async def create(self, steps, worker, *, description='', global_params=None, timeout=0,
-                     execution_type='PARALLEL'):
+                     execution_type='PARALLEL', task_layout=None):
         self.scope = self.name
         request = self.request(steps=[s.model_dump() for s in steps], worker=worker, description=description,
-                               global_params=global_params or [], timeout=timeout, execution_type=execution_type)
+                               global_params=global_params or [], timeout=timeout, execution_type=execution_type,
+                               task_layout=task_layout)
         fields = definition_fields(self.name, steps, list(range(1, len(steps)+1)), worker,
                                    description=description, global_params=global_params,
-                                   timeout=timeout, execution_type=execution_type)
+                                   timeout=timeout, execution_type=execution_type, task_layout=task_layout)
         if validate_definition_structure({
                 'taskDefinitionList': json.loads(fields['taskDefinitionJson']),
                 'processTaskRelationList': json.loads(fields['taskRelationJson'])}):
@@ -485,14 +509,14 @@ class Deployment:
             codes = {t['name']: t['code'] for t in data['taskDefinitionList']}
             verify_definition(data, definition_fields(self.name, steps, [codes[s.name] for s in steps], worker,
                                                        description=description, global_params=global_params,
-                                                       timeout=timeout, execution_type=execution_type))
+                                                       timeout=timeout, execution_type=execution_type, task_layout=task_layout))
             return {**self.result(data['processDefinition']), 'created': False}
         self.authorize(request, {'absent': True}, [('definition.create', 'genTaskCodeList'),
                                                    ('definition.create', 'createProcessDefinition')])
         codes = await self.send('genTaskCodeList', {'genNum': len(steps)})
         fields = definition_fields(self.name, steps, codes, worker, description=description,
                                    global_params=global_params, timeout=timeout,
-                                   execution_type=execution_type)
+                                   execution_type=execution_type, task_layout=task_layout)
         if await self.find():
             raise ToolError('同名工作流已出现')
         try:
@@ -759,6 +783,182 @@ class Deployment:
         self.finish(True)
         return {'result': result, 'definition': after_root, 'updatedTaskCodes': sorted(changed),
                 'schedulePreserved': True, 'verified': True}
+
+    async def start_workflow(self, *, start_params: dict[str, str] | None = None,
+                             worker_group: str = 'default', tenant_code: str = 'default',
+                             backfill_start: str | None = None, backfill_end: str | None = None) -> dict[str, Any]:
+        root, schedule = await self.snapshot()
+        if root.get('releaseState') != 'ONLINE':
+            raise ToolError('工作流必须 ONLINE 才能启动')
+        if self.version and str(root.get('version')) != self.version:
+            raise ToolError('工作流版本与请求不一致')
+        if not worker_group.strip() or not tenant_code.strip():
+            raise ToolError('worker group 和 tenant 必须非空')
+        params = start_params or {}
+        if not isinstance(params, dict) or len(params) > 100:
+            raise ToolError('启动参数数量无效')
+        global_value = root.get('globalParams') or '[]'
+        if isinstance(global_value, str):
+            try:
+                global_value = json.loads(global_value)
+            except ValueError as exc:
+                raise ToolError('工作流全局参数无法解析') from exc
+        allowed_params = {item.get('prop') for item in global_value
+                          if isinstance(item, dict) and item.get('direct') == 'IN'}
+        for key, value in params.items():
+            if (not isinstance(key, str) or key not in allowed_params or not isinstance(value, str)
+                    or re.search(r'pass|token|secret|credential|private.?key', key, re.I)):
+                raise ToolError('启动参数必须匹配非敏感的工作流 IN 参数名和值')
+        start_params_text = json.dumps(params, ensure_ascii=False, sort_keys=True) if params else None
+        backfill = backfill_start is not None or backfill_end is not None
+        schedule_time = ''
+        exec_type = 'START_PROCESS'
+        run_mode = None
+        if backfill:
+            if not backfill_start or not backfill_end:
+                raise ToolError('补数必须同时提供起止时间')
+            try:
+                first = datetime.strptime(backfill_start, '%Y-%m-%d %H:%M:%S')
+                last = datetime.strptime(backfill_end, '%Y-%m-%d %H:%M:%S')
+            except ValueError as exc:
+                raise ToolError('补数日期格式必须为 yyyy-MM-dd HH:mm:ss') from exc
+            if first.strftime('%Y-%m-%d %H:%M:%S') != backfill_start or last.strftime('%Y-%m-%d %H:%M:%S') != backfill_end:
+                raise ToolError('补数日期无效')
+            if last < first or last - first > timedelta(days=30):
+                raise ToolError('补数窗口必须有序且不超过 30 天')
+            schedule_time = json.dumps({'complementStartDate': backfill_start,
+                                        'complementEndDate': backfill_end}, ensure_ascii=False)
+            exec_type, run_mode = 'COMPLEMENT_DATA', 'RUN_MODE_SERIAL'
+        operation = 'startProcessInstance'
+        await self.client.check_deployment_contract(operation, {'processDefinitionCode', 'scheduleTime',
+            'failureStrategy', 'warningType', 'processInstancePriority', 'execType', 'workerGroup', 'tenantCode', 'version'})
+        action = 'workflow.backfill' if backfill else 'workflow.start'
+        request = self.request(action=action, start_params=params, backfill_start=backfill_start,
+                               backfill_end=backfill_end, worker_group=worker_group, tenant_code=tenant_code)
+        baseline = {'id': root.get('id'), 'version': root.get('version'), 'releaseState': root.get('releaseState'),
+                    'scheduleId': schedule.get('id'), 'scheduleReleaseState': schedule.get('releaseState')}
+        self.authorize(request, baseline, [(action, operation)])
+        latest, latest_schedule = await self.snapshot()
+        if latest != root or latest_schedule != schedule:
+            raise ToolError('启动前工作流或调度基线变化')
+        fields = {'processDefinitionCode': int(self.code), 'scheduleTime': schedule_time,
+                  'failureStrategy': 'END', 'warningType': 'NONE', 'processInstancePriority': 'MEDIUM',
+                  'workerGroup': worker_group, 'tenantCode': tenant_code, 'execType': exec_type,
+                  'version': int(root['version'])}
+        if run_mode:
+            fields['runMode'] = run_mode
+        if start_params_text:
+            fields['startParams'] = start_params_text
+        result = await self.send(operation, fields, '')
+        trigger = result.get('triggerCode', result.get('code')) if isinstance(result, dict) else result
+        if isinstance(trigger, bool) or not str(trigger).isdecimal() or int(str(trigger)) < 1:
+            raise ToolError('DS 未返回有效 triggerCode；启动结果待核对，禁止重试')
+        self.result_trigger_code = str(trigger)
+        payload = await self.client.list_instances_by_trigger(self.project, str(trigger))
+        rows = payload.get('data', payload) if isinstance(payload, dict) else payload
+        if isinstance(rows, dict):
+            rows = rows.get('totalList', rows.get('list'))
+        if not isinstance(rows, list) or not rows:
+            raise ToolError('启动已接受但 trigger 尚无实例回读；结果待核对，禁止重试')
+        instances = []
+        for row in rows:
+            if (not isinstance(row, dict) or str(row.get('processDefinitionCode')) != self.code
+                    or not row.get('id') or isinstance(row.get('id'), bool)):
+                raise ToolError('trigger 回读实例身份无效，结果待核对')
+            instances.append({'id': str(row['id']), 'state': row.get('state')})
+        if not backfill and len(instances) != 1:
+            raise ToolError('单次启动未能唯一关联一个实例，结果待核对')
+        self.result_instance_id = instances[0]['id'] if len(instances) == 1 else None
+        self.finish(True)
+        return {'accepted': True, 'triggerCode': str(trigger), 'instances': instances,
+                'instanceIds': [item['id'] for item in instances],
+                'backfill': backfill, 'version': str(root['version']), 'verified': True}
+
+    async def instance_action(self, instance_id: str, action: str) -> dict[str, Any]:
+        actions = {
+            'pause': ('PAUSE', {'RUNNING_EXECUTION'}, {'PAUSE', 'READY_PAUSE'}),
+            'stop': ('STOP', {'RUNNING_EXECUTION', 'READY_PAUSE'}, {'STOP', 'STOPPED'}),
+            'resume': ('RECOVER_SUSPENDED_PROCESS', {'PAUSE', 'STOP'}, {'RUNNING_EXECUTION'}),
+            'rerun': ('REPEAT_RUNNING', {'SUCCESS', 'FAILURE', 'STOP', 'PAUSE', 'BLOCK'}, {'RUNNING_EXECUTION'}),
+            'retry-failed': ('START_FAILURE_TASK_PROCESS', {'FAILURE'}, {'RUNNING_EXECUTION'}),
+        }
+        if action not in actions:
+            raise ToolError('实例动作未支持')
+        execute_type, allowed_states, terminal_states = actions[action]
+        if not re.fullmatch(r'[1-9][0-9]{0,9}', instance_id) or int(instance_id) > 2**31 - 1:
+            raise ToolError('instance_id 必须是正整数')
+        definition = await self.definition()
+        root = definition['processDefinition']
+        self.definition_digest = request_digest(definition)
+        instance_payload = await self.client.get_workflow_instance(self.project, self.code, instance_id)
+        instance = instance_payload.get('data', instance_payload)
+        if not isinstance(instance, dict) or str(instance.get('id')) != instance_id:
+            raise ToolError('实例身份回读不完整')
+        state = str(instance.get('state', '')).upper()
+        if state not in allowed_states:
+            raise ToolError(f'动作 {action} 与实例状态 {state or "unknown"} 不兼容')
+        execute = execute_type
+        operation = 'execute_1'
+        await self.client.check_deployment_contract(operation, {'processInstanceId', 'executeType'})
+        policy_action = {'pause': 'instance.pause', 'stop': 'instance.stop', 'resume': 'instance.resume',
+                         'rerun': 'instance.rerun', 'retry-failed': 'instance.rerun'}[action]
+        request = self.request(instance_id=instance_id, action=action, expected_state=state)
+        baseline = {'workflowId': root['id'], 'workflowVersion': root['version'],
+                    'workflowReleaseState': root['releaseState'], 'instanceId': instance_id,
+                    'instanceState': state, 'runTimes': instance.get('runTimes')}
+        self.authorize(request, baseline, [(policy_action, operation)])
+        current_definition = await self.definition()
+        if current_definition != definition:
+            raise ToolError('实例操作前工作流定义变化，停止派发')
+        current = (await self.client.get_workflow_instance(self.project, self.code, instance_id)).get('data')
+        if (not isinstance(current, dict) or str(current.get('id')) != instance_id
+                or str(current.get('state', '')).upper() != state):
+            raise ToolError('实例操作前状态变化，停止派发')
+        response = await self.send(operation, {'processInstanceId': int(instance_id), 'executeType': execute}, instance_id)
+        after = (await self.client.get_workflow_instance(self.project, self.code, instance_id)).get('data')
+        if not isinstance(after, dict) or str(after.get('id')) != instance_id or str(after.get('processDefinitionCode')) != self.code:
+            raise ToolError('实例操作已提交但写后身份回读失败，结果待核对')
+        observed = str(after.get('state', '')).upper()
+        confirmed = observed in terminal_states
+        self.result_instance_id = instance_id
+        self.finish(True)
+        return {'accepted': True, 'action': action, 'instanceId': instance_id,
+                'stateBefore': state, 'stateAfter': after.get('state'),
+                'transitionConfirmed': confirmed, 'result': response}
+
+    async def rollback_workflow_version(self, version: int) -> dict[str, Any]:
+        root, schedule = await self.snapshot()
+        if root.get('releaseState') != 'OFFLINE':
+            raise ToolError('历史版本切换要求工作流 OFFLINE')
+        if schedule and schedule.get('releaseState') == 'ONLINE':
+            raise ToolError('历史版本切换前必须保持调度 OFFLINE')
+        if type(version) is not int or version < 1 or version == int(root['version']):
+            raise ToolError('rollback version 必须是不同于当前版本的正整数')
+        await self.client.check_deployment_contract('switchProcessDefinitionVersion', set())
+        historical = await pages(lambda n: self.client.list_workflow_versions(self.project, self.code, n, 100), 'version')
+        if not any(int(item['version']) == version for item in historical):
+            raise ToolError('目标历史版本不在完整版本清单中')
+        request = self.request(target_version=version)
+        baseline = {'id': root['id'], 'version': root['version'], 'releaseState': root['releaseState'],
+                    'scheduleDigest': request_digest(schedule), 'definitionDigest': request_digest(await self.definition())}
+        self.authorize(request, baseline, [('definition.rollback', 'switchProcessDefinitionVersion')])
+        latest, latest_schedule = await self.snapshot()
+        if latest != root or latest_schedule != schedule:
+            raise ToolError('历史版本切换前工作流或调度基线变化')
+        self.rollback_version = version
+        self.expected_version = 'rollback'
+        await self.send('switchProcessDefinitionVersion', {}, self.code)
+        after = (await self.client.get_workflow_definition(self.project, self.code)).get('data', {})
+        updated = after.get('processDefinition') or {}
+        if (str(updated.get('code')) != self.code or str(updated.get('projectCode')) != self.project
+                or updated.get('name') != self.name or int(updated.get('version', 0)) != version
+                or updated.get('releaseState') != 'OFFLINE'):
+            raise ToolError('历史版本切换写后回读身份、版本或状态不匹配')
+        _, after_schedule = await self.snapshot()
+        if after_schedule != schedule:
+            raise ToolError('历史版本切换改变了调度基线')
+        self.finish(True)
+        return {'definition': updated, 'version': version, 'schedulePreserved': True, 'verified': True}
 
     async def _check_delete_references(self) -> None:
         rows = await pages(lambda n: self.client.list_workflow_definitions(self.project, n, 100), 'code')

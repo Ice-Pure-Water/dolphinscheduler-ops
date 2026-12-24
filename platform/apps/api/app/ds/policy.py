@@ -8,7 +8,7 @@ import os
 
 _HIGH_IMPACT = {
     "definition.create", "schedule.create",
-    "definition.update", "definition.delete", "definition.release", "schedule.update", "schedule.online",
+    "definition.update", "definition.delete", "definition.release", "definition.rollback", "schedule.update", "schedule.online",
     "schedule.offline", "project.create", "workflow.start", "workflow.backfill", "instance.stop",
     "instance.pause", "instance.resume", "instance.rerun", "resource.write", "resource.delete",
 }
@@ -34,6 +34,8 @@ class PolicySettings:
     allowed_project_create_names: frozenset[str] = frozenset()
     project_create_contract_reviewed: bool = False
     allowed_workflow_create_names: frozenset[str] = frozenset()
+    allowed_resource_prefixes: frozenset[str] = frozenset()
+    resource_delete_global_scan_confirmed: bool = False
     approval_required: bool = True
     hourly_action_limit: int = 20
     production_hourly_limit: int = 5
@@ -48,6 +50,8 @@ class PolicySettings:
             allowed_projects=csv("DS_ALLOWED_PROJECT_CODES"),
             allowed_workflows=csv("DS_ALLOWED_WORKFLOW_CODES"),
             allowed_workflow_create_names=csv("DS_ALLOWED_WORKFLOW_CREATE_NAMES"),
+            allowed_resource_prefixes=csv("DS_ALLOWED_RESOURCE_PREFIXES"),
+            resource_delete_global_scan_confirmed=os.getenv("DS_RESOURCE_DELETE_GLOBAL_SCAN_CONFIRMED", "false").strip().lower() in {"true", "1", "yes"},
             allowed_actions=csv("DS_ALLOWED_WRITE_ACTIONS"),
             production_projects=csv("DS_PRODUCTION_PROJECT_CODES"),
             allowed_project_create_names=csv("DS_ALLOWED_PROJECT_CREATE_NAMES"),
@@ -78,6 +82,33 @@ class PolicyService:
         if confirmation != f"CREATE PROJECT: {name}":
             return deny("缺少与项目名称完全匹配的人工确认短语")
         return PolicyDecision("allowed", action, risk, "写入开关、精确项目名称白名单和本次人工确认均匹配", False)
+
+    def evaluate_resource(self, *, action: str, project_code: str, full_name: str, operation_id: str,
+                          baseline_present: bool, idempotency_key: str, recent_action_count: int = 0,
+                          approval_id: str | None = None, proposed_change_digest: str | None = None,
+                          approval_change_digest: str | None = None) -> PolicyDecision:
+        risk = "high"
+        if action not in {"resource.write", "resource.delete"}:
+            return PolicyDecision("denied", action, risk, "资源动作未分级", False)
+        if action == "resource.delete" and not self.settings.resource_delete_global_scan_confirmed:
+            return PolicyDecision("denied", action, risk, "未确认 DS 账号可完整扫描所有项目资源引用", False)
+        if not self.settings.write_enabled:
+            return PolicyDecision("denied", action, risk, "DS 写操作总开关关闭", False)
+        if action not in self.settings.allowed_actions:
+            return PolicyDecision("denied", action, risk, "资源动作未列入 DS_ALLOWED_WRITE_ACTIONS", False)
+        if project_code not in self.settings.allowed_projects:
+            return PolicyDecision("denied", action, risk, "项目不在服务端 allowlist", False)
+        if not operation_id or not full_name or not any(full_name.startswith(prefix.rstrip("/") + "/") for prefix in self.settings.allowed_resource_prefixes):
+            return PolicyDecision("denied", action, risk, "资源目标不在 DS_ALLOWED_RESOURCE_PREFIXES", False)
+        if not baseline_present or len(idempotency_key) < 16:
+            return PolicyDecision("denied", action, risk, "缺少资源基线或幂等键", False)
+        limit = self.settings.production_hourly_limit if project_code in self.settings.production_projects else self.settings.hourly_action_limit
+        if recent_action_count >= limit:
+            return PolicyDecision("denied", action, risk, "超过每小时动作额度", False)
+        required = self.settings.approval_required or project_code in self.settings.production_projects
+        if required and (not approval_id or not proposed_change_digest or approval_change_digest != proposed_change_digest):
+            return PolicyDecision("approval_required", action, risk, "资源变更需要绑定当前内容摘要的审批", True)
+        return PolicyDecision("allowed", action, risk, "资源策略通过，仍需写后回读", required)
 
     def evaluate(
         self,
@@ -128,7 +159,7 @@ class PolicyService:
             return deny("超过每小时动作额度")
         if not cooldown_elapsed:
             return deny("操作冷却时间尚未结束")
-        if action in {"schedule.create", "definition.update", "definition.delete", "definition.release", "schedule.update", "schedule.online", "schedule.offline"} and not no_active_instances:
+        if action in {"schedule.create", "definition.update", "definition.delete", "definition.release", "definition.rollback", "schedule.update", "schedule.online", "schedule.offline"} and not no_active_instances:
             return deny("未证明没有冲突的活动实例")
         in_production = project_code in self.settings.production_projects
         requires_approval = self.settings.approval_required or in_production

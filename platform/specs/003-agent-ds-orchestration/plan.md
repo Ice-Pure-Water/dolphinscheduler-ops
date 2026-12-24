@@ -56,6 +56,70 @@
 
 建立有证据引用的失败诊断、修复 diff、隔离回测、审批/策略执行、运行终态和业务验收。自动修复逐 workflow allowlist 开启，默认关闭。
 
+
+## 2026-12-24 生命周期能力扩展
+
+### 目标实例 OpenAPI 发现
+
+目标 DS 3.2.0 实际 OpenAPI 声明以下 operation（声明存在不代表授权/可直接开放）：
+
+- `startProcessInstance` / `batchStartProcessInstance`：`POST /projects/{projectCode}/executors/...`。
+- `execute_1`：`POST /projects/{projectCode}/executors/execute`；真实 enum 以目标 OpenAPI 读取值为准。
+- `queryProcessDefinitionVersions`、`queryTaskDefinitionVersions`：只读版本元数据。
+- `copyProcessDefinition`：批量复制到项目，不包含目标名称参数；只有源码/返回行为验证后才允许封装克隆。
+- 资源 API `queryResourceListPaging`、`queryResourceList`、`viewResource`、`onlineCreateResource`、`updateResourceContent`、`deleteResource` 为 `unclassified`，不得自动写入。
+
+所有新增 operation 在 `client.py` 显式映射、检查目标 `/v3/api-docs` 的 version/method/path/operationId/required fields；客户端测试使用脱敏 fixture。HTTP method 本身不决定安全分级。
+
+### 操作与状态边界
+
+- 写策略仍默认 deny。每种新动作单独绑定 project/workflow/resource allowlist、operation contract、幂等键、基线和审计；生产项目需要独立摘要审批。
+- `start`/`backfill` 使用 `startProcessInstance`，只允许受支持 enum、明确日期窗口和已存在全局参数；backfill 最多 30 天。返回 trigger 后按 trigger API 回读 instance，不能按时间猜测。
+- 实例 `pause/stop/resume/rerun/retry-failed` 通过 `execute_1` 和状态 allowlist，回读 instance/task。DS 返回未知时不重复派发。
+- Clone 使用本平台已审阅的 OFFLINE create payload builder，不直接把 `copyProcessDefinition` 的推测语义暴露给 Agent。未适配节点拒绝克隆。
+- Workflow/task history 只读；版本切换是写操作，不复用 history GET，也不作为自动回滚兜底。
+- 资源只读以根目录 + tenant + DS identity 定界。写/删需要单独的 `DS_ALLOWED_RESOURCE_PREFIXES` 和 operation 白名单；最终目标路径必须仍在 DS 返回的可配根目录内。
+- Approval API 使用独立 `DS_APPROVAL_API_KEY` 和 `DS_APPROVER_IDS`；空配置即拒绝。approval decision 与 AgentJob 终态在单一 DB transaction 更新，调用者通过 DS MCP 不能自批。
+- Recovery worker 只把 TTL 过期的 `executing` 作业标为 `reconcile_required`，并终结遗留 `dispatched` ToolCall；不对 DS 发送重试请求。人工通过 DS 读回后才能清结。
+- 诊断输出只包含错误类别、状态和有限脱敏日志。业务验证 adapter 默认空注册；不支持任意 SQL 或把 DS SUCCESS 等同于业务正确。
+
+### 实施排序
+
+1. 实例版本/类型/资源只读工具及响应身份校验。
+2. Approval operator API 与作业状态恢复。
+3. Start/backfill/instance-action具名写工具，fake DS 全覆盖并保持默认 deny。
+4. Clone、受控资源文本写入/删除、诊断工具。
+5. Skill/Spec/README/Workbench 状态同步；真实目标 operation 或业务 adapter 未验证时标为 unverified。
+
+真实生产写入及隔离 DS end-to-end 不纳入本地回归；API/业务操作 allowlist 必须由部署者逐项开启。
+
+## 2026-12-24 生命周期能力扩展
+
+### 目标 3.2.0 operation 适配
+
+只调用目标 `/v3/api-docs` 实测的具名 operation；未列入 client 映射的 operation 仍 fail closed。
+
+- 实例启动：`startProcessInstance`，通过 `queryProcessInstancesByTriggerCode` 按 DS trigger ID 关联实例；补数使用 `COMPLEMENT_DATA`、串行模式和最长 30 天日期窗口。
+- 实例操作：`execute_1`，仅支持已核验枚举 `PAUSE/STOP/RECOVER_SUSPENDED_PROCESS/REPEAT_RUNNING/START_FAILURE_TASK_PROCESS`，按 DS 当前状态做前置检查。
+- 版本读取：`queryProcessDefinitionVersions`、`queryTaskDefinitionVersions` 只返回分页元数据。`switchProcessDefinitionVersion` 虽然是 GET，但会写入定义；由单独 `definition.rollback` 动作调用，目标必须存在且工作流 OFFLINE、无活动实例、调度 OFFLINE 或不存在，写后回读版本/状态/调度。
+- Clone：不使用未验证 `copyProcessDefinition`。从完整 source definition 构建 createProcessDefinition payload，适配节点只允许 SQL/SHELL/SUB_PROCESS，保留全局参数、任务配置、DAG、坐标；含未知/条件/资源/异构 worker group 时拒绝。新流程 OFFLINE，不复制调度。
+- 资源读取：`queryResourceListPaging`、`queryResourceList`、`viewResource`，显式核验 target OpenAPI 和响应身份，文本受上限与日志脱敏约束。
+- 资源写入：只允许 exact FILE 路径前缀和 tenant，write/update/delete 分动作白名单。在线创建/更新把文本放表单 body，先核验资源不存在/存在和 DS FILE 根目录，后回查路径与内容哈希。删除必须核验项目全量定义里无资源引用；不能证明时拒绝。
+
+### 审批、作业和诊断
+
+- 审批操作通过 `/api/v1/ds/approvals` operator API；使用独立 `DS_APPROVAL_API_KEY` 和 `DS_APPROVER_IDS`。审批人和 requester principal 不同；decision、change digest、Job terminal state 同事务提交。API key 缺失默认拒绝。
+- 过期 executing ToolCall 由本地 recovery pass 置为 `reconcile_required`，不发送 DS 重试。取消在 DS dispatch 前可终止；dispatch 后仅请求取消并等待 readback。
+- Diagnosis tool 只读聚合 workflow/version/instance/tasks/log evidence，输出错误类别、时间和证据来源，不猜测根因或自动写入。
+- Business validators 是显式注册的 Python adapter，不接受 model-provided SQL。没有业务 adapter 时返回 `unverified`，这是插件缺失，不是成功。
+
+### 交付排序
+
+1. 先加入审批/作业恢复、版本与类型发现、resource read tools 和完整回归。
+2. 再实现 start/backfill/instance-action、clone、resource text write/delete、rollback。
+3. 最后补诊断与 validator adapter、workbench approval state、Skill/API/operation contract 文档。
+4. 所有 write tools 默认拒绝；只在 fake DS 回归通过和目标 operation contract 明确后，逐动作配置 allowlist。生产实例运行及业务数据写入不属于本地验收。
+
 ## 关键验证
 
 - fake DS 覆盖 401/403、HTTP 错误、非零 DS 业务 code、超时、TLS、重定向、重复页、缺字段、恶意日志和敏感信息。

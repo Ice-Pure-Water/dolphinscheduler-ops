@@ -129,6 +129,9 @@ def decide_approval(session: Session, approval: Approval, *, decision: str, deci
     change = session.get(ChangeSet, approval.change_set_id)
     if change is None or change.proposed_digest != approval.change_digest:
         approval.status = "stale"
+        job = session.get(AgentJob, approval.job_id)
+        if job is not None and job.status == "approval_required":
+            transition_job(session, job, status="failed", stage="approval_stale", expected_revision=job.revision)
         session.flush()
         raise JobConflict("审批对应的变更摘要已失效")
     approval.status = decision
@@ -182,3 +185,24 @@ def record_tool_call(
     session.add(call)
     session.flush()
     return call
+
+
+def stage_expired_executions(session: Session, *, older_than_seconds: int = 900) -> int:
+    """Reconcile expired in-flight local jobs; never retry or dispatch a DS write."""
+    if type(older_than_seconds) is not int or older_than_seconds < 1:
+        raise JobConflict("older_than_seconds 必须为正整数")
+    cutoff = now() - timedelta(seconds=older_than_seconds)
+    jobs = session.scalars(select(AgentJob).where(
+        AgentJob.status == "executing", AgentJob.updated_at <= cutoff)).all()
+    recovered = 0
+    for job in jobs:
+        calls = session.scalars(select(ToolCall).where(
+            ToolCall.job_id == job.id, ToolCall.outcome == "dispatched")).all()
+        for call in calls:
+            call.outcome = "reconcile_required"
+            call.finished_at = now()
+            call.error_code = call.error_code or "stale_execution_unknown"
+        transition_job(session, job, status="reconcile_required", stage="readback_required",
+                       expected_revision=job.revision)
+        recovered += 1
+    return recovered

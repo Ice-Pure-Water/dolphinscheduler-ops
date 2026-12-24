@@ -24,6 +24,19 @@ interface AgentJob {
   createdAt: string
 }
 
+interface ApprovalItem {
+  jobId: string
+  jobKind: string
+  projectCode: string | null
+  workflowCode: string | null
+  approvalId: string
+  changeSetId: string
+  changeDigest: string
+  baselineDigest: string
+  requestedBy: string | null
+  expiresAt: string
+}
+
 interface ChatMessage { role: 'user' | 'assistant'; content: string }
 
 const providers = ref<Provider[]>([])
@@ -36,6 +49,12 @@ const dsStatus = ref<{ status: string; version: string | null; message: string |
 const jobs = ref<AgentJob[]>([])
 const jobsLoading = ref(false)
 const jobsError = ref('')
+const approvalKey = ref('')
+const approverId = ref('')
+const approvals = ref<ApprovalItem[]>([])
+const approvalError = ref('')
+const approvalBusy = ref(false)
+const reconcileEvidence = ref<Record<string, string>>({})
 const messages = ref<ChatMessage[]>([])
 const draft = ref('')
 const sending = ref(false)
@@ -90,6 +109,62 @@ async function loadJobs() {
     jobsError.value = cause instanceof Error ? cause.message : '读取 Agent 作业失败'
   } finally {
     jobsLoading.value = false
+  }
+}
+
+async function loadApprovals() {
+  approvalBusy.value = true
+  approvalError.value = ''
+  try {
+    const response = await fetch('/api/v1/ds/approvals/pending?limit=50', {
+      headers: { 'x-ds-approval-key': approvalKey.value, 'x-ds-approver-id': approverId.value },
+    })
+    const payload = await response.json()
+    if (!response.ok) throw new Error(payload.detail?.message ?? `API 返回 ${response.status}`)
+    approvals.value = payload.items ?? []
+  } catch (cause) {
+    approvalError.value = cause instanceof Error ? cause.message : '审批列表读取失败'
+  } finally {
+    approvalBusy.value = false
+  }
+}
+
+async function decideApproval(item: ApprovalItem, decision: 'approved' | 'rejected') {
+  approvalBusy.value = true
+  approvalError.value = ''
+  try {
+    const response = await fetch(`/api/v1/ds/jobs/${encodeURIComponent(item.jobId)}/approvals/${encodeURIComponent(item.approvalId)}/decision`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-ds-approval-key': approvalKey.value },
+      body: JSON.stringify({ decision, approver_id: approverId.value }),
+    })
+    const payload = await response.json()
+    if (!response.ok) throw new Error(payload.detail?.message ?? `API 返回 ${response.status}`)
+    await loadApprovals()
+    await loadJobs()
+  } catch (cause) {
+    approvalError.value = cause instanceof Error ? cause.message : '审批决策失败'
+  } finally {
+    approvalBusy.value = false
+  }
+}
+
+async function reconcileJob(job: AgentJob, outcome: 'succeeded' | 'failed') {
+  const evidence = (reconcileEvidence.value[job.id] ?? '').trim()
+  if (evidence.length < 8) { approvalError.value = '请填写至少 8 个字符的 DS 核对证据'; return }
+  approvalBusy.value = true
+  approvalError.value = ''
+  try {
+    const response = await fetch(`/api/v1/ds/jobs/${encodeURIComponent(job.id)}/reconcile`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-ds-approval-key': approvalKey.value },
+      body: JSON.stringify({ outcome, project_code: job.projectCode, remote_object_id: job.dsInstanceId ?? job.workflowCode, evidence, operator_id: approverId.value }),
+    })
+    const payload = await response.json()
+    if (!response.ok) throw new Error(payload.detail?.message ?? `API 返回 ${response.status}`)
+    await loadJobs()
+  } catch (cause) {
+    approvalError.value = cause instanceof Error ? cause.message : '人工核对结清失败'
+  } finally {
+    approvalBusy.value = false
   }
 }
 
@@ -169,6 +244,30 @@ onMounted(() => { void loadProviders(); void loadDsStatus(); void loadJobs() })
           <span v-if="job.cancelRequested" class="job-cancel">取消待处理</span>
         </li>
       </ul>
+      <details class="operator-panel">
+        <summary>审批与人工核对</summary>
+        <p>operator key 仅用于本次页面会话，不会保存。先从 DS 回读确认远端状态，再结清 reconcile 作业。</p>
+        <div class="operator-credentials">
+          <label>审批人 ID<input v-model="approverId" autocomplete="off"></label>
+          <label>Operator key<input v-model="approvalKey" type="password" autocomplete="off"></label>
+          <button type="button" :disabled="approvalBusy || !approvalKey || !approverId" @click="loadApprovals">{{ approvalBusy ? '处理中…' : '读取待审批' }}</button>
+        </div>
+        <p v-if="approvalError" class="ds-status-error" role="alert">{{ approvalError }}</p>
+        <ul v-if="approvals.length" class="approval-list">
+          <li v-for="approval in approvals" :key="approval.approvalId">
+            <span>作业 {{ approval.jobKind }} · {{ approval.projectCode ?? '项目未知' }} / {{ approval.workflowCode ?? '工作流未知' }}</span>
+            <code>{{ approval.changeDigest.slice(0, 12) }}</code>
+            <button type="button" :disabled="approvalBusy" @click="decideApproval(approval, 'approved')">批准</button>
+            <button type="button" :disabled="approvalBusy" @click="decideApproval(approval, 'rejected')">拒绝</button>
+          </li>
+        </ul>
+        <p v-else class="jobs-empty">{{ approvalBusy ? '读取中…' : '暂无已读取的待审批项' }}</p>
+        <div v-for="job in jobs.filter(item => item.status === 'reconcile_required')" :key="`reconcile-${job.id}`" class="reconcile-row">
+          <label>作业 {{ job.id.slice(0, 8) }} · DS 对象 {{ job.dsInstanceId ?? job.workflowCode ?? '未绑定' }} 核对证据<textarea v-model="reconcileEvidence[job.id]" rows="2" maxlength="2000"></textarea></label>
+          <button type="button" :disabled="approvalBusy || !approvalKey || !approverId" @click="reconcileJob(job, 'succeeded')">核实成功</button>
+          <button type="button" :disabled="approvalBusy || !approvalKey || !approverId" @click="reconcileJob(job, 'failed')">核实失败</button>
+        </div>
+      </details>
     </section>
 
     <div class="agent-chat-body">
@@ -268,6 +367,7 @@ onMounted(() => { void loadProviders(); void loadDsStatus(); void loadJobs() })
 .agent-composer button { min-height: 34px; padding: 0 12px; border: 0; border-radius: 6px; background: #167765; color: #fff; font-size: 12px; font-weight: 650; }
 .agent-composer button:disabled { opacity: .45; cursor: not-allowed; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+.operator-panel { margin-top: 10px; padding: 10px; border: 1px solid #e5ece8; border-radius: 8px; color: #53645d; font-size: 11px; }.operator-panel summary { cursor: pointer; color: #30443c; font-weight: 650; }.operator-panel p { line-height: 1.5; }.operator-credentials,.approval-list li,.reconcile-row { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }.operator-credentials label,.reconcile-row label { display: grid; gap: 4px; color: #65776e; }.operator-credentials input,.reconcile-row textarea { min-width: 130px; padding: 6px; border: 1px solid #dbe5df; border-radius: 5px; font: inherit; }.operator-panel button { padding: 6px 9px; border: 1px solid #d7e4dc; border-radius: 5px; background: #f7faf8; color: #36564a; font: inherit; cursor: pointer; }.operator-panel button:disabled { opacity: .5; cursor: not-allowed; }.approval-list { margin: 8px 0; padding: 0; list-style: none; }.approval-list li { padding: 8px 0; border-top: 1px solid #edf1ee; }.approval-list li span { flex: 1; }.approval-list code { color: #78877f; }.reconcile-row { margin-top: 8px; padding-top: 8px; border-top: 1px solid #edf1ee; }.reconcile-row label { flex: 1; min-width: 180px; }.reconcile-row textarea { resize: vertical; }
 :focus-visible { outline: 3px solid #31957f; outline-offset: 2px; }
 @media(max-width:820px) { .job-list li { grid-template-columns: 100px minmax(120px,1fr) auto; }.job-list code,.job-list time,.job-cancel { grid-column: 2 / -1; } }
 @media(max-width:640px) { .agent-chat-heading { align-items: flex-start; padding: 15px; } .agent-chat-heading p:last-child { max-width: 32ch; } .refresh-providers { flex: none; min-height: 36px; padding: 0 9px; font-size: 12px; } .agent-chat-body { grid-template-columns: 1fr; } .agent-picker { padding: 14px 15px; border-right: 0; border-bottom: 1px solid #e9efec; } .provider-details { display: flex; gap: 18px; } .provider-details div { gap: 5px; } .provider-hint { margin-bottom: 0; } .agent-conversation { min-height: 238px; padding: 13px; } .conversation-state { min-height: 150px; } .ds-tool-status,.agent-jobs { margin: 10px 12px 12px; padding: 10px; } .jobs-heading { align-items: flex-start; } }

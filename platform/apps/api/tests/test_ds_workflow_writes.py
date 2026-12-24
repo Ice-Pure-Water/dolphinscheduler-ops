@@ -20,10 +20,12 @@ class FakeDS:
         self.reject = False
         self.updated_resources = ""
         self.schedule = {}
+        self.instances = {}
 
     async def check_deployment_contract(self, operation, fields):
         assert operation in {"updateTaskDefinition_1", "genTaskCodeList", "createProcessDefinition", "updateProcessDefinition",
-                             "deleteProcessDefinitionByCode", "releaseProcessDefinition"}
+                             "deleteProcessDefinitionByCode", "releaseProcessDefinition", "switchProcessDefinitionVersion",
+                             "startProcessInstance", "execute_1"}
 
     async def get_task_definition(self, project, code):
         assert code == "101"
@@ -38,8 +40,28 @@ class FakeDS:
             raise DSClientError("missing", "missing")
         return {"data": deepcopy(self.docs[code])}
 
-    async def list_workflow_instances(self, *args):
-        return {"data": {"total": 0, "totalList": []}}
+    async def list_workflow_versions(self, project, code, page, size):
+        return {"data": {"total": 2, "totalList": [dict(code=int(code), version=1), dict(code=int(code), version=2)]}}
+
+    async def switch_workflow_version(self, project, code, version):
+        self.calls.append("switchProcessDefinitionVersion")
+        doc = self.docs[str(code)]
+        doc["processDefinition"]["version"] = version
+        for relation in doc.get("processTaskRelationList", []):
+            relation["processDefinitionVersion"] = version
+        return {"code": 0, "data": {"code": int(code), "version": version}}
+
+    async def list_workflow_instances(self, project, code, page, size):
+        rows = [dict(i) for i in self.instances.values() if str(i["processDefinitionCode"]) == str(code)]
+        return {"data": {"total": len(rows), "totalList": rows}}
+
+    async def list_instances_by_trigger(self, project, trigger):
+        rows = [dict(i) for i in self.instances.values() if str(i.get("triggerCode")) == str(trigger)]
+        return {"data": rows}
+
+    async def get_workflow_instance(self, project, code, instance):
+        row = self.instances.get(str(instance))
+        return {"data": dict(row)} if row else {"data": {}}
 
     async def list_schedules(self, project, identity, page, size, code):
         rows = [self.schedule[code]] if code in self.schedule else []
@@ -49,6 +71,18 @@ class FakeDS:
         self.calls.append(operation)
         if operation == "genTaskCodeList":
             return {"data": list(range(101, 101 + fields["genNum"]))}
+        if operation == "startProcessInstance":
+            assert fields["execType"] in {"START_PROCESS", "COMPLEMENT_DATA"}
+            assert fields["version"] == self.docs[str(fields["processDefinitionCode"])]["processDefinition"]["version"]
+            self.instances["9001"] = {"id": 9001, "processDefinitionCode": int(target) if target else fields["processDefinitionCode"],
+                                       "state": "RUNNING_EXECUTION", "triggerCode": 77, "projectCode": int(project)}
+            return {"data": {"triggerCode": 77}}
+        if operation == "execute_1":
+            row = self.instances[target]
+            state = {"PAUSE": "PAUSE", "STOP": "STOP", "RECOVER_SUSPENDED_PROCESS": "RUNNING_EXECUTION",
+                     "REPEAT_RUNNING": "RUNNING_EXECUTION", "START_FAILURE_TASK_PROCESS": "RUNNING_EXECUTION"}[fields["executeType"]]
+            row["state"] = state
+            return {"data": None}
         if operation == "deleteProcessDefinitionByCode":
             del self.docs[target]
             return {"data": None}
@@ -69,7 +103,7 @@ class FakeDS:
             doc["processDefinition"]["version"] += 1
             doc["processTaskRelationList"][0].update(postTaskVersion=2, processDefinitionVersion=2)
             return {"data": 101}
-        code = target or "44"
+        code = target or ("44" if fields["name"] == "demo" else "77")
         tasks = json.loads(fields["taskDefinitionJson"])
         edges = json.loads(fields["taskRelationJson"])
         for t in tasks:
@@ -100,8 +134,11 @@ def ds(monkeypatch):
     policy = PolicySettings(write_enabled=True, allowed_projects=frozenset({"12"}),
                             allowed_workflows=frozenset({"44"}), production_projects=frozenset(),
                             allowed_actions=frozenset({"definition.create", "definition.update",
-                                                       "definition.release", "definition.delete"}),
-                            allowed_workflow_create_names=frozenset({"demo"}), approval_required=False)
+                                                       "definition.release", "definition.delete",
+                                                       "workflow.start", "workflow.backfill",
+                                                       "instance.pause", "instance.stop", "instance.resume",
+                                                       "instance.rerun", "definition.rollback"}),
+                            allowed_workflow_create_names=frozenset({"demo", "demo-copy"}), approval_required=False)
     monkeypatch.setattr(PolicySettings, "from_environment", classmethod(lambda cls: policy))
     yield fake
     engine.dispose()
@@ -398,3 +435,113 @@ def test_dispatch_error_records_error_code_without_raw_message(ds):
         assert call_row.outcome == "reconcile_required"
         assert call_row.error_code == "business_error"
         assert call_row.finished_at is not None
+
+
+def test_rollback_requires_offline_version_contract_and_readback(ds):
+    parent(ds)
+    ds.docs["44"]["processDefinition"]["version"] = 2
+    ds.docs["44"]["processTaskRelationList"][0]["processDefinitionVersion"] = 2
+    result = asyncio.run(server.dolphinscheduler_rollback_workflow_version(
+        project_code="12", definition_code="44", workflow_name="demo", target_version=1,
+        workflow_version="2", idempotency_key="rollback-version-key-01"))
+    assert result.verified and result.version == "1" and result.releaseState == "OFFLINE"
+    assert ds.calls == ["switchProcessDefinitionVersion"]
+    with pytest.raises(ToolError, match="不同于当前"):
+        asyncio.run(server.dolphinscheduler_rollback_workflow_version(
+            project_code="12", definition_code="44", workflow_name="demo", target_version=1,
+            workflow_version="1", idempotency_key="rollback-version-key-02"))
+
+
+def test_start_and_backfill_require_offline_gate_and_trigger_readback(ds):
+    parent(ds)
+    ds.docs["44"]["processDefinition"]["releaseState"] = "ONLINE"
+    started = call("start_workflow", definition_code="44", worker_group="default", tenant_code="default")
+    assert started.accepted and started.verified and started.triggerCode == "77"
+    assert started.instanceIds == ["9001"]
+    assert ds.calls[-1] == "startProcessInstance"
+    ds.instances.clear()
+    with pytest.raises(ToolError, match="有序且不超过 30 天"):
+        call("backfill_workflow", definition_code="44", start_time="2026-01-01 00:00:00",
+             end_time="2026-02-01 00:00:01")
+    backfill = call("backfill_workflow", definition_code="44", start_time="2026-01-01 00:00:00",
+                    end_time="2026-01-02 00:00:00")
+    assert backfill.backfill and backfill.instanceIds == ["9001"]
+
+
+def test_instance_action_is_state_checked_and_verified(ds):
+    parent(ds)
+    ds.instances["9001"] = {"id": 9001, "processDefinitionCode": 44,
+                             "state": "RUNNING_EXECUTION", "projectCode": 12}
+    paused = call("instance_action", definition_code="44", instance_id="9001", action="pause")
+    assert paused.accepted and paused.transitionConfirmed and paused.stateAfter == "PAUSE"
+    with pytest.raises(ToolError, match="不兼容"):
+        call("instance_action", definition_code="44", instance_id="9001", action="pause")
+    assert ds.calls == ["execute_1"]
+
+
+def test_clone_workflow_preserves_supported_nodes_and_layout(ds):
+    ds.docs["33"] = {
+        "processDefinition": dict(id=6, code=33, projectCode=12, name="source", version=4,
+                                   releaseState="ONLINE", description="source flow", globalParams="[]",
+                                   timeout=0, executionType="PARALLEL", locations=json.dumps([
+                                       dict(taskCode=11, x=100, y=200), dict(taskCode=12, x=600, y=200)])),
+        "taskDefinitionList": [
+            dict(code=11, name="sql", taskType="SQL", description="SQL node", workerGroup="default",
+                 environmentCode=123, failRetryTimes=3, failRetryInterval=4, flag="YES", isCache="NO",
+                 taskPriority="MEDIUM", taskExecuteType="BATCH", timeoutFlag="CLOSE",
+                 timeoutNotifyStrategy="WARN", timeout=0, delayTime=0, taskGroupId=0, taskGroupPriority=0,
+                 cpuQuota=-1, memoryMax=-1, resourceIds=None,
+                 taskParams=dict(type="STARROCKS", datasource=34, sqlType="1", sql="INSERT INTO t SELECT 1",
+                                 localParams=[], preStatements=[], postStatements=[], resourceList=[], displayRows=10)),
+            dict(code=12, name="shell", taskType="SHELL", description="shell node", workerGroup="default",
+                 environmentCode=-1, failRetryTimes=0, failRetryInterval=1, flag="YES", isCache="NO",
+                 taskPriority="MEDIUM", taskExecuteType="BATCH", timeoutFlag="CLOSE",
+                 timeoutNotifyStrategy="WARN", timeout=0, delayTime=0, taskGroupId=0, taskGroupPriority=0,
+                 cpuQuota=-1, memoryMax=-1, resourceIds=None,
+                 taskParams=dict(rawScript="echo safe", localParams=[], resourceList=[])),
+        ],
+        "processTaskRelationList": [
+            dict(preTaskCode=0, preTaskVersion=0, postTaskCode=11, postTaskVersion=1,
+                 processDefinitionVersion=4, conditionType="NONE", conditionParams={}),
+            dict(preTaskCode=11, preTaskVersion=1, postTaskCode=12, postTaskVersion=1,
+                 processDefinitionVersion=4, conditionType="NONE", conditionParams={}),
+        ],
+    }
+    result = asyncio.run(server.dolphinscheduler_clone_workflow_offline(
+        project_code="12", source_definition_code="33", workflow_name="demo-copy",
+        idempotency_key="clone-source-workflow-01"))
+    assert result.verified and result.releaseState == "OFFLINE" and result.sourceVersion == "4"
+    clone = ds.docs[result.definitionCode]
+    assert [task["name"] for task in clone["taskDefinitionList"]] == ["sql", "shell"]
+    assert [location["x"] for location in json.loads(clone["processDefinition"]["locations"])] == [100, 600]
+    assert clone["taskDefinitionList"][0]["taskParams"]["sql"] == "INSERT INTO t SELECT 1"
+
+
+def test_clone_refuses_unverified_task_types_and_resource_references(ds):
+    ds.docs["33"] = {
+        "processDefinition": dict(id=6, code=33, projectCode=12, name="source", version=1,
+                                   releaseState="OFFLINE", globalParams="[]", locations="[]"),
+        "taskDefinitionList": [dict(code=11, name="switch", taskType="SWITCH", taskParams={})],
+        "processTaskRelationList": [],
+    }
+    with pytest.raises(ToolError, match="未适配"):
+        asyncio.run(server.dolphinscheduler_clone_workflow_offline(
+            project_code="12", source_definition_code="33", workflow_name="demo-copy",
+            idempotency_key="clone-unsupported-type-01"))
+    assert not ds.calls
+
+    source = ds.docs["33"]
+    source["taskDefinitionList"] = [dict(code=11, name="sql", taskType="SQL", description="", workerGroup="default",
+        environmentCode=-1, failRetryTimes=0, failRetryInterval=1, flag="YES", isCache="NO", taskPriority="MEDIUM",
+        taskExecuteType="BATCH", timeoutFlag="CLOSE", timeoutNotifyStrategy="WARN", timeout=0, delayTime=0,
+        taskGroupId=0, taskGroupPriority=0, cpuQuota=-1, memoryMax=-1, resourceIds=None,
+        taskParams=dict(type="STARROCKS", datasource=34, sqlType="1", sql="SELECT 1", localParams=[],
+                        preStatements=[], postStatements=[], resourceList=[1], displayRows=10))]
+    source["processDefinition"]["locations"] = json.dumps([dict(taskCode=11, x=0, y=0)])
+    source["processTaskRelationList"] = [dict(preTaskCode=0, preTaskVersion=0, postTaskCode=11,
+                                                postTaskVersion=1, conditionType="NONE", conditionParams={})]
+    with pytest.raises(ToolError, match="资源引用"):
+        asyncio.run(server.dolphinscheduler_clone_workflow_offline(
+            project_code="12", source_definition_code="33", workflow_name="demo-copy",
+            idempotency_key="clone-resources-00001"))
+    assert not ds.calls

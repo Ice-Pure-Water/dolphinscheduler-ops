@@ -68,6 +68,24 @@ def test_project_create_is_default_deny_and_requires_allowlist_and_confirmation(
     assert decision.outcome == 'allowed' and decision.risk == 'high'
 
 
+def test_resource_policy_requires_exact_prefix_action_and_bound_approval():
+    service = PolicyService(_settings(
+        allowed_actions=frozenset({"resource.write", "resource.delete"}),
+        allowed_resource_prefixes=frozenset({"/root/project/"}),
+        approval_required=True,
+    ))
+    kwargs = dict(action="resource.write", project_code="12", full_name="/root/project/a.sql",
+                  operation_id="onlineCreateResource", baseline_present=True,
+                  idempotency_key="0123456789abcdef")
+    assert service.evaluate_resource(**kwargs).outcome == "approval_required"
+    assert service.evaluate_resource(**kwargs, approval_id="a", proposed_change_digest="new",
+                                     approval_change_digest="old").outcome == "approval_required"
+    assert service.evaluate_resource(**kwargs, approval_id="a", proposed_change_digest="new",
+                                     approval_change_digest="new").outcome == "allowed"
+    assert service.evaluate_resource(**{**kwargs, "full_name": "/root/project-old/a.sql"}).outcome == "denied"
+    assert service.evaluate_resource(**{**kwargs, "action": "raw_http"}).outcome == "denied"
+
+
 def test_production_requires_approval_even_if_global_approval_disabled():
     service = PolicyService(_settings(approval_required=False, production_projects=frozenset({"12"})))
     decision = _evaluate(service)

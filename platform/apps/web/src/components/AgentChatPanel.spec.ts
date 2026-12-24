@@ -53,6 +53,30 @@ describe('AgentChatPanel', () => {
     expect(wrapper.text()).toContain('你')
   })
 
+  it('uses the separate operator key for approval decisions without persisting it', async () => {
+    const approval = { jobId: 'job-1', jobKind: 'workflow_update', projectCode: '12', workflowCode: '44', approvalId: 'approval-1', changeSetId: 'change-1', changeDigest: 'abcdef0123456789', baselineDigest: 'base', requestedBy: 'agent', expiresAt: '2027-01-01T00:00:00Z' }
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => ({
+      ok: true,
+      json: async () => url.includes('/approvals/pending') ? ({ items: [approval] }) : url.includes('/jobs?limit=20') ? ({ items: [] }) : url.includes('/providers') ? ({ items: providers }) : ({ status: 'not_configured', version: null, message: null, tools: [] }),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mount(AgentChatPanel)
+    await flushPromises()
+    const inputs = wrapper.findAll('input')
+    await inputs[0].setValue('alice')
+    await inputs[1].setValue('temporary-operator-key')
+    await wrapper.get('.operator-panel button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('abcdef012345')
+    const listCall = fetchMock.mock.calls.find(([url]) => String(url).includes('/approvals/pending'))
+    expect(listCall?.[1].headers['x-ds-approval-key']).toBe('temporary-operator-key')
+    await wrapper.get('.approval-list button').trigger('click')
+    await flushPromises()
+    const decisionCall = fetchMock.mock.calls.find(([url]) => String(url).includes('/decision'))
+    expect(decisionCall?.[0]).toContain('/approval-1/decision')
+    expect(JSON.parse(decisionCall![1].body)).toMatchObject({ decision: 'approved', approver_id: 'alice' })
+  })
+
   it('reports provider discovery errors and allows retry', async () => {
     let providerCalls = 0
     const fetchMock = vi.fn().mockImplementation(async (url: string) => {

@@ -64,6 +64,82 @@
 
 **验收门槛**：完成一类代表性任务完整闭环后再推广；仅报告有 DS 与业务证据支持的结果。
 
+
+## 阶段 5：版本、类型和资源只读面（US5）
+
+- [x] T037 在 `apps/api/app/ds/client.py` 增加工作流/任务版本分页、任务类型观察、资源分页/文本摘要只读方法，并按 3.2.0 脱敏 fixture 核对 operationId/字段。
+- [x] T038 在 `apps/api/app/mcp/server.py` 增加 `discover_task_types`、`list_workflow_versions`、`list_task_versions`、`list_resources`、`view_resource`；未知字段不回传，缺 total/重复 ID 明示不完整。
+- [x] T039 在 `apps/api/tests/test_ds_client.py` 与 `test_ds_mcp.py` 覆盖分页边界、权限失败、非法 ID、路径/tenant 身份和敏感内容脱敏。
+
+## 阶段 6：审批、重启恢复和审计（US5）
+
+- [x] T040 在 `app/ds/jobs.py` 添加原子审批决策与作业终态测试；拒绝/过期使 job 终结，批准只可消费一次。
+- [x] T041 在 `app/ds/router.py` 增加受独立 approval key 保护的待审/批准/拒绝 API；校验 approver allowlist、不可自批、digest、租户/项目 scope 与请求大小。
+- [x] T042 在 `app/ds/jobs.py` 增加只回收过期 executing/dispatched 状态为 reconcile_required 的恢复函数；不调用 DS 写 API；为并发/重复恢复补测。
+- [x] T043 为 reconcile 作业增加人工结清 API：必须携带 DS 只读核验摘要、操作者、明确状态和匹配对象；禁止提交新 DS 写请求。
+
+## 阶段 7：实例生命周期（US5）
+
+- [x] T044 在 `app/ds/client.py` 加入 start、trigger-readback 与 execute action 客户端方法；逐项验证 `startProcessInstance`/`execute_1` OpenAPI enum/required fields。
+- [x] T045 在 `app/ds/policy.py` 和 deployment service 为 start/backfill/instance actions 增加独立 allowlist、活动状态、目标版本、幂等、审批和回读校验。
+- [x] T046 在 `app/mcp/server.py` 注册 start/backfill/instance-action tools；backfill 限 30 天，返回 trigger/instance correlation，未知结果进入 reconcile。
+- [x] T047 在 fake DS 测试覆盖状态矩阵、无效 enum、权限拒绝、重复幂等键、超时/未知响应和回读失败。
+
+## 阶段 8：Clone、资源写入和诊断（US6）
+
+- [x] T048 实现 `clone_workflow_offline`：只允许已适配 task types，复制全局参数/节点配置/DAG/坐标，生成新 task code，OFFLINE 且不复制调度。
+- [x] T049 为资源写入/删除添加独立路径/tenant allowlist、完整路径校验、文件大小/字符集上限、引用核对和回读；未验证 operation fail closed。
+- [x] T050 实现只读 instance diagnostic 工具，聚合工作流/实例/任务/脱敏日志证据；输出带时间与来源，不自动改写定义。
+- [x] T051 为业务验证器建立无 SQL 执行权限的注册接口与结果模型；无注册器时显式未验证，使用 fake validator 测试。
+- [x] T052 更新 `platform/apps/api/app/ds/router.py` workbench-status 与 `AgentChatPanel` 能力列表/审批入口；补真实作业状态和工具访问测试。
+
+## 阶段 9：跨版本和交付验收（US6）
+
+- [ ] T053 更新 DS 3.2.0 contract fixture，标记每个新增 operation 的 read/write risk、required fields、enum 和响应结构。阻塞：已只读确认目标 DS 为 3.2.0 且 operation inventory 有 327 项，但当前 MCP 能力发现只返回 operationId/method/path，不含新增写 operation 的 required fields、enum 和 response schema；仓库 fixture 仍是 2026-12-08 的只读摘录。不能从客户端代码反向伪造完整合同。新工具仍按运行时 3.2.0 operationId/path/字段 fail closed，fake contract 覆盖主要读写路径。
+- [x] T054 在 Skill / README / OpenAPI 契约文档更新新增具名工具、审批、资源删除、实例动作和未验证边界。
+- [x] T055 运行全量 API/Web/Skill fake 回归；只读验证目标 DS 与 Magpie schema，不运行实例或开启生产写 allowlist。
+
+**依赖顺序**：T037–T039 → T040–T043 → T044–T047 → T048–T052 → T053–T055。
+**并行机会**：T040 与 T037 可并行；T050 与 T048 可并行；跨阶段接口先冻结 OpenAPI 模型再并行测试。
+**验收门槛**：所有具名动作 default-deny；不完整分页、未知 enum、共享任务、未验收 operation、审批身份不明、超时和回读不一致均 fail closed。生产操作未得到独立授权时保持未验证。
+
+## 阶段 5：版本、类型和资源只读能力
+
+- [x] T037 [P] [US6] 在 `platform/apps/api/app/ds/client.py` 增加 workflow/task version、trigger readback、resource list/view 具名只读方法并验证 3.2.0 operationId。
+- [x] T038 [P] [US6] 在 `platform/apps/api/app/mcp/server.py` 增加版本列表、项目观察 task type、resource list/view 工具；输出 total/complete/hasMore 和受限字段。
+- [x] T039 [US6] 在 `platform/apps/api/tests/test_ds_client.py` 与 `test_ds_mcp.py` 覆盖版本、trigger、资源分页、身份、缺 total、重复 ID 和敏感内容。
+
+## 阶段 6：审批与 AgentJob 恢复
+
+- [x] T040 [US5] 为拒绝、过期、撤销审批补齐 `AgentJob` 与审批状态原子转换，并覆盖并发/重复决策测试。
+- [x] T041 [US5] 在 `platform/apps/api/app/ds/router.py` 增加需 `DS_APPROVAL_API_KEY` 与 `DS_APPROVER_IDS` 的待审列表、批准/拒绝 operator API；禁止 self approval。
+- [x] T042 [US5] 在 `platform/apps/api/app/ds/jobs.py` 实现 stale `executing/dispatched` 回收；只能写本地 reconcile 状态，永不重放 DS mutation。
+- [x] T043 [US5] 实现 operator 只读 reconcile endpoint，返回 DS tool-call/remote object association 和明确的部分写入状态。
+- [x] T044 [US5] 在 `platform/apps/api/tests/test_ds_router.py` / `test_agent_jobs.py` 覆盖 missing key、reviewer scope/self approval、digest drift、expiry、reject 和 duplicate race。
+
+## 阶段 7：DS 实例生命周期
+
+- [x] T045 [US5] 在 `platform/apps/api/app/ds/client.py` 加入 start/trigger 和 execute_1 具名客户端；按目标 3.2.0 OpenAPI enum/required fields fail closed。
+- [x] T046 [US5] 在 `platform/apps/api/app/ds/deployment.py` 加入 start/backfill/instance action；验证版本、全局参数、活动状态、30 天窗口、trigger correlation 和未知回执 reconcile。
+- [x] T047 [US5] 在 `platform/apps/api/app/mcp/server.py` 注册 start/backfill/stop/pause/resume/rerun/retry-failed tools；写入默认 deny。
+- [x] T048 [US5] 在 fake DS 回归中覆盖状态矩阵、错工作流实例、重复请求、超时、trigger 无实例、状态未及时转换与已派发取消。
+
+## 阶段 8：OFFLINE 克隆、回滚、资源和诊断
+
+- [x] T049 [US5] 实现仅适配 SQL/SHELL/SUB_PROCESS 的 OFFLINE workflow clone；保留 DAG/layout/global params，未知任务/条件/resource/异构 worker group fail closed。
+- [x] T050 [US5] 实现历史 workflow version rollback；明确这是 GET 写操作，要求 allowlist/审批、OFFLINE、无活动实例、调度基线与版本回读。
+- [x] T051 [US6] 在 `platform/apps/api/app/ds/policy.py` 与 MCP 写工具增加 resource path/tenant 前缀 allowlist；实现文本创建/更新/删除和引用检查。
+- [x] T052 [US6] 实现只读 instance diagnosis；仅引用 definition、instance、task 和有限脱敏 log，不自动改写。
+- [x] T053 [US6] 实现业务验证器注册接口和严格结果模型；未注册 validator 返回 unverified，禁止任意 SQL。
+
+## 阶段 9：Workbench、文档与完整验收
+
+- [x] T054 [US5] 在 `platform/apps/api/app/ds/router.py` 与 `platform/apps/web/src/components/AgentChatPanel.vue` 展示待审审批和人工决策入口，使用独立 operator auth。
+- [x] T055 [US5] 同步 `platform/specs/003-agent-ds-orchestration/skill-integration.md`、`platform/README.md`、`README.md` 与 `docs/usage.md` 的新增工具边界和 operation 合同。
+- [x] T056 [US6] 用完整 API/Skill fake 回归覆盖新增所有读写动作；真实生产运行和业务数据写入保持未验证。
+
+**顺序**：T037–T039 → T040–T044 → T045–T048 → T049–T053 → T054–T056。版本/类型读取和审批模型可并行。每个写动作须独立默认拒绝、以精确 scope/operation/幂等键绑定基线、完成写后回读。
+
 ## 规格覆盖映射
 
 | 规格范围 | 对应任务 |

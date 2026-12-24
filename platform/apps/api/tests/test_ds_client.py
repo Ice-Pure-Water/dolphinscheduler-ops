@@ -444,3 +444,62 @@ def test_instance_detail_rejects_missing_or_malformed_identity():
         client = DolphinSchedulerClient(DSSettings("https://ds.example.test", "token"), httpx.MockTransport(handler))
         with pytest.raises(DSClientError, match="不属于|身份|结构"):
             asyncio.run(client.get_workflow_instance("12", "44", "88"))
+
+
+def test_instance_trigger_and_version_reads_use_exact_reviewed_operations():
+    paths = {
+        "/projects/{projectCode}/process-instances/trigger": {"get": {"operationId": "queryProcessInstancesByTriggerCode", "parameters": [
+            {"name": "projectCode", "in": "path", "required": True},
+            {"name": "triggerCode", "in": "query", "required": True},
+        ]}},
+        "/projects/{projectCode}/process-definition/{code}/versions": {"get": {"operationId": "queryProcessDefinitionVersions", "parameters": [
+            {"name": "projectCode", "in": "path", "required": True}, {"name": "code", "in": "path", "required": True},
+            {"name": "pageNo", "in": "query", "required": True}, {"name": "pageSize", "in": "query", "required": True},
+        ]}},
+        "/projects/{projectCode}/task-definition/{code}/versions": {"get": {"operationId": "queryTaskDefinitionVersions", "parameters": [
+            {"name": "projectCode", "in": "path", "required": True}, {"name": "code", "in": "path", "required": True},
+            {"name": "pageNo", "in": "query", "required": True}, {"name": "pageSize", "in": "query", "required": True},
+        ]}},
+    }
+    calls = []
+    def handler(request):
+        calls.append((request.url.path, dict(request.url.params)))
+        if request.url.path.endswith("/v3/api-docs"):
+            return httpx.Response(200, json={"info": {"version": "3.2.0"}, "paths": paths})
+        return httpx.Response(200, json={"code": 0, "data": {"total": 0, "totalList": []}})
+    client = DolphinSchedulerClient(DSSettings("https://ds.example.test/dolphinscheduler", "token"),
+                                    httpx.MockTransport(handler))
+    asyncio.run(client.list_instances_by_trigger("12", "88"))
+    asyncio.run(client.list_workflow_versions("12", "44", 1, 20))
+    asyncio.run(client.list_task_versions("12", "55", 2, 10))
+    assert calls[1] == ("/dolphinscheduler/projects/12/process-instances/trigger", {"triggerCode": "88"})
+    assert calls[2][1] == {"pageNo": "1", "pageSize": "20"}
+    assert calls[3][1] == {"pageNo": "2", "pageSize": "10"}
+
+
+def test_resource_reads_are_only_available_for_exact_reviewed_get_contracts():
+    paths = {
+        "/resources": {"get": {"operationId": "queryResourceListPaging", "parameters": [
+            {"name": name, "in": "query", "required": True}
+            for name in ("fullName", "tenantCode", "type", "pageNo", "pageSize")
+        ]}},
+        "/resources/list": {"get": {"operationId": "queryResourceList", "parameters": [
+            {"name": "type", "in": "query", "required": True}, {"name": "fullName", "in": "query", "required": True},
+        ]}},
+        "/resources/view": {"get": {"operationId": "viewResource", "parameters": [
+            {"name": name, "in": "query", "required": True}
+            for name in ("skipLineNum", "limit", "fullName", "tenantCode")
+        ]}},
+    }
+    seen = []
+    def handler(request):
+        seen.append(request)
+        if request.url.path.endswith("/v3/api-docs"):
+            return httpx.Response(200, json={"info": {"version": "3.2.0"}, "paths": paths})
+        return httpx.Response(200, json={"code": 0, "data": {"total": 0, "totalList": []}})
+    client = DolphinSchedulerClient(DSSettings("https://ds.example.test/dolphinscheduler", "token"),
+                                    httpx.MockTransport(handler))
+    asyncio.run(client.list_resources("/root", "default", "FILE", 1, 20))
+    asyncio.run(client.get_resource("/root/a", "FILE"))
+    asyncio.run(client.view_resource("/root/a", "default", 0, 100))
+    assert [request.url.path for request in seen[1:]] == ["/dolphinscheduler/resources", "/dolphinscheduler/resources/list", "/dolphinscheduler/resources/view"]
