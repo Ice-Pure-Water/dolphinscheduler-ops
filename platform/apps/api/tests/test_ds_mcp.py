@@ -19,6 +19,10 @@ def test_mcp_registers_named_reads_and_default_deny_project_create():
         "dolphinscheduler_delete_workflow_offline",
         "dolphinscheduler_release_workflow",
         "dolphinscheduler_set_schedule_state",
+        "dolphinscheduler_clone_workflow_offline",
+        "dolphinscheduler_rollback_workflow_version",
+        "dolphinscheduler_write_resource_text",
+        "dolphinscheduler_delete_resource",
     }
     read_tools = {
         "dolphinscheduler_discover_capabilities",
@@ -31,7 +35,16 @@ def test_mcp_registers_named_reads_and_default_deny_project_create():
         "dolphinscheduler_get_task_log",
         "dolphinscheduler_preview_workflow_change",
         "dolphinscheduler_get_write_policy_status",
+        "dolphinscheduler_list_workflow_versions",
+        "dolphinscheduler_list_task_versions",
+        "dolphinscheduler_discover_task_types",
+        "dolphinscheduler_list_resources",
+        "dolphinscheduler_view_resource",
+        "dolphinscheduler_diagnose_instance",
+        "dolphinscheduler_validate_business_result",
     }
+    write_tools.update({"dolphinscheduler_start_workflow", "dolphinscheduler_backfill_workflow",
+                        "dolphinscheduler_instance_action"})
     assert names == read_tools | write_tools
     tools = {tool.name: tool for tool in asyncio.run(mcp_module.server.list_tools())}
     for name in read_tools:
@@ -39,6 +52,28 @@ def test_mcp_registers_named_reads_and_default_deny_project_create():
         assert tools[name].annotations.destructive_hint is not True
     for name in write_tools:
         assert tools[name].annotations.destructive_hint is True
+
+
+def test_business_result_tool_defaults_to_unverified_without_validator():
+    result = asyncio.run(mcp_module.dolphinscheduler_validate_business_result("not-installed", {"count": 4}))
+    assert result["status"] == "unverified"
+    assert result["validator"] is None
+
+
+def test_diagnose_instance_is_read_only_and_reports_failed_task(monkeypatch):
+    class FakeClient:
+        async def get_workflow_instance(self, project, definition, instance):
+            return {"data": {"id": int(instance), "projectDefinitionCode": int(definition),
+                             "processDefinitionCode": int(definition), "state": "FAILURE"}}
+
+        async def list_instance_tasks(self, project, definition, instance):
+            return {"data": {"taskList": [{"name": "SQL task", "state": "FAILURE", "retryTimes": 2}]}}
+
+    monkeypatch.setattr(mcp_module, "_client", lambda: FakeClient())
+    result = asyncio.run(mcp_module.dolphinscheduler_diagnose_instance("12", "44", "77"))
+    assert result["readOnly"] is True
+    assert result["diagnosis"] == "failed_tasks_present"
+    assert result["failedTasks"][0]["retryTimes"] == 2
 
 
 def test_create_project_write_tool_is_default_deny_and_does_not_connect_without_policy(monkeypatch):
@@ -115,6 +150,7 @@ def test_create_project_is_idempotent_with_fake_ds_and_exact_confirmation(monkey
 
 
 def test_workflow_summary_excludes_task_params_and_scripts(monkeypatch):
+    """Only whitelisted task metadata is returned, never scripts or params."""
     class FakeClient:
         async def get_workflow_definition(self, project_code, definition_code):
             return {"code": 0, "data": {
@@ -787,6 +823,18 @@ def test_instance_task_and_schedule_rows_reject_duplicate_or_wrong_identity(monk
         assert audit[-1] == ("dolphinscheduler_list_schedules", "error:response_validation")
 
 
+def test_audit_log_never_returns_task_content(monkeypatch):
+    from app.ds.router import _job_summary
+    class Obj:
+        id, kind, status, stage = "j", "workflow_update", "succeeded", "verified"
+        provider_id, project_code, workflow_code, ds_instance_id = "mcp", "12", "44", None
+        cancel_requested, revision = False, 3
+        created_at = updated_at = __import__("datetime").datetime.now()
+    assert set(_job_summary(Obj())) == {"id", "kind", "status", "stage", "providerId", "projectCode",
+                                        "workflowCode", "dsInstanceId", "cancelRequested", "revision",
+                                        "createdAt", "updatedAt"}
+
+
 def test_workflow_summary_rejects_duplicate_tasks_and_unknown_edges(monkeypatch):
     class FakeClient:
         payload = None
@@ -1016,3 +1064,74 @@ def test_project_create_unexpected_exception_marks_job_for_reconcile(monkeypatch
         assert job.status == "reconcile_required"
         assert job.stage == "create_unexpected_error"
     engine.dispose()
+
+
+def test_version_tools_validate_code_duplicates_and_incomplete_paging(monkeypatch):
+    class FakeClient:
+        payload = None
+        async def list_workflow_versions(self, *args):
+            return {"code": 0, "data": self.payload}
+        async def list_task_versions(self, *args):
+            return {"code": 0, "data": self.payload}
+
+    fake = FakeClient()
+    monkeypatch.setattr(mcp_module, "_client", lambda: fake)
+    monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda *_: None)
+    fake.payload = {"total": 30, "totalList": [{"code": 44, "version": 2, "releaseState": "ONLINE"}]}
+    result = json.loads(asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_workflow_versions", {
+        "project_code": "12", "definition_code": "44", "page_no": 1, "page_size": 20,
+    })).content[0].text)
+    assert result["complete"] is False and result["hasMore"] is True
+    fake.payload = {"total": 1, "totalList": [{"code": 99, "version": 1}]}
+    with pytest.raises(ToolError, match="编码不匹配"):
+        asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_task_versions", {
+            "project_code": "12", "task_code": "44",
+        }))
+
+
+def test_task_type_discovery_distinguishes_observed_types_from_plugin_catalog(monkeypatch):
+    class FakeClient:
+        async def list_workflow_definitions(self, project, page_no, page_size):
+            return {"code": 0, "data": {"total": 2, "totalList": [
+                {"code": 44, "projectCode": project, "name": "one"},
+                {"code": 45, "projectCode": project, "name": "two"},
+            ]}}
+        async def get_workflow_definition(self, project, code):
+            kind = "SQL" if code == "44" else "SWITCH"
+            return {"code": 0, "data": {"processDefinition": {"code": int(code), "projectCode": int(project)},
+                    "taskDefinitionList": [{"code": int(code) + 100, "taskType": kind}]}}
+
+    monkeypatch.setattr(mcp_module, "_client", lambda: FakeClient())
+    monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda *_: None)
+    result = json.loads(asyncio.run(mcp_module.server.call_tool("dolphinscheduler_discover_task_types", {
+        "project_code": "12", "page_no": 1, "page_size": 20,
+    })).content[0].text)
+    assert result["complete"] is True
+    assert "installed plugin catalog" in result["scope"]
+    types = {item["taskType"]: item for item in result["items"]}
+    assert types["SQL"]["writeEnabled"] is True
+    assert types["SWITCH"]["writeEnabled"] is False
+
+
+def test_resource_read_tools_bound_paths_pages_and_secret_content(monkeypatch):
+    class FakeClient:
+        async def list_resources(self, *args):
+            return {"code": 0, "data": {"total": 1, "totalList": [
+                {"id": 7, "fullName": "/root/sql/test.sql", "type": "FILE", "password": "HIDDEN"}]}}
+        async def view_resource(self, *args):
+            return {"code": 0, "data": "password=top-secret-1\nSELECT 1"}
+
+    monkeypatch.setattr(mcp_module, "_client", lambda: FakeClient())
+    monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda *_: None)
+    page = json.loads(asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_resources", {
+        "full_name": "/root", "tenant_code": "default", "resource_type": "FILE",
+    })).content[0].text)
+    assert page["complete"] and "password" not in str(page)
+    view = json.loads(asyncio.run(mcp_module.server.call_tool("dolphinscheduler_view_resource", {
+        "full_name": "/root/sql/test.sql", "tenant_code": "default",
+    })).content[0].text)
+    assert "top-secret-1" not in view["excerpt"] and "SELECT 1" in view["excerpt"]
+    with pytest.raises(ToolError, match="资源路径"):
+        asyncio.run(mcp_module.server.call_tool("dolphinscheduler_view_resource", {
+            "full_name": "/root/../secret", "tenant_code": "default",
+        }))

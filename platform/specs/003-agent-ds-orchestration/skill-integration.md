@@ -60,7 +60,14 @@ HTTP MCP 的 API key 只认证客户端到 MCP 的访问；它不替代 DS Acces
 | `dolphinscheduler_release_workflow` | 发布工作流为 ONLINE | 默认拒绝；需 `definition.release` 动作白名单与项目/工作流白名单；幂等 |
 | `dolphinscheduler_set_schedule_state` | 启用或停用工作流定时 | 默认拒绝；需 `schedule.create/update/online/offline` 动作白名单；按现有告警/失败策略基线更新并写后回读验收，多条调度时拒绝自动变更 |
 
-SQL/SHELL/SUB_PROCESS 是当前首批具名写任务类型；SWITCH 与其他任务类型仍只读。其他实例启动、重跑、补数、资源写入仍未开放。所有写工具还需通过服务端 `DS_WRITE_ENABLED`、项目/工作流/动作 allowlist 和审批策略；审批拒绝或过期会把未执行作业置为 `failed`，派发失败/回执不明置为 `reconcile_required`，写后回读验收未通过时停止并保留证据，不盲目重试。
+SQL/SHELL/SUB_PROCESS 是当前适配的工作流写任务类型；其他任务类型只读观察，未知类型不允许写入。所有写工具还需通过服务端 `DS_WRITE_ENABLED`、项目/工作流/动作 allowlist 和审批策略；审批拒绝或过期会把未执行作业置为 `failed`，派发失败/回执不明置为 `reconcile_required`，写后回读验收未通过时停止并保留证据，不盲目重试。
+
+只读工具包括工作流/任务历史版本、项目内任务类型观察、资源列表和脱敏文本摘要、实例诊断以及业务结果验证。实例诊断只汇总定义/实例/任务状态，不自动修改 DS。业务验证仅调用服务端显式注册的 Python validator；未注册时返回 `unverified`，不接受模型提供的 SQL。
+
+新增默认拒绝写工具包括工作流启动、最长 30 天补数、状态受限的实例动作、OFFLINE 工作流克隆、历史版本切换和资源文本创建/更新/删除。资源写入按 tenant 与路径前缀 allowlist、幂等键及写后摘要回读；资源删除还要求显式设置 `DS_RESOURCE_DELETE_GLOBAL_SCAN_CONFIRMED=true`，并完整扫描当前 DS Token 可见的全部项目和工作流引用；无法确认该 Token 具备全局项目读取范围时必须保持 false。版本切换是 DS 3.2.0 GET 形式的写操作，仍走写策略与审计。
+
+审批 operator API 使用独立 `DS_APPROVAL_API_KEY` 和 `DS_APPROVER_IDS`，与 DS Token 分离，禁止发起者自批。过期作业恢复只把本地执行状态转入 `reconcile_required`，不会重放 DS 写入；人工结清需要 allowlist 操作者和 DS 核对证据。审批凭据不得放入前端 bundle 或普通日志。
+
 
 创建步骤契约示例（省略幂等键与项目参数）；workflow-level `global_params`、`description`、`timeout`、`execution_type` 作为创建工具的独立参数传入并回读核验：
 

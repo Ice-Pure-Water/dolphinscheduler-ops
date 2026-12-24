@@ -66,7 +66,7 @@ def _validate_base_url(value: str) -> str:
 
 
 class DolphinSchedulerClient:
-    """Discover an instance's OpenAPI document without exposing credentials."""
+    """Call explicitly reviewed DS operations without exposing credentials."""
 
     def __init__(self, settings: DSSettings, transport: httpx.AsyncBaseTransport | None = None):
         self.base_url = _validate_base_url(settings.api_url)
@@ -171,6 +171,82 @@ class DolphinSchedulerClient:
         return await self._get_read_operation("queryTaskDefinitionDetail",
                                               "/projects/{projectCode}/task-definition/{code}", path, {})
 
+    async def list_workflow_versions(self, project_code: str, definition_code: str, page_no: int, page_size: int) -> dict:
+        path = f"/projects/{quote(project_code, safe='')}/process-definition/{quote(definition_code, safe='')}/versions"
+        return await self._get_read_operation("queryProcessDefinitionVersions",
+                                              "/projects/{projectCode}/process-definition/{code}/versions", path,
+                                              {"pageNo": page_no, "pageSize": page_size})
+
+    async def list_task_versions(self, project_code: str, task_code: str, page_no: int, page_size: int) -> dict:
+        path = f"/projects/{quote(project_code, safe='')}/task-definition/{quote(task_code, safe='')}/versions"
+        return await self._get_read_operation("queryTaskDefinitionVersions",
+                                              "/projects/{projectCode}/task-definition/{code}/versions", path,
+                                              {"pageNo": page_no, "pageSize": page_size})
+
+    async def switch_workflow_version(self, project_code: str, definition_code: str, version: int) -> dict:
+        """Switch a definition to historical version. This GET is a write operation."""
+        spec = await self._get_openapi()
+        template = "/projects/{projectCode}/process-definition/{code}/versions/{version}"
+        operation = spec.get("paths", {}).get(template, {}).get("get", {})
+        if (spec["info"].get("version") != "3.2.0" or
+                operation.get("operationId") != "switchProcessDefinitionVersion" or
+                operation.get("requestBody")):
+            raise DSClientError("contract_mismatch", "DS 3.2.0 历史版本切换契约不匹配")
+        if (not project_code.isdecimal() or not definition_code.isdecimal() or
+                type(version) is not int or version < 1):
+            raise DSClientError("invalid_target", "工作流或历史版本编号无效")
+        path = template.format(projectCode=quote(project_code, safe=""),
+                               code=quote(definition_code, safe=""), version=version)
+        self._claim_request()
+        try:
+            async with httpx.AsyncClient(transport=self._transport, follow_redirects=False,
+                                         timeout=15, headers={"token": self._token, "accept": "application/json"}) as client:
+                response = await client.get(self.base_url + path)
+        except httpx.TimeoutException as exc:
+            raise DSClientError("outcome_unknown", "历史版本切换超时；先回读定义版本，不要重试") from exc
+        except httpx.HTTPError as exc:
+            raise _network_error(exc) from exc
+        if 300 <= response.status_code < 400:
+            raise DSClientError("redirect_rejected", "DS API 返回重定向，拒绝转发 Token", response.status_code)
+        if response.status_code == 401:
+            raise DSClientError("authentication_failed", "DS Token 未认证或已失效", 401)
+        if response.status_code == 403:
+            raise DSClientError("permission_denied", "当前 DS 用户无历史版本切换权限", 403)
+        if not response.is_success:
+            raise DSClientError("upstream_rejected", f"DS 拒绝历史版本切换（HTTP {response.status_code}）", response.status_code)
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise DSClientError("invalid_response", "历史版本切换响应无效") from exc
+        if not isinstance(payload, dict) or str(payload.get("code")) != "0" or payload.get("success") is False:
+            code = payload.get("code") if isinstance(payload, dict) else None
+            safe_code = str(code) if isinstance(code, (str, int)) and re.fullmatch(r"-?[0-9]{1,12}", str(code)) else "missing"
+            raise DSClientError("business_error", f"历史版本切换返回业务码 {safe_code}")
+        return payload
+
+    async def list_instances_by_trigger(self, project_code: str, trigger_code: str) -> dict:
+        path = f"/projects/{quote(project_code, safe='')}/process-instances/trigger"
+        return await self._get_read_operation("queryProcessInstancesByTriggerCode",
+                                              "/projects/{projectCode}/process-instances/trigger", path,
+                                              {"triggerCode": trigger_code})
+
+    async def list_resources(self, full_name: str, tenant_code: str, resource_type: str,
+                             page_no: int, page_size: int, search: str = "") -> dict:
+        query = {"fullName": full_name, "tenantCode": tenant_code, "type": resource_type,
+                 "pageNo": page_no, "pageSize": page_size}
+        if search:
+            query["searchVal"] = search
+        return await self._get_read_operation("queryResourceListPaging", "/resources", "/resources", query)
+
+    async def get_resource(self, full_name: str, resource_type: str) -> dict:
+        return await self._get_read_operation("queryResourceList", "/resources/list", "/resources/list",
+                                              {"type": resource_type, "fullName": full_name})
+
+    async def view_resource(self, full_name: str, tenant_code: str, skip_line_num: int, limit: int) -> dict:
+        return await self._get_read_operation("viewResource", "/resources/view", "/resources/view",
+                                              {"fullName": full_name, "tenantCode": tenant_code,
+                                               "skipLineNum": skip_line_num, "limit": limit})
+
     async def list_workflow_instances(self, project_code: str, definition_code: str, page_no: int, page_size: int) -> dict:
         path = f"/projects/{quote(project_code, safe='')}/process-instances"
         return await self._get_read_operation("queryProcessInstanceList", "/projects/{projectCode}/process-instances", path, {
@@ -242,6 +318,12 @@ class DolphinSchedulerClient:
                                                     data=body, headers={"content-type": "application/x-www-form-urlencoded"})
                 elif operation_id == "updateTaskDefinition_1":
                     response = await client.request(method, self.base_url + path, data=fields)
+                elif operation_id in {"onlineCreateResource", "updateResourceContent"}:
+                    body_keys = {"content"}
+                    query = {key: value for key, value in fields.items() if key not in body_keys}
+                    body = {key: value for key, value in fields.items() if key in body_keys}
+                    response = await client.request(method, self.base_url + path, params=query,
+                                                    data=body, headers={"content-type": "application/x-www-form-urlencoded"})
                 else:
                     response = await client.request(method, self.base_url + path, params=fields)
             if response.status_code in (401, 403):
@@ -378,8 +460,14 @@ _DEPLOYMENT_OPERATIONS = {
     "genTaskCodeList": ("get", _PROJECT + "/task-definition/gen-task-codes"),
     "createProcessDefinition": ("post", _PROJECT + "/process-definition"),
     "updateProcessDefinition": ("put", _PROJECT + "/process-definition/{code}"),
+    "switchProcessDefinitionVersion": ("get", _PROJECT + "/process-definition/{code}/versions/{version}"),
     "updateTaskDefinition_1": ("put", _PROJECT + "/task-definition/{code}"),
     "deleteProcessDefinitionByCode": ("delete", _PROJECT + "/process-definition/{code}"),
+    "onlineCreateResource": ("post", "/resources/online-create"),
+    "updateResourceContent": ("put", "/resources/update-content"),
+    "deleteResource": ("delete", "/resources"),
+    "startProcessInstance": ("post", _PROJECT + "/executors/start-process-instance"),
+    "execute_1": ("post", _PROJECT + "/executors/execute"),
     "releaseProcessDefinition": ("post", _PROJECT + "/process-definition/{code}/release"),
     "createSchedule_1": ("post", _PROJECT + "/schedules"),
     "updateSchedule_1": ("put", _PROJECT + "/schedules/{id}"),
@@ -392,7 +480,15 @@ _READ_ONLY_OPERATIONS = {
     ("GET", "/projects/{projectCode}/process-definition", "queryProcessDefinitionListPaging"),
     ("GET", "/projects/{projectCode}/process-definition/{code}", "queryProcessDefinitionByCode"),
     ("GET", "/projects/{projectCode}/task-definition/{code}", "queryTaskDefinitionDetail"),
+    ("GET", "/projects/{projectCode}/process-definition/{code}/versions", "queryProcessDefinitionVersions"),
+    ("GET", "/projects/{projectCode}/task-definition/{code}/versions", "queryTaskDefinitionVersions"),
+    ("GET", "/projects/{projectCode}/process-instances/trigger", "queryProcessInstancesByTriggerCode"),
+    ("GET", "/resources", "queryResourceListPaging"),
+    ("GET", "/resources/list", "queryResourceList"),
+    ("GET", "/resources/view", "viewResource"),
     ("GET", "/projects/{projectCode}/process-instances", "queryProcessInstanceList"),
+    ("GET", "/projects/{projectCode}/process-instances/trigger", "queryProcessInstancesByTriggerCode"),
+    ("GET", "/projects/{projectCode}/process-instances/trigger", "queryProcessInstancesByTriggerCode"),
     ("GET", "/projects/{projectCode}/process-instances/{id}", "queryProcessInstanceById"),
     ("GET", "/projects/{projectCode}/process-instances/{id}/tasks", "queryTaskListByProcessId"),
     ("GET", "/projects/{projectCode}/schedules", "queryScheduleListPaging"),

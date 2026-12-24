@@ -100,6 +100,10 @@ Authorization: Bearer <DS_MCP_HTTP_API_KEY>
 - 未知 DS 版本、未知 operation、分页不完整、重复或身份不一致、审批拒绝/过期或回执含糊时停止后续写操作。删除需 `expected_instance_count` 与当前历史数量匹配；项目创建失败时按派发前后区分 `failed` 与 `reconcile_required`，避免遗留未决作业。
 - 运行优化只产生建议和热加载 HTTP runtime 配置，不自动修改源码、DS Token、DS 地址或 DS 写策略。
 
+- 版本历史、任务类型观察、资源只读和实例诊断都是具名能力；没有显式注册业务 validator 时结果必须为 `unverified`。
+- 实例启动、补数、处置、历史版本切换、克隆和资源写入默认拒绝，须核对 DS 3.2.0 operation、allowlist、审批、幂等与写后回读。资源删除还要求 `DS_RESOURCE_DELETE_GLOBAL_SCAN_CONFIRMED=true`，并完整读取 DS Token 可见的全部项目引用；无法确认全局读取范围时保持 false。
+- 审批 API 使用独立 `DS_APPROVAL_API_KEY` 和 `DS_APPROVER_IDS`；过期作业恢复只转入 `reconcile_required`，不重放 DS 写请求。
+
 ## 文档
 
 - [Skill 使用与接入](SKILL.md)

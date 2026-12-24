@@ -59,7 +59,12 @@ HTTP MCP 提供（均需 `x-api-key` 或 `Authorization: Bearer`）：
 
 源码修复只推送 `repair/ds-mcp/*` 分支，必须修改允许目录并与基线 `test_ds_mcp.py` 一起通过回归测试（不能跳过）；补丁上限 1 MiB，不允许符号链接或 `..`。源码上传后由 supervisor/systemd 重启进程；runtime 配置支持热加载，`autoReload` 可关闭自动读取。`/healthz`、`/metrics`、`/mcp`、管理接口均需 API key；运行配置中的 `maxRequestBodySize` 在每个请求上生效。
 
+## 实例、资源与业务验证
+
+实例生命周期、历史版本切换、OFFLINE 克隆及资源写入均默认拒绝，必须使用具名 MCP 工具并通过服务端写策略。启动/补数结果按 trigger 回读；不确定回执进入 `reconcile_required`。资源删除要求完整工作流引用扫描。只读实例诊断不修改 DS；业务验证器只调用服务端注册的 Python adapter，未注册时返回 `unverified`。审批和 reconcile 使用独立 operator key/allowlist，不能把该密钥放入浏览器或 Agent 配置。
+
 ## Skill 只读预检
+
 
 ```bash
 python3 scripts/init_ds_token.py --reuse-existing-keychain --environment ds-current

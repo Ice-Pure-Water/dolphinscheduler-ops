@@ -38,7 +38,11 @@ MCP 不绑定 Codex。Codex、Pi、Claude Code、Cursor、Data Loop 和其他兼
 - 工作流摘要与依赖边
 - 实例、任务实例、调度和脱敏日志
 - 工作流变更预览
-- 受策略限制的项目创建、离线工作流创建、任务参数更新、发布与无引用删除
+- 历史工作流/任务版本、资源列表与脱敏文本摘要、项目任务类型观察、只读实例诊断
+- 显式注册的业务验证器；未注册时返回 `unverified`，不执行任意 SQL
+- 受策略限制的项目创建、离线工作流创建/克隆、任务参数更新、发布、历史版本切换、实例生命周期、资源文本写入和无引用删除
+
+AgentJob 过期恢复只转入 `reconcile_required`，不会重放未知 DS 写请求。审批由独立 operator API key 与 allowlist 保护，禁止自批；人工 reconcile 需要操作者和 DS 核对证据。
 
 不使用任意 REST passthrough，不根据 HTTP GET 机械判断安全，不把工作流预览描述成已执行。
 
