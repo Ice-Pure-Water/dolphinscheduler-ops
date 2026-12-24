@@ -580,6 +580,8 @@ def test_create_workflow_offline_idempotent_with_fake_ds(monkeypatch):
                 "id": 5, "code": code, "projectCode": project, "name": "Test ETL", "version": 1,
                 "releaseState": "OFFLINE", "locations": '[{"taskCode": 1, "x": 100, "y": 100}]'},
                 "taskDefinitionList": [{"code": 1, "name": "抽取", "taskType": "SHELL", "workerGroup": "default",
+                    "isCache": "NO", "taskExecuteType": "BATCH", "failRetryTimes": 0,
+                    "failRetryInterval": 1, "environmentCode": -1,
                     "taskParams": '{"rawScript": "python extract.py", "localParams": [], "resourceList": []}'}],
                 "processTaskRelationList": [{"preTaskCode": 0, "postTaskCode": 1}]}}
 

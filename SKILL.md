@@ -38,7 +38,7 @@ MCP 不绑定 Codex。Codex、Pi、Claude Code、Cursor、Data Loop 和其他兼
 - 工作流摘要与依赖边
 - 实例、任务实例、调度和脱敏日志
 - 工作流变更预览
-- 受策略限制的项目创建
+- 受策略限制的项目创建、离线工作流创建、任务参数更新、发布与无引用删除
 
 不使用任意 REST passthrough，不根据 HTTP GET 机械判断安全，不把工作流预览描述成已执行。
 
@@ -77,6 +77,7 @@ HTTP MCP 的 `/admin/source/repair` 默认关闭。开启后：
 
 按需要加载，不要把所有参考文件一次性读入：
 
+- 创建、更新工作流或遇到保存失败时，先读 `references/update-failure-diagnosis.md`，核对任务字段和服务端校验路径。
 - 涉及部署、发布、调度、运行、恢复：读取 `references/execution-runbook.md`。
 - 选择 DS 接口或 operationId：读取 `references/api-capability-map.md` 和 `references/api-3.2.0-safety.md`。
 - 涉及 SQL 全局参数、日期或假成功：读取 `references/sql-global-parameters.md`。

@@ -1,12 +1,18 @@
 # 工作流保存失败诊断
 
+## DS 3.2.0 创建预检
+
+- 对最终发出的 `taskDefinitionJson` 做检查，包括分配 task code 后重新生成的内容。普通批任务明确传入 `isCache: "NO"`、`taskExecuteType: "BATCH"` 和超时策略。复制流程时逐任务核对环境、重试次数和间隔、数据源、预执行语句及资源。遇到模板无法表达的原配置时停止发布。
+- [上游 transformTask](https://github.com/apache/dolphinscheduler/blob/3.2.0/dolphinscheduler-service/src/main/java/org/apache/dolphinscheduler/service/process/ProcessServiceImpl.java) 直接调用 `getIsCache().getCode()`。遗漏该字段时，空指针可在 [generateTaskRelationList](https://github.com/apache/dolphinscheduler/blob/3.2.0/dolphinscheduler-api/src/main/java/org/apache/dolphinscheduler/api/service/impl/ProcessDefinitionServiceImpl.java) 包装为 `10001`。任务解析异常也可返回同一码。单凭业务码无法推断哪个字段错误。
+- 用 URL 编码表单正文提交任务和关系 JSON，核对全局参数、说明、超时和执行类型。新建后只读验收 OFFLINE、精确名称、唯一 code、任务版本、依赖、坐标和调度。切换父引用前先核验子流程已发布并保留父调度基线。恢复原有调度须核对原 ID、状态、Cron、时区、有效期、告警和失败策略。
+
 ## 证据顺序
 
 1. 保存当前定义、任务 code/version、依赖、参数和调度基线到受控文件，确认授权范围与活动实例。凭据不写入报告。
 2. 对照部署 OpenAPI 及实际前端请求，记录 method/path、operationId、Content-Type、字段位置、HTTP 状态、业务码和时间。OpenAPI 的 query 声明并不证明前端表单无效；当前 3.2.0 前端保存使用 URL-encoded form body。
 3. 请求失败后回读定义、目标任务和可用版本接口，分别报告可见变化与无法核验项。定义版本未变不能证明任务日志等所有元数据均无写入。
 4. 授权允许页面操作时，可保存同一目标的已审核修改，检查实际响应。页面同错说明 CLI 特有请求格式不足以解释问题；不代表已定位数据库异常。
-5. 获取对应时间的当前 API 服务端异常堆栈，定位首个业务异常及 Caused by，再制定最小修复。确认日志来自当前主机、进程和日期；旧部署日志不构成本次证据。缺少访问方式时请求所缺登录方式或脱敏堆栈，避免继续猜测写请求。
+5. 获取对应时间的当前 API 服务端异常堆栈，定位首个业务异常及 Caused by，再制定最小修复。确认日志来自当前主机、进程和日期；旧部署日志不构成本次证据。若暂时无法取得堆栈，先用同版本源码、已知成功定义和隔离回归核对最终请求。只有已复现具体契约缺陷、已确认目标无部分写入且原授权覆盖时，才重新预览并提交修正后的请求一次。其余情况请求脱敏堆栈，不换幂等键重放相同请求。
 6. 恢复原发布/调度状态并回读。修复后再次预览、保存，核对目标参数和任务/工作流/依赖版本，再做结构检查。运行及通知送达另行取证。
 
 ## 错误码解释边界

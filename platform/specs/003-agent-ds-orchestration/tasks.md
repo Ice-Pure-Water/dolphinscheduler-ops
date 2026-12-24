@@ -37,7 +37,7 @@
 - [x] T033 将 `create_workflow_offline` 步骤契约扩展为 SQL、SHELL、SUB_PROCESS；按 DS 3.2.0 类型 schema 校验 taskParams，保留并回读 workflow-level globalParams/description/timeout/executionType，未知字段/任务类型 fail closed。
 - [x] T034 新增离线工作流任务参数更新工具；支持已验证类型的白名单字段更新、定义/DAG/调度基线检查和写后回读。
 - [x] T035 新增 OFFLINE 工作流删除工具；完整扫描项目引用并拒绝删除仍被 SUB_PROCESS 引用的流程。
-- [ ] T036 为 SQL/SHELL/SUB_PROCESS 创建、SUB_PROCESS 引用切换、无引用删除和更新失败回读补齐 fake DS 回归用例；在验证前不启用生产写 allowlist。
+- [x] T036 为 SQL/SHELL/SUB_PROCESS 创建、SUB_PROCESS 引用切换、无引用删除和更新失败回读补齐 fake DS 回归用例；在验证前不启用生产写 allowlist。
 
 **验收门槛**：每种能写的 task type 有目标版本 schema 与回归用例；未验证类型 fail closed。当前类型结构与安全门禁已实现，MCP fake DS 回归待完成，生产写入仍默认拒绝。
 

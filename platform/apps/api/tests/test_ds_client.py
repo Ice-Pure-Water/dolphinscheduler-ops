@@ -96,7 +96,11 @@ def test_create_project_uses_only_exact_reviewed_contract_and_never_follows_redi
     assert _operation_risk('POST', '/projects', 'createProject') == 'unclassified'
 
 
-def test_update_process_definition_sends_large_dag_fields_as_form_body():
+@pytest.mark.parametrize("operation_id,method,suffix,target", [
+    ("updateProcessDefinition", "put", "/{code}", "44"),
+    ("createProcessDefinition", "post", "", ""),
+])
+def test_definition_sends_large_dag_fields_as_form_body(operation_id, method, suffix, target):
     from urllib.parse import parse_qs
 
     seen = {}
@@ -110,7 +114,7 @@ def test_update_process_definition_sends_large_dag_fields_as_form_body():
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/v3/api-docs"):
             operation = {
-                "operationId": "updateProcessDefinition",
+                "operationId": operation_id,
                 "parameters": [
                     {"name": "projectCode", "in": "path", "required": True},
                     {"name": "code", "in": "path", "required": True},
@@ -120,7 +124,7 @@ def test_update_process_definition_sends_large_dag_fields_as_form_body():
             }
             return httpx.Response(200, json={
                 "info": {"title": "DS API", "version": "3.2.0"},
-                "paths": {"/projects/{projectCode}/process-definition/{code}": {"put": operation}},
+                "paths": {"/projects/{projectCode}/process-definition" + suffix: {method: operation}},
             })
         seen["query"] = dict(request.url.params)
         seen["body"] = parse_qs(request.content.decode())
@@ -130,7 +134,7 @@ def test_update_process_definition_sends_large_dag_fields_as_form_body():
         DSSettings("https://ds.example.test/dolphinscheduler", "test-token"),
         transport=httpx.MockTransport(handler),
     )
-    result = asyncio.run(client.deploy_operation("updateProcessDefinition", "12", "44", fields))
+    result = asyncio.run(client.deploy_operation(operation_id, "12", target, fields))
     assert result["data"]["code"] == 44
     assert seen["query"]["name"] == "Test workflow"
     assert "taskDefinitionJson" not in seen["query"]

@@ -246,14 +246,14 @@ class DolphinSchedulerClient:
             raise DSClientError("invalid_response", f"DS {operation_id} 响应不是对象")
         if str(body.get("code")) != "0" or body.get("success") is False:
             raw_code = body.get("code")
-            safe_code = str(raw_code)[:32] if isinstance(raw_code, (str, int)) else "missing"
+            safe_code = str(raw_code) if re.fullmatch(r"-?[0-9]{1,12}", str(raw_code)) else "missing"
             detail = ""
             raw_message = body.get("msg", body.get("message"))
             if isinstance(raw_message, str):
                 match = re.search(r"request parameter ['\"]?([A-Za-z][A-Za-z0-9_]*)['\"]? is not valid", raw_message, re.I)
                 if not match:
                     match = re.search(r"请求参数\[([A-Za-z][A-Za-z0-9_]*)\]无效", raw_message)
-                if match:
+                if match and match.group(1) in fields:
                     detail = f"，无效参数 {match.group(1)}"
             raise DSClientError("business_error", f"DS 未确认成功 {operation_id}（业务码 {safe_code}{detail}）")
         return body
