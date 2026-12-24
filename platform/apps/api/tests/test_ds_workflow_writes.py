@@ -21,8 +21,12 @@ class FakeDS:
         self.schedule = {}
 
     async def check_deployment_contract(self, operation, fields):
-        assert operation in {"genTaskCodeList", "createProcessDefinition", "updateProcessDefinition",
+        assert operation in {"updateTaskDefinition_1", "genTaskCodeList", "createProcessDefinition", "updateProcessDefinition",
                              "deleteProcessDefinitionByCode", "releaseProcessDefinition"}
+
+    async def get_task_definition(self, project, code):
+        assert code == "101"
+        return {"data": dict(self.docs["44"]["taskDefinitionList"][0], projectCode=12)}
 
     async def list_workflow_definitions(self, project, page, size):
         rows = [doc["processDefinition"] for doc in self.docs.values()]
@@ -52,6 +56,17 @@ class FakeDS:
             return {"data": None}
         if self.reject:
             raise DSClientError("business_error", "request rejected")
+        if operation == "updateTaskDefinition_1":
+            assert target == "101" and set(fields) == {"taskDefinitionJsonObj"}
+            task = json.loads(fields["taskDefinitionJsonObj"])
+            assert task["version"] == 1 and task["taskType"] == "SUB_PROCESS"
+            task["version"] += 1
+            task["taskParams"] = json.loads(task["taskParams"])
+            doc = self.docs["44"]
+            doc["taskDefinitionList"][0] = task
+            doc["processDefinition"]["version"] += 1
+            doc["processTaskRelationList"][0].update(postTaskVersion=2, processDefinitionVersion=2)
+            return {"data": 101}
         code = target or "44"
         tasks = json.loads(fields["taskDefinitionJson"])
         edges = json.loads(fields["taskRelationJson"])
@@ -159,7 +174,25 @@ def test_change_subprocess_preserves_schedule(ds):
     ds.schedule["44"] = dict(id=7, processDefinitionCode=44, processDefinitionId=None, releaseState="OFFLINE")
     assert update().verified
     assert ds.docs["44"]["taskDefinitionList"][0]["taskParams"]["processDefinitionCode"] == 22
-    assert ds.calls == ["updateProcessDefinition"]
+    assert ds.calls == ["updateTaskDefinition_1"]
+
+
+def test_shared_task_blocks_single_node_write(ds):
+    parent(ds)
+    ds.docs["22"]["taskDefinitionList"] = [dict(code=101)]
+    with pytest.raises(ToolError, match="唯一"):
+        update()
+    assert not ds.calls
+
+
+def test_stale_task_blocks_single_node_write(ds):
+    parent(ds)
+    async def stale(project, code):
+        return {"data": dict(ds.docs["44"]["taskDefinitionList"][0], projectCode=12, version=2)}
+    ds.get_task_definition = stale
+    with pytest.raises(ToolError, match="任务详情"):
+        update()
+    assert not ds.calls
 
 
 def test_failed_update_requires_readback(ds):
@@ -169,7 +202,7 @@ def test_failed_update_requires_readback(ds):
         update()
     with server.SessionLocal() as s:
         assert s.scalar(select(AgentJob)).status == "reconcile_required"
-    assert ds.calls == ["updateProcessDefinition"]
+    assert ds.calls == ["updateTaskDefinition_1"]
 
 
 def test_delete_checks_references(ds):

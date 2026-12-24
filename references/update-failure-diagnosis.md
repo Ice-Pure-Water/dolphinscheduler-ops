@@ -6,6 +6,10 @@
 - [上游 transformTask](https://github.com/apache/dolphinscheduler/blob/3.2.0/dolphinscheduler-service/src/main/java/org/apache/dolphinscheduler/service/process/ProcessServiceImpl.java) 直接调用 `getIsCache().getCode()`。遗漏该字段时，空指针可在 [generateTaskRelationList](https://github.com/apache/dolphinscheduler/blob/3.2.0/dolphinscheduler-api/src/main/java/org/apache/dolphinscheduler/api/service/impl/ProcessDefinitionServiceImpl.java) 包装为 `10001`。任务解析异常也可返回同一码。单凭业务码无法推断哪个字段错误。
 - 用 URL 编码表单正文提交任务和关系 JSON，核对全局参数、说明、超时和执行类型。新建后只读验收 OFFLINE、精确名称、唯一 code、任务版本、依赖、坐标和调度。切换父引用前先核验子流程已发布并保留父调度基线。恢复原有调度须核对原 ID、状态、Cron、时区、有效期、告警和失败策略。
 
+## 父编排只切换子流程编号
+
+MCP 的 `dolphinscheduler_update_workflow_offline` 收到单个 SUB_PROCESS 任务且补丁只有 `processDefinitionCode` 时，使用 `updateTaskDefinition_1`。先核对同项目目标、任务详情和版本、全项目唯一归属、入边、OFFLINE 状态及调度基线。只提交一个任务，保留任务 code 和现有 version，DS 负责生成下一版本并同步关系。提交后比对当前任务详情、父定义、未改任务、关系版本和调度。详情失败、共享任务或回读不符时停止，禁止自动改用完整 DAG 接口。原生 CLI 的 `update-task` 仍仅支持 SQL 和 SHELL。
+
 ## 证据顺序
 
 1. 保存当前定义、任务 code/version、依赖、参数和调度基线到受控文件，确认授权范围与活动实例。凭据不写入报告。
