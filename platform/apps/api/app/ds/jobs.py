@@ -121,6 +121,9 @@ def decide_approval(session: Session, approval: Approval, *, decision: str, deci
         expires = expires.replace(tzinfo=now().tzinfo)
     if expires <= now():
         approval.status = "expired"
+        job = session.get(AgentJob, approval.job_id)
+        if job is not None and job.status == "approval_required":
+            transition_job(session, job, status="failed", stage="approval_expired", expected_revision=job.revision)
         session.flush()
         raise JobConflict("审批已过期")
     change = session.get(ChangeSet, approval.change_set_id)
@@ -133,6 +136,9 @@ def decide_approval(session: Session, approval: Approval, *, decision: str, deci
     approval.decision_note = note[:1000]
     approval.decided_at = now()
     change.status = decision
+    job = session.get(AgentJob, approval.job_id)
+    if job is not None and decision == "rejected" and job.status == "approval_required":
+        transition_job(session, job, status="failed", stage="approval_rejected", expected_revision=job.revision)
     session.flush()
     return approval
 

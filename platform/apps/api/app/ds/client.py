@@ -181,8 +181,12 @@ class DolphinSchedulerClient:
         path = f"/projects/{quote(project_code, safe='')}/process-instances/{quote(instance_id, safe='')}"
         payload = await self._get_read_operation("queryProcessInstanceById", "/projects/{projectCode}/process-instances/{id}", path, {})
         data = payload.get("data", payload) if isinstance(payload, dict) else payload
-        if isinstance(data, dict) and str(data.get("processDefinitionCode", "")) != definition_code:
-            raise DSClientError("identity_mismatch", "DS 返回的实例不属于指定工作流")
+        if not isinstance(data, dict) or str(data.get("processDefinitionCode", "")) != definition_code:
+            raise DSClientError("identity_mismatch", "DS 返回的实例身份不属于指定工作流或响应结构无法识别")
+        if data.get("projectCode") is not None and str(data.get("projectCode")) != project_code:
+            raise DSClientError("identity_mismatch", "DS 返回的实例项目身份不匹配")
+        if data.get("id") is not None and str(data.get("id")) != instance_id:
+            raise DSClientError("identity_mismatch", "DS 返回的实例 ID 不匹配")
         return payload
 
     async def list_instance_tasks(self, project_code: str, definition_code: str, instance_id: str) -> dict:

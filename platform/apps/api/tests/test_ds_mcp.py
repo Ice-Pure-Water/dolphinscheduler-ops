@@ -711,3 +711,308 @@ def test_release_workflow_and_schedule_state_with_fake_ds(monkeypatch):
     assert disabled.is_error is False
     assert disabled_payload["enabled"] is False and state["schedule_state"] == "OFFLINE"
     fake_engine.dispose()
+
+
+def test_log_redacts_common_credential_formats_and_verifies_task_identity(monkeypatch):
+    class FakeClient:
+        async def list_instance_tasks(self, project_code, definition_code, instance_id):
+            return {"code": 0, "data": [{"taskInstanceId": 99, "name": "task"}]}
+
+        async def get_task_log(self, task_instance_id, skip_line_num, limit):
+            return {"code": 0, "data": "\n".join([
+                'password="top-secret-1"',
+                "Authorization: Bearer abcdef1234567890",
+                "GET /x?token=query-secret&x=1",
+                "https://user:uri-secret@example.test/x",
+                "ghp_abcdefghijklmnopqrstuvwxyz123456",
+                "-----BEGIN RSA PRIVATE KEY-----",
+                "private-key-material",
+                "-----END RSA PRIVATE KEY-----",
+                "normal log line",
+            ])}
+
+    monkeypatch.setattr(mcp_module, "_client", lambda: FakeClient())
+    monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda *_: None)
+    result = asyncio.run(mcp_module.server.call_tool("dolphinscheduler_get_task_log", {
+        "project_code": "12", "definition_code": "44", "instance_id": "88",
+        "task_instance_id": "99", "skip_line_num": 0, "limit": 20,
+    }))
+    payload = json.loads(result.content[0].text)
+    text = payload["excerpt"]
+    for secret in ("top-secret-1", "abcdef1234567890", "query-secret", "uri-secret",
+                   "ghp_abcdefghijklmnopqrstuvwxyz123456", "private-key-material"):
+        assert secret not in text
+    assert "normal log line" in text
+
+
+def test_instance_task_and_schedule_rows_reject_duplicate_or_wrong_identity(monkeypatch):
+    audit = []
+    monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda name, outcome: audit.append((name, outcome)))
+
+    class TaskClient:
+        rows = None
+        async def list_instance_tasks(self, *args):
+            return {"code": 0, "data": self.rows}
+
+    tasks = TaskClient()
+    monkeypatch.setattr(mcp_module, "_client", lambda: tasks)
+    for rows, message in [
+        ([{"id": 1}, {"id": "1"}], "重复任务实例"),
+        ([{"id": 0}], "无效任务实例"),
+        ([{"id": 1}, "invalid"], "无法识别记录"),
+    ]:
+        tasks.rows = rows
+        with pytest.raises(ToolError, match=message):
+            asyncio.run(mcp_module.server.call_tool("dolphinscheduler_get_instance_tasks", {
+                "project_code": "12", "definition_code": "44", "instance_id": "88",
+            }))
+        assert audit[-1] == ("dolphinscheduler_get_instance_tasks", "error:response_validation")
+
+    class ScheduleClient:
+        payload = None
+        async def list_schedules(self, *args):
+            return {"code": 0, "data": self.payload}
+
+    schedules = ScheduleClient()
+    monkeypatch.setattr(mcp_module, "_client", lambda: schedules)
+    for payload, message in [
+        ({"total": 2, "totalList": [{"id": 5}, {"id": "5"}]}, "重复调度"),
+        ({"total": 1, "totalList": [{"id": 5, "processDefinitionId": 99}]}, "流程定义 ID"),
+    ]:
+        schedules.payload = payload
+        with pytest.raises(ToolError, match=message):
+            asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_schedules", {
+                "project_code": "12", "process_definition_id": "55", "page_no": 1, "page_size": 20,
+            }))
+        assert audit[-1] == ("dolphinscheduler_list_schedules", "error:response_validation")
+
+
+def test_workflow_summary_rejects_duplicate_tasks_and_unknown_edges(monkeypatch):
+    class FakeClient:
+        payload = None
+        async def get_workflow_definition(self, project_code, definition_code):
+            return {"code": 0, "data": self.payload}
+
+    fake = FakeClient()
+    monkeypatch.setattr(mcp_module, "_client", lambda: fake)
+    monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda *_: None)
+    fake.payload = {
+        "processDefinition": {"code": 44, "projectCode": 12, "name": "flow"},
+        "taskDefinitionList": [{"code": 101, "taskType": "SQL"}, {"code": 101, "taskType": "SQL"}],
+        "processTaskRelationList": [],
+    }
+    with pytest.raises(ToolError, match="重复任务"):
+        asyncio.run(mcp_module.server.call_tool("dolphinscheduler_get_workflow_summary", {
+            "project_code": "12", "definition_code": "44",
+        }))
+    fake.payload["taskDefinitionList"] = [{"code": 101, "taskType": "SQL"}]
+    fake.payload["processTaskRelationList"] = [{"preTaskCode": 999, "postTaskCode": 101}]
+    with pytest.raises(ToolError, match="未知任务"):
+        asyncio.run(mcp_module.server.call_tool("dolphinscheduler_get_workflow_summary", {
+            "project_code": "12", "definition_code": "44",
+        }))
+
+
+def test_runtime_auto_reload_can_be_disabled(monkeypatch, tmp_path):
+    from app.mcp.runtime import RuntimeController
+    config = tmp_path / "runtime.json"
+    config.write_text(json.dumps({"apiKey": "first-key", "autoReload": True}))
+    monkeypatch.setenv("DS_MCP_RUNTIME_CONFIG_FILE", str(config))
+    controller = RuntimeController()
+    assert controller.config.api_key == "first-key"
+    config.write_text(json.dumps({"apiKey": "second-key", "autoReload": False}))
+    controller.force_reload()
+    assert controller.config.api_key == "second-key"
+    config.write_text(json.dumps({"apiKey": "third-key", "autoReload": False}))
+    assert controller.config.api_key == "second-key"
+
+
+def test_project_create_denied_or_incomplete_does_not_leave_planning_job(monkeypatch):
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+    from app.models import AgentJob
+    from app.ds.policy import PolicySettings
+
+    engine = create_engine("sqlite:///:memory:")
+    mcp_module.Base.metadata.create_all(engine)
+    monkeypatch.setattr(mcp_module, "engine", engine)
+    monkeypatch.setattr(mcp_module, "SessionLocal", sessionmaker(bind=engine, expire_on_commit=False))
+    monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda *_: None)
+    monkeypatch.setattr(mcp_module.PolicySettings, "from_environment", classmethod(lambda cls: PolicySettings(
+        write_enabled=True, allowed_projects=frozenset(), allowed_workflows=frozenset(),
+        allowed_actions=frozenset({"project.create"}), production_projects=frozenset(),
+        allowed_project_create_names=frozenset({"Local Project"}), project_create_contract_reviewed=True,
+        approval_required=False,
+    )))
+
+    class FakeClient:
+        def __init__(self, complete=True, reject=False, create_returns=False):
+            self.complete = complete
+            self.reject = reject
+            self.create_returns = create_returns
+
+        async def discover_capabilities(self):
+            return {"operations": [{"method": "POST", "path": "/projects", "operationId": "createProject"}]}
+
+        async def list_projects(self, page_no, page_size):
+            if not self.complete:
+                return {"code": 0, "data": {"totalList": [{"code": 1, "name": "x"}]}}
+            return {"code": 0, "data": {"total": 0, "totalList": []}}
+
+        async def create_project(self, name, description):
+            if self.reject:
+                raise DSClientError("permission_denied", "no permission")
+            if self.create_returns:
+                return {"code": 0, "data": {"code": 5, "name": name}}
+            raise DSClientError("outcome_unknown", "timeout")
+
+    def run(suffix, client):
+        monkeypatch.setattr(mcp_module, "_client", lambda: client)
+        args = {"name": "Local Project", "confirmation": "CREATE PROJECT: Local Project",
+                "idempotency_key": "project-status-key-" + suffix}
+        try:
+            asyncio.run(mcp_module.server.call_tool("dolphinscheduler_create_project", args))
+        except ToolError:
+            pass
+        with mcp_module.SessionLocal() as session:
+            job = session.scalar(select(AgentJob).where(AgentJob.idempotency_key == args["idempotency_key"]))
+            return job.status if job else None
+
+    assert run("preflight", FakeClient(complete=False)) == "failed"
+    assert run("rejected", FakeClient(reject=True)) == "failed"
+    assert run("unknown", FakeClient(create_returns=False)) == "reconcile_required"
+    engine.dispose()
+
+
+def test_http_entry_requires_api_key_on_health_and_normalizes_mcp_path(monkeypatch, tmp_path):
+    import importlib
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("DS_MCP_HTTP_API_KEY", "entry-key")
+    monkeypatch.delenv("DS_MCP_RUNTIME_CONFIG_FILE", raising=False)
+    monkeypatch.setenv("DS_MCP_HTTP_PATH", "/mcp")
+    import sys
+    sys.modules.pop("app.mcp.http_server", None)
+    from app.mcp import http_server
+    app = http_server.build_app()
+    client = TestClient(app)
+    assert client.get("/healthz").status_code == 401
+    assert client.get("/metrics").status_code == 401
+    assert client.get("//healthz").status_code in {401, 404}
+    assert client.get("/healthz", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    response = client.get("/healthz", headers={"Authorization": "Bearer entry-key"})
+    assert response.status_code == 200 and response.json()["ok"] is True
+    assert client.post("/admin/reload").status_code == 401
+
+
+def test_runtime_rejects_invalid_boolean_and_body_limits(monkeypatch, tmp_path):
+    from app.mcp.runtime import RuntimeController
+    config = tmp_path / "runtime.json"
+    monkeypatch.setenv("DS_MCP_RUNTIME_CONFIG_FILE", str(config))
+    config.write_text(json.dumps({"apiKey": "first", "maxRequestBodySize": 2048}))
+    controller = RuntimeController()
+    assert controller.config.max_request_body_size == 2048
+    for payload in [
+        {"apiKey": "second", "autoReload": "false"},
+        {"apiKey": "second", "optimizationEnabled": 0},
+        {"apiKey": "second", "maxRequestBodySize": 10},
+        {"apiKey": "second", "maxRequestBodySize": True},
+    ]:
+        config.write_text(json.dumps(payload))
+        assert controller.force_reload() is False
+        assert controller.config.api_key == "first"
+        assert controller.report()["lastReloadError"]
+
+
+def test_source_repair_requires_tests_and_rejects_unsafe_paths_and_branches(monkeypatch):
+    from app.mcp.source_repair import _assert_allowed, repair_and_upload, _remote_matches
+
+    _assert_allowed(["platform/apps/api/app/mcp/server.py"])
+    for bad in ("platform/apps/api/app/mcp/../x.py", "/platform/apps/api/app/mcp/x.py",
+                "platform/apps/api/app/mcp/x.py\\..\\y", "elsewhere/x.py"):
+        with pytest.raises(ValueError):
+            _assert_allowed([bad])
+    monkeypatch.setenv("DS_MCP_SOURCE_REPAIR_ENABLED", "true")
+    for branch in ("main", "repair/ds-mcp/../x", "repair/ds-mcp/x y", "repair/other/x"):
+        with pytest.raises(ValueError):
+            repair_and_upload(patch="diff --git a/x b/x", branch=branch, commit_message="valid message here", run_tests=False)
+    with pytest.raises(ValueError, match="不能跳过"):
+        repair_and_upload(patch="diff --git a/x b/x", branch="repair/ds-mcp/fix", commit_message="valid message", run_tests=False)
+    for remote, expected in [
+        ("https://github.com/Ice-Pure-Water/dolphinscheduler-ops.git", True),
+        ("git@github.com:Ice-Pure-Water/dolphinscheduler-ops.git", True),
+        ("https://github.com/evil/dolphinscheduler-ops.git", False),
+        ("https://github.com/Ice-Pure-Water/dolphinscheduler-ops-malicious.git", False),
+    ]:
+        assert _remote_matches("Ice-Pure-Water/dolphinscheduler-ops", remote) is expected
+
+
+def test_http_entry_enforces_runtime_body_limit_and_keeps_exact_auth(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    import sys
+    config = tmp_path / "runtime.json"
+    config.write_text(json.dumps({"apiKey": "exact-api-key", "maxRequestBodySize": 1024, "autoReload": True}))
+    monkeypatch.setenv("DS_MCP_RUNTIME_CONFIG_FILE", str(config))
+    monkeypatch.delenv("DS_MCP_HTTP_API_KEY", raising=False)
+    monkeypatch.setenv("DS_MCP_HTTP_PATH", "/custom-mcp")
+    sys.modules.pop("app.mcp.http_server", None)
+    from app.mcp import http_server
+    app = http_server.build_app()
+    client = TestClient(app)
+    assert client.get("/custom-mcp").status_code == 401
+    assert client.get("/custom-mcp", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert client.post("/custom-mcp", headers={"Authorization": "Bearer exact-api-key"},
+                       content=b"x" * 1025).status_code == 413
+
+
+def test_source_repair_env_does_not_inherit_credentials(monkeypatch):
+    from app.mcp.source_repair import _sanitized_env
+
+    monkeypatch.setenv("DS_ACCESS_TOKEN", "must-not-leak")
+    monkeypatch.setenv("DS_MCP_HTTP_API_KEY", "must-not-leak")
+    monkeypatch.setenv("GITHUB_TOKEN", "must-not-leak")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "must-not-leak")
+    monkeypatch.setenv("MY_CUSTOM_TOKEN", "must-not-leak")
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    env = _sanitized_env()
+    assert env["PATH"] == "/usr/bin:/bin"
+    for key in ("DS_ACCESS_TOKEN", "DS_MCP_HTTP_API_KEY", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "MY_CUSTOM_TOKEN"):
+        assert key not in env
+
+
+def test_project_create_unexpected_exception_marks_job_for_reconcile(monkeypatch):
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+    from app.models import AgentJob
+    from app.ds.policy import PolicySettings
+
+    engine = create_engine("sqlite:///:memory:")
+    mcp_module.Base.metadata.create_all(engine)
+    monkeypatch.setattr(mcp_module, "engine", engine)
+    monkeypatch.setattr(mcp_module, "SessionLocal", sessionmaker(bind=engine, expire_on_commit=False))
+    monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda *_: None)
+    monkeypatch.setattr(mcp_module.PolicySettings, "from_environment", classmethod(lambda cls: PolicySettings(
+        write_enabled=True, allowed_projects=frozenset(), allowed_workflows=frozenset(),
+        allowed_actions=frozenset({"project.create"}), production_projects=frozenset(),
+        allowed_project_create_names=frozenset({"Local Project"}), project_create_contract_reviewed=True,
+        approval_required=False,
+    )))
+
+    class FakeClient:
+        async def discover_capabilities(self):
+            return {"operations": [{"method": "POST", "path": "/projects", "operationId": "createProject"}]}
+        async def list_projects(self, page_no, page_size):
+            return {"code": 0, "data": {"total": 0, "totalList": []}}
+        async def create_project(self, name, description):
+            raise RuntimeError("unexpected transport bug")
+
+    monkeypatch.setattr(mcp_module, "_client", lambda: FakeClient())
+    args = {"name": "Local Project", "confirmation": "CREATE PROJECT: Local Project",
+            "idempotency_key": "project-unexpected-key"}
+    with pytest.raises(ToolError):
+        asyncio.run(mcp_module.server.call_tool("dolphinscheduler_create_project", args))
+    with mcp_module.SessionLocal() as session:
+        job = session.scalar(select(AgentJob))
+        assert job.status == "reconcile_required"
+        assert job.stage == "create_unexpected_error"
+    engine.dispose()

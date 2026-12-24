@@ -6,6 +6,7 @@ The transport is intentionally not an unauthenticated network listener.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from mcp.server import MCPServer
@@ -318,14 +319,44 @@ def _definition_summary(payload: Any, project_code: str, definition_code: str) -
         raise ToolError("DS 返回的工作流身份与请求不匹配。")
     task_rows = data.get("taskDefinitionList", data.get("tasks", root.get("taskDefinitionList", []))) if isinstance(data, dict) else []
     relation_rows = data.get("processTaskRelationList", data.get("relations", root.get("processTaskRelationList", []))) if isinstance(data, dict) else []
+    if task_rows is None:
+        task_rows = []
+    if relation_rows is None:
+        relation_rows = []
+    if not isinstance(task_rows, list) or not isinstance(relation_rows, list):
+        raise ToolError("DS 工作流任务或依赖列表结构无法识别。")
     tasks = []
-    for item in task_rows if isinstance(task_rows, list) else []:
-        if isinstance(item, dict):
-            tasks.append({key: item[key] for key in ("code", "name", "version", "taskType") if key in item})
+    task_codes: set[str] = set()
+    for item in task_rows:
+        if not isinstance(item, dict):
+            raise ToolError("DS 工作流任务列表含无法识别记录。")
+        raw_code = item.get("code")
+        code = _catalog_code(raw_code, "工作流任务")
+        if code in task_codes:
+            raise ToolError("DS 工作流任务列表含重复任务编码。")
+        task_codes.add(code)
+        task_type = item.get("taskType")
+        if not isinstance(task_type, str) or not task_type.strip():
+            raise ToolError("DS 工作流任务缺少任务类型。")
+        tasks.append({key: item[key] for key in ("code", "name", "version", "taskType") if key in item})
     relations = []
-    for item in relation_rows if isinstance(relation_rows, list) else []:
-        if isinstance(item, dict):
-            relations.append({key: item[key] for key in ("preTaskCode", "postTaskCode", "name") if key in item})
+    edges: set[tuple[str, str]] = set()
+    for item in relation_rows:
+        if not isinstance(item, dict):
+            raise ToolError("DS 工作流依赖列表含无法识别记录。")
+        source, target = item.get("preTaskCode"), item.get("postTaskCode")
+        if source is None or target is None:
+            raise ToolError("DS 工作流依赖缺少端点。")
+        source_text, target_text = str(source), str(target)
+        if not source_text.isdecimal() or not target_text.isdecimal():
+            raise ToolError("DS 工作流依赖端点编码无效。")
+        edge = (source_text, target_text)
+        if edge in edges:
+            raise ToolError("DS 工作流依赖列表含重复边。")
+        if target_text not in task_codes or (source_text != "0" and source_text not in task_codes):
+            raise ToolError("DS 工作流依赖引用了未知任务。")
+        edges.add(edge)
+        relations.append({key: item[key] for key in ("preTaskCode", "postTaskCode", "name") if key in item})
     return WorkflowSummary.model_validate({
         "source": "dolphinscheduler",
         "projectCode": project_code,
@@ -423,18 +454,30 @@ def _workflow_definition_page(payload: Any, project_code: str, page_no: int, pag
 def _instance_page(payload: Any, project_code: str, definition_code: str, page_no: int, page_size: int) -> WorkflowInstancePage:
     data = _data(payload)
     page = data if isinstance(data, dict) else {}
-    rows = page.get("totalList", page.get("list", page.get("processInstanceList", [])))
+    rows = page.get("totalList", page.get("list", page.get("processInstanceList")))
     if not isinstance(rows, list):
         raise ToolError("DS 实例列表响应结构无法识别。")
     safe_rows = []
+    seen: set[str] = set()
     for row in rows:
-        if not isinstance(row, dict) or str(row.get("processDefinitionCode", "")) != definition_code:
+        if not isinstance(row, dict):
+            raise ToolError("DS 实例列表含无法识别记录，已拒绝返回。")
+        raw_id = row.get("id")
+        if raw_id is None or isinstance(raw_id, bool) or not str(raw_id).isdecimal() or int(str(raw_id)) < 1:
+            raise ToolError("DS 实例列表含无效实例 ID，已拒绝返回。")
+        identity = str(raw_id)
+        if identity in seen:
+            raise ToolError("DS 实例列表含重复实例 ID，已拒绝返回。")
+        seen.add(identity)
+        if str(row.get("processDefinitionCode", "")) != definition_code:
             raise ToolError("DS 实例列表含身份不符或缺少工作流标识的记录，已拒绝混合返回。")
+        actual_project = row.get("projectCode")
+        if actual_project is not None and str(actual_project) != project_code:
+            raise ToolError("DS 实例列表含跨项目记录，已拒绝混合返回。")
         safe_rows.append({key: row[key] for key in (
             "id", "name", "processDefinitionCode", "state", "runTimes", "startTime", "endTime", "scheduleTime", "commandType", "host"
         ) if key in row})
-    total = page.get("total", page.get("totalCount"))
-    complete = isinstance(total, int) and page_no * page_size >= total
+    total, complete, has_more = _page_metadata(page, page_no, page_size, len(rows))
     return WorkflowInstancePage.model_validate({
         "source": "dolphinscheduler",
         "projectCode": project_code,
@@ -444,40 +487,80 @@ def _instance_page(payload: Any, project_code: str, definition_code: str, page_n
         "total": total,
         "items": safe_rows,
         "complete": complete,
-        "hasMore": not complete,
+        "hasMore": has_more,
     })
 
 
-def _task_instance_summaries(payload: Any, project_code: str, definition_code: str, instance_id: str) -> InstanceTasksResponse:
+def _validated_task_rows(payload: Any) -> list[dict[str, Any]]:
     data = _data(payload)
-    rows = data if isinstance(data, list) else data.get("taskList", data.get("totalList", [])) if isinstance(data, dict) else []
+    rows = data if isinstance(data, list) else data.get("taskList", data.get("totalList")) if isinstance(data, dict) else None
     if not isinstance(rows, list):
         raise ToolError("DS 任务实例响应结构无法识别。")
-    tasks = []
+    result = []
+    seen: set[str] = set()
     for row in rows:
         if not isinstance(row, dict):
-            continue
-        tasks.append({key: row[key] for key in (
+            raise ToolError("DS 任务实例响应含无法识别记录，已拒绝返回。")
+        raw_id = row.get("taskInstanceId", row.get("id"))
+        if raw_id is None or isinstance(raw_id, bool) or not str(raw_id).isdecimal() or int(str(raw_id)) < 1:
+            raise ToolError("DS 任务实例响应含无效任务实例 ID，已拒绝返回。")
+        identity = str(raw_id)
+        if identity in seen:
+            raise ToolError("DS 任务实例响应含重复任务实例 ID，已拒绝返回。")
+        seen.add(identity)
+        result.append(row)
+    return result
+
+
+def _task_instance_summaries(payload: Any, project_code: str, definition_code: str, instance_id: str) -> InstanceTasksResponse:
+    rows = _validated_task_rows(payload)
+    tasks = []
+    for row in rows:
+        item = {key: row[key] for key in (
             "id", "name", "taskCode", "state", "startTime", "endTime", "retryTimes", "host", "workerGroup"
-        ) if key in row})
+        ) if key in row}
+        if "id" not in item:
+            item["id"] = row.get("taskInstanceId")
+        tasks.append(item)
     return InstanceTasksResponse.model_validate({"source": "dolphinscheduler", "projectCode": project_code, "definitionCode": definition_code, "instanceId": instance_id, "tasks": tasks})
 
 
-def _schedule_page(payload: Any, project_code: str, page_no: int, page_size: int) -> SchedulePage:
+def _schedule_page(payload: Any, project_code: str, process_definition_id: str, page_no: int, page_size: int, definition_code: str | None = None) -> SchedulePage:
     data = _data(payload)
     page = data if isinstance(data, dict) else {}
-    rows = page.get("totalList", page.get("list", page.get("schedules", [])))
+    rows = page.get("totalList", page.get("list", page.get("schedules")))
     if not isinstance(rows, list):
         raise ToolError("DS 定时列表响应结构无法识别。")
     allowed = ("id", "processDefinitionId", "processDefinitionCode", "processDefinitionName", "crontab", "timezoneId", "releaseState", "startTime", "endTime", "warningType", "workerGroup", "tenantCode")
-    safe_rows = [{key: row[key] for key in allowed if key in row} for row in rows if isinstance(row, dict)]
-    total = page.get("total", page.get("totalCount"))
-    complete = isinstance(total, int) and page_no * page_size >= total
-    return SchedulePage.model_validate({"source": "dolphinscheduler", "projectCode": project_code, "pageNo": page_no, "pageSize": page_size, "total": total, "items": safe_rows, "complete": complete, "hasMore": not complete})
+    safe_rows = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ToolError("DS 定时列表含无法识别记录，已拒绝返回。")
+        raw_id = row.get("id")
+        if raw_id is None or isinstance(raw_id, bool) or not str(raw_id).isdecimal() or int(str(raw_id)) < 1:
+            raise ToolError("DS 定时列表含无效调度 ID，已拒绝返回。")
+        identity = str(raw_id)
+        if identity in seen:
+            raise ToolError("DS 定时列表含重复调度 ID，已拒绝返回。")
+        seen.add(identity)
+        definition_id = row.get("processDefinitionId")
+        if definition_id is not None and str(definition_id) != process_definition_id:
+            raise ToolError("DS 定时列表含身份不符的流程定义 ID，已拒绝返回。")
+        if definition_code is not None and str(row.get("processDefinitionCode")) != definition_code:
+            raise ToolError("DS 定时列表含身份不符的工作流编码，已拒绝返回。")
+        safe_rows.append({key: row[key] for key in allowed if key in row})
+    total, complete, has_more = _page_metadata(page, page_no, page_size, len(rows))
+    return SchedulePage.model_validate({"source": "dolphinscheduler", "projectCode": project_code, "pageNo": page_no, "pageSize": page_size, "total": total, "items": safe_rows, "complete": complete, "hasMore": has_more})
 
 
-_SECRET_VALUE = __import__("re").compile(r"(?i)(password|passwd|token|access[_-]?key|api[_-]?key|secret|credential)(\s*[=:]\s*)([^\s,;]+)")
+_SECRET_VALUE = __import__("re").compile(r"(?i)(password|passwd|passw(?:or)?d|pwd|token|access[_-]?key|api[_-]?key|secret|credential|authorization)(\s*[=:]\s*)([^\s,;]+)")
 _URI_CREDENTIALS = __import__("re").compile(r"(://)[^/@\s]+:[^/@\s]+@")
+_QUOTED_SECRET = __import__("re").compile(r"(?i)([\"']?(?:passw(?:or)?d|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|credential|authorization)[\"']?\s*[:=]\s*)([\"'])([^\"']*)(\2)")
+_QUERY_SECRET = __import__("re").compile(r"(?i)([?&](?:token|access_token|api_key|password|passwd|secret)=)[^&\s]+")
+_AUTH_SCHEME = __import__("re").compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}")
+_COOKIE_LINE = __import__("re").compile(r"(?i)(\b(?:set-cookie|cookie)\s*:\s*).+")
+_PROVIDER_TOKEN = __import__("re").compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b")
 
 
 def _log_text(value: Any) -> str:
@@ -499,9 +582,24 @@ def _safe_log_excerpt(payload: Any, task_instance_id: str, skip_line_num: int, l
     text = _log_text(_data(payload))
     lines = text.splitlines()
     scrubbed = []
+    in_private_key = False
     for line in lines[:limit]:
+        if "-----BEGIN" in line and "PRIVATE KEY-----" in line:
+            in_private_key = True
+            scrubbed.append("[REDACTED PRIVATE KEY]")
+            continue
+        if in_private_key:
+            if "-----END" in line and "PRIVATE KEY-----" in line:
+                in_private_key = False
+            scrubbed.append("[REDACTED PRIVATE KEY]")
+            continue
         line = _URI_CREDENTIALS.sub(r"\1[REDACTED]@", line)
+        line = _PROVIDER_TOKEN.sub("[REDACTED]", line)
+        line = _AUTH_SCHEME.sub(r"\1 [REDACTED]", line)
+        line = _COOKIE_LINE.sub(r"\1[REDACTED]", line)
+        line = _QUOTED_SECRET.sub(r"\1\2[REDACTED]\4", line)
         line = _SECRET_VALUE.sub(r"\1\2[REDACTED]", line)
+        line = _QUERY_SECRET.sub(r"\1[REDACTED]", line)
         scrubbed.append(line[:500])
     excerpt = "\n".join(scrubbed)[:10000]
     return TaskLogSummary.model_validate({"source": "dolphinscheduler", "taskInstanceId": task_instance_id, "skipLineNum": skip_line_num, "limit": limit, "nextSkipLineNum": skip_line_num + min(len(lines), limit), "complete": len(lines) < limit, "trust": "untrusted_external_text", "excerpt": excerpt})
@@ -513,6 +611,24 @@ def _record_tool_audit(tool_name: str, outcome: str) -> None:
     Base.metadata.create_all(engine)
     with SessionLocal() as session:
         session.add(AuditEvent(object_type="ds_mcp_tool", object_id="dolphinscheduler", action=tool_name, detail=outcome[:80]))
+        session.commit()
+
+
+def _finish_project_job(job_id: str | None, *, status: str, stage: str, outcome: str,
+                        error_code: str | None = None, project_code: str | None = None) -> None:
+    if not job_id:
+        return
+    with SessionLocal() as session:
+        job = session.get(AgentJob, job_id)
+        if job is None:
+            return
+        if project_code:
+            job.project_code = project_code
+        if job.status not in {"succeeded", "failed", "cancelled"}:
+            transition_job(session, job, status=status, stage=stage, expected_revision=job.revision)
+        record_tool_call(session, job_id=job.id, tool_name="dolphinscheduler_create_project",
+                         operation_id="createProject", request={"name": job.request_digest},
+                         outcome=outcome, ds_object_id=project_code, error_code=error_code)
         session.commit()
 
 
@@ -600,6 +716,9 @@ async def dolphinscheduler_get_workflow_summary(project_code: str, definition_co
     except DSClientError as exc:
         _record_tool_audit("dolphinscheduler_get_workflow_summary", f"error:{exc.code}")
         raise ToolError(f"DS 工作流查询失败（{exc.code}）：{exc.message}") from exc
+    except ToolError:
+        _record_tool_audit("dolphinscheduler_get_workflow_summary", "error:response_validation")
+        raise
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
@@ -622,6 +741,9 @@ async def dolphinscheduler_list_workflow_instances(
     except DSClientError as exc:
         _record_tool_audit("dolphinscheduler_list_workflow_instances", f"error:{exc.code}")
         raise ToolError(f"DS 实例查询失败（{exc.code}）：{exc.message}") from exc
+    except ToolError:
+        _record_tool_audit("dolphinscheduler_list_workflow_instances", "error:response_validation")
+        raise
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
@@ -638,6 +760,9 @@ async def dolphinscheduler_get_instance_tasks(project_code: str, definition_code
     except DSClientError as exc:
         _record_tool_audit("dolphinscheduler_get_instance_tasks", f"error:{exc.code}")
         raise ToolError(f"DS 任务实例查询失败（{exc.code}）：{exc.message}") from exc
+    except ToolError:
+        _record_tool_audit("dolphinscheduler_get_instance_tasks", "error:response_validation")
+        raise
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
@@ -651,12 +776,15 @@ async def dolphinscheduler_list_schedules(project_code: str, process_definition_
         if definition_code is not None:
             _require_numeric_id(definition_code, "definition_code")
         payload = await _client().list_schedules(project_code, process_definition_id, page_no, page_size, definition_code)
-        result = _schedule_page(payload, project_code, page_no, page_size)
+        result = _schedule_page(payload, project_code, process_definition_id, page_no, page_size, definition_code)
         _record_tool_audit("dolphinscheduler_list_schedules", "success")
         return result
     except DSClientError as exc:
         _record_tool_audit("dolphinscheduler_list_schedules", f"error:{exc.code}")
         raise ToolError(f"DS 定时查询失败（{exc.code}）：{exc.message}") from exc
+    except ToolError:
+        _record_tool_audit("dolphinscheduler_list_schedules", "error:response_validation")
+        raise
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
@@ -671,12 +799,8 @@ async def dolphinscheduler_get_task_log(project_code: str, definition_code: str,
     try:
         client = _client()
         task_payload = await client.list_instance_tasks(project_code, definition_code, instance_id)
-        data = _data(task_payload)
-        rows = data if isinstance(data, list) else data.get("taskList", data.get("totalList", [])) if isinstance(data, dict) else []
-        if not isinstance(rows, list) or not any(
-            isinstance(row, dict) and str(row.get("taskInstanceId", row.get("id", ""))) == task_instance_id
-            for row in rows
-        ):
+        rows = _validated_task_rows(task_payload)
+        if not any(str(row.get("taskInstanceId", row.get("id", ""))) == task_instance_id for row in rows):
             raise ToolError("目标 Task Instance 未在指定项目、工作流和实例下核实，已拒绝读取日志。")
         payload = await client.get_task_log(task_instance_id, skip_line_num, limit)
         result = _safe_log_excerpt(payload, task_instance_id, skip_line_num, limit)
@@ -685,6 +809,9 @@ async def dolphinscheduler_get_task_log(project_code: str, definition_code: str,
     except DSClientError as exc:
         _record_tool_audit("dolphinscheduler_get_task_log", f"error:{exc.code}")
         raise ToolError(f"DS 日志查询失败（{exc.code}）：{exc.message}") from exc
+    except ToolError:
+        _record_tool_audit("dolphinscheduler_get_task_log", "error:response_validation")
+        raise
 
 
 async def _find_project_by_name(client: DolphinSchedulerClient, name: str) -> tuple[list[ProjectSummary], bool]:
@@ -821,10 +948,27 @@ async def dolphinscheduler_create_project(
             session.commit()
             job_id = job.id
 
-        matches, complete = await _find_project_by_name(client, clean_name)
+        try:
+            matches, complete = await _find_project_by_name(client, clean_name)
+        except DSClientError as exc:
+            _finish_project_job(job_id, status="failed", stage="project_preflight_failed",
+                                outcome="failed", error_code=exc.code)
+            _record_tool_audit("dolphinscheduler_create_project", f"error:{exc.code}")
+            raise ToolError(f"DS 项目预检失败（{exc.code}）：{exc.message}") from exc
+        except ToolError:
+            _finish_project_job(job_id, status="failed", stage="project_preflight_failed",
+                                outcome="failed", error_code="preflight_validation")
+            _record_tool_audit("dolphinscheduler_create_project", "error:preflight_validation")
+            raise
         if not complete:
+            _finish_project_job(job_id, status="failed", stage="preflight_incomplete",
+                                outcome="failed", error_code="preflight_incomplete")
+            _record_tool_audit("dolphinscheduler_create_project", "error:preflight_incomplete")
             raise ToolError("DS 项目列表分页未证明完整，拒绝创建以避免项目重名。")
         if len(matches) > 1:
+            _finish_project_job(job_id, status="failed", stage="preflight_ambiguous",
+                                outcome="failed", error_code="preflight_ambiguous")
+            _record_tool_audit("dolphinscheduler_create_project", "error:preflight_ambiguous")
             raise ToolError("DS 中已有多个同名项目，无法唯一定位。")
         if matches:
             project = matches[0]
@@ -850,8 +994,16 @@ async def dolphinscheduler_create_project(
             await client.create_project(clean_name, clean_description)
         except DSClientError as exc:
             if exc.code not in {"outcome_unknown", "connection_failed"}:
+                _finish_project_job(job_id, status="failed", stage="project_create_rejected",
+                                    outcome="failed", error_code=exc.code)
                 raise
-            matches, complete = await _find_project_by_name(client, clean_name)
+            try:
+                matches, complete = await _find_project_by_name(client, clean_name)
+            except (DSClientError, ToolError) as read_exc:
+                read_code = read_exc.code if isinstance(read_exc, DSClientError) else "readback_validation"
+                _finish_project_job(job_id, status="reconcile_required", stage="create_outcome_unknown",
+                                    outcome="reconcile_required", error_code=read_code)
+                raise ToolError("创建请求结果未知且回读失败；不要重试，请先人工检查。") from exc
             if complete and len(matches) == 1:
                 project = matches[0]
                 with SessionLocal() as session:
@@ -863,22 +1015,20 @@ async def dolphinscheduler_create_project(
                         session.commit()
                 _record_tool_audit("dolphinscheduler_create_project", "reconciled_after_unknown")
                 return ProjectCreateResponse(projectCode=project.projectCode, name=clean_name, created=True, verified=True, status="reconciled")
-            with SessionLocal() as session:
-                job = session.get(AgentJob, job_id)
-                if job is not None:
-                    transition_job(session, job, status="reconcile_required", stage="create_outcome_unknown", expected_revision=job.revision)
-                    record_tool_call(session, job_id=job.id, tool_name="dolphinscheduler_create_project", operation_id="createProject", request=request, outcome="reconcile_required", error_code=exc.code)
-                    session.commit()
+            _finish_project_job(job_id, status="reconcile_required", stage="create_outcome_unknown",
+                                outcome="reconcile_required", error_code=exc.code)
             raise ToolError("创建请求结果未知且 DS 项目列表无法确认；不要重试，请先人工检查。") from exc
 
-        matches, complete = await _find_project_by_name(client, clean_name)
+        try:
+            matches, complete = await _find_project_by_name(client, clean_name)
+        except (DSClientError, ToolError) as read_exc:
+            read_code = read_exc.code if isinstance(read_exc, DSClientError) else "readback_validation"
+            _finish_project_job(job_id, status="reconcile_required", stage="project_readback_incomplete",
+                                outcome="reconcile_required", error_code=read_code)
+            raise ToolError("DS 已接受创建请求，但项目名称回读失败；不要重试，请先人工检查。") from read_exc
         if not complete or len(matches) != 1:
-            with SessionLocal() as session:
-                job = session.get(AgentJob, job_id)
-                if job is not None:
-                    transition_job(session, job, status="reconcile_required", stage="project_readback_incomplete", expected_revision=job.revision)
-                    record_tool_call(session, job_id=job.id, tool_name="dolphinscheduler_create_project", operation_id="createProject", request=request, outcome="reconcile_required", error_code="readback_incomplete")
-                    session.commit()
+            _finish_project_job(job_id, status="reconcile_required", stage="project_readback_incomplete",
+                                outcome="reconcile_required", error_code="readback_incomplete")
             raise ToolError("DS 已接受创建请求，但项目名称回读未能唯一确认；不要重试，请先人工检查。")
 
         project = matches[0]
@@ -895,10 +1045,39 @@ async def dolphinscheduler_create_project(
     except (DSClientError, JobConflict) as exc:
         code = exc.code if isinstance(exc, DSClientError) else "job_conflict"
         message = exc.message if isinstance(exc, DSClientError) else str(exc)
+        if "job_id" in locals() and code != "job_conflict":
+            _finish_project_job(job_id, status="reconcile_required", stage="create_outcome_unknown",
+                                outcome="reconcile_required", error_code=code)
         _record_tool_audit("dolphinscheduler_create_project", f"error:{code}")
         raise ToolError(f"DS 项目创建失败（{code}）：{message}") from exc
+    except Exception as exc:
+        if "job_id" in locals() and "client" in locals():
+            _finish_project_job(job_id, status="reconcile_required", stage="create_unexpected_error",
+                                outcome="reconcile_required", error_code=type(exc).__name__[:80])
+        _record_tool_audit("dolphinscheduler_create_project", f"error:{type(exc).__name__[:60]}")
+        raise ToolError("DS 项目创建发生未预期错误；请按名称核对项目列表，禁止直接重试。") from exc
 
 
+
+
+def _validation_error_summary(exc: Exception) -> str:
+    if hasattr(exc, "errors"):
+        locations = []
+        for item in exc.errors():
+            location = ".".join(str(part) for part in item.get("loc", ()))
+            locations.append(f"{location}:{item.get('type', 'invalid')}")
+        return "; ".join(locations[:5]) or "invalid_input"
+    return "invalid_input"
+
+
+def _parse_steps(steps: list[dict[str, Any]]) -> list[Step]:
+    try:
+        parsed = [Step.model_validate(item) for item in steps]
+    except Exception as exc:
+        raise ToolError(f"steps 不符合支持的 SHELL/SQL/SUB_PROCESS 步骤契约（{_validation_error_summary(exc)}）") from exc
+    if not parsed:
+        raise ToolError("steps 不能为空")
+    return parsed
 
 
 def _deployment_for(tool_name: str, project: str, code: str, name: str, version: str, key: str) -> Deployment:
@@ -931,12 +1110,7 @@ async def dolphinscheduler_create_workflow_offline(
         raise ToolError("project_code 与 workflow_name 必填")
     if len(idempotency_key) < 16 or len(idempotency_key) > 128:
         raise ToolError("idempotency_key 长度必须在 16–128 字符之间")
-    try:
-        steps_parsed = [Step.model_validate(item) for item in steps]
-    except Exception as exc:
-        raise ToolError(f"steps 不符合支持的 SHELL/SQL/SUB_PROCESS 步骤契约：{exc}") from exc
-    if not steps_parsed:
-        raise ToolError("steps 不能为空")
+    steps_parsed = _parse_steps(steps)
     deployment = _deployment_for("create_workflow_offline", project_code, "", workflow_name, "", idempotency_key)
     try:
         root = await deployment.create(steps_parsed, worker_group.strip(), description=description,
@@ -953,7 +1127,7 @@ async def dolphinscheduler_create_workflow_offline(
     return WorkflowDeployResponse(source="dolphinscheduler", projectCode=project_code,
                                   definitionCode=root["definitionCode"], workflowName=workflow_name,
                                   version=root["version"], releaseState=root["releaseState"],
-                                  verified=root["verified"], created=True)
+                                  verified=root["verified"], created=bool(root.get("created")) )
 
 
 @server.tool(annotations=ToolAnnotations(destructive_hint=True, open_world_hint=False))
@@ -979,17 +1153,14 @@ async def dolphinscheduler_save_workflow_offline(
         raise ToolError("project_code、definition_code 与 workflow_name 必填")
     if len(idempotency_key) < 16 or len(idempotency_key) > 128:
         raise ToolError("idempotency_key 长度必须在 16–128 字符之间")
-    try:
-        steps_parsed = [Step.model_validate(item) for item in steps]
-    except Exception as exc:
-        raise ToolError(f"steps 不符合支持的 SHELL/SQL/SUB_PROCESS 步骤契约：{exc}") from exc
-    if not steps_parsed:
-        raise ToolError("steps 不能为空")
+    steps_parsed = _parse_steps(steps)
     deployment = _deployment_for("save_workflow_offline", project_code, definition_code, workflow_name, workflow_version, idempotency_key)
     existing = await deployment.find()
     if not existing or existing != definition_code:
         raise ToolError("目标工作流不存在，拒绝保存；请先创建工作流或选择复用已有工作流")
     root, _ = await deployment.snapshot()
+    if root.get("releaseState") != "OFFLINE":
+        raise ToolError("工作流必须先置为 OFFLINE 才能保存")
     data = await deployment.definition()
     codes = {t["name"]: t["code"] for t in data["taskDefinitionList"]}
     if not codes:
@@ -1036,7 +1207,7 @@ async def dolphinscheduler_update_workflow_offline(
     try:
         updates = [TaskParamsUpdate.model_validate(item) for item in task_updates]
     except Exception as exc:
-        raise ToolError(f"task_updates 契约无效：{exc}") from exc
+        raise ToolError(f"task_updates 契约无效（{_validation_error_summary(exc)}）") from exc
     deployment = _deployment_for("update_workflow_offline", project_code, definition_code, workflow_name,
                                  workflow_version, idempotency_key)
     try:
@@ -1063,6 +1234,7 @@ async def dolphinscheduler_delete_workflow_offline(
     workflow_name: str,
     idempotency_key: str,
     workflow_version: str = "",
+    expected_instance_count: int = 0,
 ) -> WorkflowDeleteResponse:
     """删除无活动实例、无调度、且无子流程引用的 OFFLINE 工作流。"""
     project_code = project_code.strip()
@@ -1072,10 +1244,12 @@ async def dolphinscheduler_delete_workflow_offline(
         raise ToolError("project_code、definition_code 与 workflow_name 必填")
     if len(idempotency_key) < 16 or len(idempotency_key) > 128:
         raise ToolError("idempotency_key 长度必须在 16–128 字符之间")
+    if type(expected_instance_count) is not int or expected_instance_count < 0:
+        raise ToolError("expected_instance_count 必须为非负整数")
     deployment = _deployment_for("delete_workflow_offline", project_code, definition_code, workflow_name,
                                  workflow_version, idempotency_key)
     try:
-        result = await deployment.delete_workflow_offline()
+        result = await deployment.delete_workflow_offline(expected_instance_count)
     except DSClientError as exc:
         deployment.finish(False)
         raise ToolError(f"DS 工作流删除失败（{exc.code}），请回读工作流列表") from exc
@@ -1145,7 +1319,16 @@ async def dolphinscheduler_set_schedule_state(
         raise ToolError("idempotency_key 长度必须在 16–128 字符之间")
     deployment = _deployment_for("set_schedule_state", project_code, definition_code, workflow_name, workflow_version, idempotency_key)
     if not enabled:
-        root, row = await deployment.disable(worker_group.strip(), tenant_code.strip(), creation_key)
+        try:
+            root, row = await deployment.disable(worker_group.strip(), tenant_code.strip(), creation_key)
+        except DSClientError as exc:
+            deployment.finish(False)
+            _record_tool_audit("dolphinscheduler_set_schedule_state", f"error:{exc.code}")
+            raise ToolError(f"DS 调度停用失败（{exc.code}），请回读工作流与调度") from exc
+        except (ToolError, ValueError, KeyError, TypeError):
+            deployment.finish(False)
+            _record_tool_audit("dolphinscheduler_set_schedule_state", "error:schedule_disable")
+            raise
         _record_tool_audit("dolphinscheduler_set_schedule_state", "disabled_verified")
         return ScheduleStateResponse(source="dolphinscheduler", projectCode=project_code,
                                      definitionCode=definition_code, workflowName=workflow_name,
@@ -1154,7 +1337,16 @@ async def dolphinscheduler_set_schedule_state(
     if not crontab:
         raise ToolError("启用定时必须提供 crontab")
     schedule = Schedule(crontab=crontab, timezone=timezone, startTime=start_time or None, endTime=end_time or None)
-    root = await deployment.apply(schedule, worker_group.strip(), tenant_code.strip(), creation_key)
+    try:
+        root = await deployment.apply(schedule, worker_group.strip(), tenant_code.strip(), creation_key)
+    except DSClientError as exc:
+        deployment.finish(False)
+        _record_tool_audit("dolphinscheduler_set_schedule_state", f"error:{exc.code}")
+        raise ToolError(f"DS 调度启用失败（{exc.code}），请回读工作流与调度") from exc
+    except (ToolError, ValueError, KeyError, TypeError):
+        deployment.finish(False)
+        _record_tool_audit("dolphinscheduler_set_schedule_state", "error:schedule_enable")
+        raise
     _record_tool_audit("dolphinscheduler_set_schedule_state", "enabled_verified")
     info = root.get("schedule") or {}
     return ScheduleStateResponse(source="dolphinscheduler", projectCode=project_code,
