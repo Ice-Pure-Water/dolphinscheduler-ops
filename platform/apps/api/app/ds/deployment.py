@@ -476,6 +476,26 @@ class Deployment:
         if str(target.get('code')) != code or str(target.get('projectCode')) != self.project:
             raise ToolError('SUB_PROCESS 目标工作流不属于当前项目，拒绝写入')
 
+    async def _verify_task_owner(self, task_code: str, expected: dict) -> None:
+        rows = await pages(lambda n: self.client.list_workflow_definitions(self.project, n, 100), 'code')
+        owners = []
+        for row in rows:
+            code = str(row['code'])
+            doc = (await self.client.get_workflow_definition(self.project, code))['data']
+            identity = doc.get('processDefinition') or {}
+            tasks = doc.get('taskDefinitionList')
+            if (str(identity.get('code')) != code or str(identity.get('projectCode')) != self.project
+                    or not isinstance(tasks, list) or any(not t.get('code') for t in tasks)):
+                raise ToolError('无法完整核对任务归属')
+            owners.extend(code for t in tasks if str(t['code']) == task_code)
+        if owners != [self.code]:
+            raise ToolError('目标任务必须唯一归属于所选工作流')
+        task = (await self.client.get_task_definition(self.project, task_code))['data']
+        if (str(task.get('projectCode')) != self.project or
+                any(task.get(k) != expected.get(k) for k in
+                    ('code', 'version', 'name', 'taskType', 'taskParams', 'workerGroup', 'environmentCode'))):
+            raise ToolError('任务详情与工作流版本或参数不一致')
+
     async def update_task_params(self, updates: list[TaskParamsUpdate]) -> dict[str, Any]:
         root, schedule = await self.snapshot()
         if root.get('releaseState') != 'OFFLINE':
@@ -567,19 +587,35 @@ class Deployment:
             'taskDefinitionJson': json.dumps(task_payloads, ensure_ascii=False),
             'executionType': process_definition.get('executionType') or 'PARALLEL',
         }
-        await self.client.check_deployment_contract('updateProcessDefinition', set(fields))
+        operation, target = 'updateProcessDefinition', self.code
+        # The task endpoint updates all relations using this code. Only use it for
+        # a single, uniquely owned child pointer. Never retry a failed workflow PUT.
+        if (len(updates) == 1 and updates[0].task_type == 'SUB_PROCESS'
+                and set(updates[0].patch) == {'processDefinitionCode'}):
+            target = updates[0].task_code
+            if not any(str(edge.get('postTaskCode')) == target for edge in source_relations):
+                raise ToolError('子流程任务缺少入边')
+            operation = 'updateTaskDefinition_1'
+            payload = next(t for t in task_payloads if str(t['code']) == target)
+            fields = {'taskDefinitionJsonObj': json.dumps(payload, ensure_ascii=False)}
+        await self.client.check_deployment_contract(operation, set(fields))
         request = self.request(task_updates=[item.model_dump() for item in updates])
         baseline = {'id': root.get('id'), 'version': root.get('version'), 'releaseState': root.get('releaseState'),
                     'taskCodes': sorted(task_by_code), 'relationCount': len(source_relations),
                     'schedule': schedule}
         baseline['definitionDigest'] = request_digest(data)
-        self.authorize(request, baseline, [('definition.update', 'updateProcessDefinition')])
+        self.authorize(request, baseline, [('definition.update', operation)])
         latest, latest_schedule = await self.snapshot()
         if (latest.get('version') != root.get('version') or latest.get('releaseState') != 'OFFLINE'
                 or latest_schedule != schedule or await self.definition() != data):
             raise ToolError('更新前工作流基线变化，停止写入')
         try:
-            result = await self.send('updateProcessDefinition', fields, self.code)
+            if operation == 'updateTaskDefinition_1':
+                await self._verify_task_owner(target, task_by_code[target])
+                await self._check_subprocess_target(changed[target]['processDefinitionCode'])
+                if await self.snapshot() != (root, schedule):
+                    raise ToolError('单任务提交前工作流或调度变化')
+            result = await self.send(operation, fields, target)
         except DSClientError as exc:
             # A rejected or interrupted PUT may still have changed the remote object.
             try:
@@ -621,6 +657,13 @@ class Deployment:
                 actual_params = json.loads(actual_params)
             if actual_params != params:
                 raise ToolError(f'任务 {task_code} 的参数回读不一致')
+        if operation == 'updateTaskDefinition_1':
+            updated = next(t for t in after_tasks if str(t['code']) == target)
+            current = (await self.client.get_task_definition(self.project, target))['data']
+            if (str(current.get('projectCode')) != self.project or str(current.get('code')) != target
+                    or current.get('version') != updated['version']
+                    or current.get('taskParams') != updated.get('taskParams')):
+                raise ToolError('单任务详情与工作流回读不一致')
         for expected in relation_payloads:
             actual = next((row for row in after_relations
                            if str(row.get('preTaskCode')) == str(expected.get('preTaskCode'))

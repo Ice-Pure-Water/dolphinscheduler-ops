@@ -166,6 +166,11 @@ class DolphinSchedulerClient:
         path = f"/projects/{quote(project_code, safe='')}/process-definition/{quote(definition_code, safe='')}"
         return await self._get_read_operation("queryProcessDefinitionByCode", "/projects/{projectCode}/process-definition/{code}", path, {})
 
+    async def get_task_definition(self, project_code: str, task_code: str) -> dict:
+        path = f"/projects/{quote(project_code, safe='')}/task-definition/{quote(task_code, safe='')}"
+        return await self._get_read_operation("queryTaskDefinitionDetail",
+                                              "/projects/{projectCode}/task-definition/{code}", path, {})
+
     async def list_workflow_instances(self, project_code: str, definition_code: str, page_no: int, page_size: int) -> dict:
         path = f"/projects/{quote(project_code, safe='')}/process-instances"
         return await self._get_read_operation("queryProcessInstanceList", "/projects/{projectCode}/process-instances", path, {
@@ -231,6 +236,8 @@ class DolphinSchedulerClient:
                     body = {key: value for key, value in fields.items() if key in body_keys}
                     response = await client.request(method, self.base_url + path, params=query,
                                                     data=body, headers={"content-type": "application/x-www-form-urlencoded"})
+                elif operation_id == "updateTaskDefinition_1":
+                    response = await client.request(method, self.base_url + path, data=fields)
                 else:
                     response = await client.request(method, self.base_url + path, params=fields)
             if response.status_code in (401, 403):
@@ -367,6 +374,7 @@ _DEPLOYMENT_OPERATIONS = {
     "genTaskCodeList": ("get", _PROJECT + "/task-definition/gen-task-codes"),
     "createProcessDefinition": ("post", _PROJECT + "/process-definition"),
     "updateProcessDefinition": ("put", _PROJECT + "/process-definition/{code}"),
+    "updateTaskDefinition_1": ("put", _PROJECT + "/task-definition/{code}"),
     "deleteProcessDefinitionByCode": ("delete", _PROJECT + "/process-definition/{code}"),
     "releaseProcessDefinition": ("post", _PROJECT + "/process-definition/{code}/release"),
     "createSchedule_1": ("post", _PROJECT + "/schedules"),
@@ -379,6 +387,7 @@ _READ_ONLY_OPERATIONS = {
     ("GET", "/projects", "queryProjectListPaging_1"),
     ("GET", "/projects/{projectCode}/process-definition", "queryProcessDefinitionListPaging"),
     ("GET", "/projects/{projectCode}/process-definition/{code}", "queryProcessDefinitionByCode"),
+    ("GET", "/projects/{projectCode}/task-definition/{code}", "queryTaskDefinitionDetail"),
     ("GET", "/projects/{projectCode}/process-instances", "queryProcessInstanceList"),
     ("GET", "/projects/{projectCode}/process-instances/{id}", "queryProcessInstanceById"),
     ("GET", "/projects/{projectCode}/process-instances/{id}/tasks", "queryTaskListByProcessId"),
