@@ -50,14 +50,14 @@ Header: Authorization: Bearer <DS_MCP_HTTP_API_KEY>
 
 ## 运行维护
 
-HTTP MCP 提供：
+HTTP MCP 提供（均需 `x-api-key` 或 `Authorization: Bearer`）：
 
 - `/healthz`：健康状态和优化摘要
 - `/metrics`：请求量、错误率、p95 和建议
 - `/admin/reload`：热加载 runtime JSON 配置
 - `/admin/source/repair`：受控源码修复上传，默认关闭
 
-源码修复只推送 `repair/ds-mcp/*` 分支，必须修改允许目录并通过 MCP 回归测试。源码上传后由 supervisor/systemd 重启进程；runtime 配置支持热加载。
+源码修复只推送 `repair/ds-mcp/*` 分支，必须修改允许目录并与基线 `test_ds_mcp.py` 一起通过回归测试（不能跳过）；补丁上限 1 MiB，不允许符号链接或 `..`。源码上传后由 supervisor/systemd 重启进程；runtime 配置支持热加载，`autoReload` 可关闭自动读取。`/healthz`、`/metrics`、`/mcp`、管理接口均需 API key；运行配置中的 `maxRequestBodySize` 在每个请求上生效。
 
 ## Skill 只读预检
 

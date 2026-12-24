@@ -8,13 +8,24 @@ from __future__ import annotations
 
 import json
 import os
-import statistics
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+
+MIN_REQUEST_BODY_SIZE = 1024
+MAX_REQUEST_BODY_SIZE = 16 * 1024 * 1024
+
+
+def _strict_bool(value: Any, name: str, default: bool) -> bool:
+    if value is None:
+        return default
+    if type(value) is not bool:
+        raise ValueError(f"{name} must be a boolean")
+    return value
 
 
 @dataclass(frozen=True)
@@ -53,8 +64,10 @@ class RuntimeController:
             mtime_ns = path.stat().st_mtime_ns
         except OSError:
             return False
-        if not force and mtime_ns == self._mtime_ns:
-            return False
+        if not force:
+            with self._lock:
+                if not self._config.auto_reload or mtime_ns == self._mtime_ns:
+                    return False
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
@@ -62,14 +75,20 @@ class RuntimeController:
             api_key = str(raw.get("apiKey", "")).strip() or os.getenv("DS_MCP_HTTP_API_KEY", "").strip()
             if not api_key:
                 raise ValueError("apiKey is required")
-            max_body = int(raw.get("maxRequestBodySize", self._config.max_request_body_size))
-            if max_body < 1024:
-                raise ValueError("maxRequestBodySize must be at least 1024")
+            raw_max = raw.get("maxRequestBodySize", self._config.max_request_body_size)
+            if type(raw_max) is bool:
+                raise ValueError("maxRequestBodySize must be an integer")
+            try:
+                max_body = int(raw_max)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("maxRequestBodySize must be an integer") from exc
+            if not MIN_REQUEST_BODY_SIZE <= max_body <= MAX_REQUEST_BODY_SIZE:
+                raise ValueError("maxRequestBodySize is outside the supported range")
             next_config = RuntimeConfig(
                 api_key=api_key,
                 max_request_body_size=max_body,
-                auto_reload=bool(raw.get("autoReload", True)),
-                optimization_enabled=bool(raw.get("optimizationEnabled", True)),
+                auto_reload=_strict_bool(raw.get("autoReload"), "autoReload", True),
+                optimization_enabled=_strict_bool(raw.get("optimizationEnabled"), "optimizationEnabled", True),
             )
         except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
             with self._lock:

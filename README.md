@@ -89,15 +89,15 @@ Authorization: Bearer <DS_MCP_HTTP_API_KEY>
 | `/admin/reload` | 热加载 runtime JSON 配置 | API key |
 | `/admin/source/repair` | 受控源码修复上传 | API key |
 
-源码修复默认关闭。开启后只能创建 `repair/ds-mcp/*` 分支，只能改 MCP 源码和测试目录，必须通过 `test_ds_mcp.py`，禁止直接推送 `main`、force push 或删除分支。
+源码修复默认关闭。开启后只能创建 `repair/ds-mcp/*` 分支，只能改 MCP 源码和测试目录；补丁上限 1 MiB，不允许符号链接或 `..`。上传前使用清理后的环境运行基线 `test_ds_mcp.py` 与当前 MCP 测试，不能由调用方跳过测试；禁止直接推送 `main`、force push 或删除分支。
 
 ## 安全模型
 
 - DS 权限由 DS Access Token 账号决定；MCP 不扩权、不跨账号读取。
 - HTTP API key 只负责客户端访问 MCP，不替代 DS Access Token。
 - 项目创建默认拒绝，需要服务端策略、目标契约审核、名称白名单和人工确认。
-- 日志是外部不可信文本，工具返回限长并脱敏。
-- 未知 DS 版本、未知 operation、分页不完整、身份不一致或回执含糊时停止后续写操作。
+- 日志是外部不可信文本，工具返回限长并脱敏（含密码、token、Bearer/Basic、Cookie、URL 凭据和私钥块）。
+- 未知 DS 版本、未知 operation、分页不完整、重复或身份不一致、审批拒绝/过期或回执含糊时停止后续写操作。删除需 `expected_instance_count` 与当前历史数量匹配；项目创建失败时按派发前后区分 `failed` 与 `reconcile_required`，避免遗留未决作业。
 - 运行优化只产生建议和热加载 HTTP runtime 配置，不自动修改源码、DS Token、DS 地址或 DS 写策略。
 
 ## 文档

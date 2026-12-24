@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 
 from app.ds.client import DSClientError
+from app.ds.definition_diff import validate_definition_structure
 from app.ds.jobs import (approved_for_change, create_change_set, create_job, record_tool_call,
                          request_approval, request_digest, transition_job)
 from app.ds.policy import PolicyService
@@ -267,6 +268,10 @@ class Deployment:
         self.job_id = None
         self.scope = None
         self.operations = []
+        self.instance_count = 0
+        self.definition_digest = ""
+        self.approved_definition = ""
+        self.dispatch_error = None
 
     async def definition(self):
         data = (await self.client.get_workflow_definition(self.project, self.code))['data']
@@ -285,8 +290,11 @@ class Deployment:
         return str(found[0]['code']) if found else None
 
     async def snapshot(self):
-        root = (await self.definition())['processDefinition']
+        data = await self.definition()
+        self.definition_digest = request_digest(data)
+        root = data['processDefinition']
         instances = await pages(lambda n: self.client.list_workflow_instances(self.project, self.code, n, 100), 'id')
+        self.instance_count = len(instances)
         for row in instances:
             if str(row['processDefinitionCode']) != self.code or row['state'] not in {'SUCCESS', 'FAILURE', 'FAILED', 'STOP', 'STOPPED', 'CANCEL', 'CANCELED'}:
                 raise ToolError('存在活动实例或实例身份、状态未知')
@@ -301,6 +309,9 @@ class Deployment:
         return root, schedules[0] if schedules else {}
 
     def authorize(self, request, baseline, actions):
+        if self.definition_digest:
+            baseline = {**baseline, 'definitionDigest': self.definition_digest}
+        self.approved_definition = self.definition_digest
         with self.sessions() as session:
             job, created = create_job(session, kind=self.tool, idempotency_key=self.key, request=request,
                                       project_code=self.project, workflow_code=self.code, provider_id='mcp')
@@ -322,11 +333,13 @@ class Deployment:
                 if not change or change.proposed_digest != digest or not record:
                     raise ToolError('变更基线已变化，审批失效')
                 approval = approved_for_change(session, record.id, change)
+                if approval is None:
+                    raise ToolError('审批尚未通过、已拒绝或过期')
             else:
                 raise ToolError('已有未决作业，请先核对 DS 状态，禁止重发')
             count = session.scalar(select(func.count()).select_from(ToolCall).join(AgentJob).where(
                 AgentJob.project_code == self.project, ToolCall.started_at >= now() - timedelta(hours=1),
-                ToolCall.outcome == 'dispatched'))
+                ToolCall.outcome.in_(['dispatched', 'verified', 'reconcile_required'])))
             for i, (action, op) in enumerate(actions):
                 decision = PolicyService(self.policy).evaluate(
                     action=action, operation_id=op, operation_reviewed=True, project_code=self.project,
@@ -348,6 +361,8 @@ class Deployment:
         return True
 
     async def send(self, operation, fields, target=''):
+        if self.definition_digest != self.approved_definition:
+            raise ToolError('写入前工作流内容变化，审批基线失效')
         if not self.operations or self.operations.pop(0) != operation:
             raise ToolError('写入动作与审批不一致')
         with self.sessions() as session:
@@ -357,17 +372,37 @@ class Deployment:
             record_tool_call(session, job_id=job.id, tool_name='dolphinscheduler_' + self.tool,
                              operation_id=operation, request=fields, outcome='dispatched', ds_object_id=target or None)
             session.commit()
-        return (await self.client.deploy_operation(operation, self.project, target, fields)).get('data')
+        try:
+            response = await self.client.deploy_operation(operation, self.project, target, fields)
+        except DSClientError as exc:
+            self.dispatch_error = exc.code
+            raise
+        return response.get('data')
 
-    def finish(self, ok):
+    def finish(self, ok, error_code=None):
         if not self.job_id:
             return
         with self.sessions() as session:
             job = session.get(AgentJob, self.job_id)
+            calls = session.scalars(select(ToolCall).where(
+                ToolCall.job_id == job.id, ToolCall.outcome == 'dispatched')).all()
+            if ok:
+                status, stage = 'succeeded', 'verified'
+            elif calls:
+                status, stage = 'reconcile_required', 'readback_required'
+            else:
+                status, stage = 'failed', 'stopped_before_dispatch'
+            for call in calls:
+                call.outcome = 'verified' if ok else 'reconcile_required'
+                call.finished_at = now()
+                if not ok:
+                    call.error_code = self.dispatch_error or error_code or 'readback_failed'
+                if call.operation_id == 'createProcessDefinition' and self.code:
+                    call.ds_object_id = self.code
             job.workflow_code = self.code
-            transition_job(session, job, status='succeeded' if ok else 'reconcile_required',
-                           stage='verified' if ok else 'readback_required', expected_revision=job.revision)
+            transition_job(session, job, status=status, stage=stage, expected_revision=job.revision)
             session.commit()
+        self.job_id = None
 
     async def disable(self, worker, tenant, creation_key):
         self.check_scope(creation_key)
@@ -377,6 +412,7 @@ class Deployment:
         if not current or current.get('releaseState') != 'ONLINE':
             return root, current
         base = {key: root[key] for key in ('id', 'version', 'releaseState')}
+        base['scheduleDigest'] = request_digest(current)
         actions = [('schedule.offline', 'offlineSchedule')]
         await self.client.check_deployment_contract('offlineSchedule', set())
         self.authorize(self.request(), base, actions)
@@ -388,6 +424,7 @@ class Deployment:
         if (after['releaseState'] != 'ONLINE' or str(row.get('id')) != schedule_id or
                 row.get('releaseState') != 'OFFLINE'):
             raise ToolError('调度下线回读不一致')
+        self.finish(True)
         return after, row
 
     def result(self, root, schedule=None):
@@ -427,6 +464,10 @@ class Deployment:
         fields = definition_fields(self.name, steps, list(range(1, len(steps)+1)), worker,
                                    description=description, global_params=global_params,
                                    timeout=timeout, execution_type=execution_type)
+        if validate_definition_structure({
+                'taskDefinitionList': json.loads(fields['taskDefinitionJson']),
+                'processTaskRelationList': json.loads(fields['taskRelationJson'])}):
+            raise ToolError('待创建工作流 DAG 结构异常，拒绝创建')
         await self._verify_subprocess_targets(steps)
         await self.client.check_deployment_contract('genTaskCodeList', {'genNum'})
         await self.client.check_deployment_contract('createProcessDefinition', set(fields))
@@ -439,11 +480,13 @@ class Deployment:
                     raise ToolError('同名工作流已存在，拒绝覆盖。可选择复用已有工作流')
             self.code = existing
             data = await self.definition()
+            if data['processDefinition']['releaseState'] != 'OFFLINE':
+                raise ToolError('同名工作流状态已变化，要求 OFFLINE')
             codes = {t['name']: t['code'] for t in data['taskDefinitionList']}
             verify_definition(data, definition_fields(self.name, steps, [codes[s.name] for s in steps], worker,
                                                        description=description, global_params=global_params,
                                                        timeout=timeout, execution_type=execution_type))
-            return self.result(data['processDefinition'])
+            return {**self.result(data['processDefinition']), 'created': False}
         self.authorize(request, {'absent': True}, [('definition.create', 'genTaskCodeList'),
                                                    ('definition.create', 'createProcessDefinition')])
         codes = await self.send('genTaskCodeList', {'genNum': len(steps)})
@@ -452,7 +495,14 @@ class Deployment:
                                    execution_type=execution_type)
         if await self.find():
             raise ToolError('同名工作流已出现')
-        created = await self.send('createProcessDefinition', fields)
+        try:
+            created = await self.send('createProcessDefinition', fields)
+        except DSClientError:
+            try:
+                self.code = await self.find() or ''
+            except (ToolError, DSClientError, KeyError, TypeError):
+                pass
+            raise
         self.code = await self.find()
         if not self.code or not isinstance(created, dict) or str(created.get('code')) != self.code:
             raise ToolError('新建工作流身份回读失败')
@@ -462,19 +512,37 @@ class Deployment:
             raise ToolError('新建工作流未处于 OFFLINE')
         verify_definition(data, fields)
         self.finish(True)
-        return self.result(root)
+        return {**self.result(root), 'created': True}
 
     async def _check_subprocess_target(self, target_code: Any) -> None:
-        code = str(target_code)
-        if not code.isdecimal() or code == self.code:
-            raise ToolError('SUB_PROCESS 必须引用同项目中的其他有效工作流')
-        try:
-            response = await self.client.get_workflow_definition(self.project, code)
-            target = response['data']['processDefinition']
-        except (DSClientError, KeyError, TypeError) as exc:
-            raise ToolError('SUB_PROCESS 目标工作流读取失败，拒绝写入') from exc
-        if str(target.get('code')) != code or str(target.get('projectCode')) != self.project:
-            raise ToolError('SUB_PROCESS 目标工作流不属于当前项目，拒绝写入')
+        pending = [str(target_code)]
+        seen = set()
+        while pending:
+            code = pending.pop()
+            if code == self.code:
+                raise ToolError('SUB_PROCESS 引用将形成循环')
+            if code in seen:
+                continue
+            if not code.isdecimal():
+                raise ToolError('SUB_PROCESS 目标编号无效')
+            seen.add(code)
+            try:
+                response = await self.client.get_workflow_definition(self.project, code)
+                doc = response['data']
+                target = doc['processDefinition']
+                if str(target.get('code')) != code or str(target.get('projectCode')) != self.project:
+                    raise ToolError('SUB_PROCESS 目标工作流不属于当前项目')
+                for task in doc['taskDefinitionList']:
+                    task_type = task.get('taskType')
+                    if not isinstance(task_type, str) or not task_type:
+                        raise ToolError('子流程依赖缺少任务类型，拒绝写入')
+                    if task_type == 'SUB_PROCESS':
+                        params = task.get('taskParams')
+                        if isinstance(params, str):
+                            params = json.loads(params)
+                        pending.append(str(params['processDefinitionCode']))
+            except (DSClientError, KeyError, TypeError, ValueError) as exc:
+                raise ToolError('子流程依赖无法完整核验，拒绝写入') from exc
 
     async def _verify_task_owner(self, task_code: str, expected: dict) -> None:
         rows = await pages(lambda n: self.client.list_workflow_definitions(self.project, n, 100), 'code')
@@ -509,6 +577,8 @@ class Deployment:
         source_relations = data.get('processTaskRelationList')
         if not source_tasks or not isinstance(source_relations, list) or not source_relations:
             raise ToolError('工作流定义缺少任务或依赖，拒绝更新')
+        if validate_definition_structure(data):
+            raise ToolError('当前 DAG 结构异常，拒绝更新')
         task_by_code = {str(task.get('code')): task for task in source_tasks}
         changed: dict[str, dict[str, Any]] = {}
         patch_allowlists = {
@@ -534,6 +604,8 @@ class Deployment:
             if not isinstance(raw_params, dict):
                 raise ToolError(f"任务 {update.task_code} 的 taskParams 不是对象")
             next_params = {**raw_params, **update.patch}
+            if next_params == raw_params:
+                raise ToolError('任务补丁未产生变化')
             validated = validate_task_params(update.task_type, next_params)
             if update.task_type == 'SUB_PROCESS':
                 await self._check_subprocess_target(validated['processDefinitionCode'])
@@ -688,50 +760,63 @@ class Deployment:
         return {'result': result, 'definition': after_root, 'updatedTaskCodes': sorted(changed),
                 'schedulePreserved': True, 'verified': True}
 
-    async def delete_workflow_offline(self) -> dict[str, Any]:
-        root, schedule = await self.snapshot()
-        if root.get('releaseState') != 'OFFLINE' or schedule:
-            raise ToolError('删除前要求工作流 OFFLINE 且无任何调度')
-        definitions = await pages(lambda page_no: self.client.list_workflow_definitions(self.project, page_no, 100), 'code')
-        references = []
-        for row in definitions:
+    async def _check_delete_references(self) -> None:
+        rows = await pages(lambda n: self.client.list_workflow_definitions(self.project, n, 100), 'code')
+        if not any(str(row.get('code')) == self.code and row.get('name') == self.name for row in rows):
+            raise ToolError('项目列表未确认待删除工作流身份')
+        own = await self.definition()
+        own_tasks = {str(task.get('code')) for task in own.get('taskDefinitionList') or []}
+        for row in rows:
             code = str(row.get('code'))
             if code == self.code:
                 continue
-            response = await self.client.get_workflow_definition(self.project, code)
-            detail = response.get('data', response)
+            detail = (await self.client.get_workflow_definition(self.project, code)).get('data', {})
             identity = detail.get('processDefinition') or {}
+            tasks = detail.get('taskDefinitionList')
             if (str(identity.get('code')) != code or str(identity.get('projectCode')) != self.project
-                    or not isinstance(detail.get('taskDefinitionList'), list)):
+                    or not isinstance(tasks, list)):
                 raise ToolError('引用检查时工作流身份或任务列表不完整')
-            for task in detail['taskDefinitionList']:
-                if task.get('taskType') != 'SUB_PROCESS':
+            for task in tasks:
+                task_code = str(task.get('code'))
+                if task_code in own_tasks:
+                    raise ToolError(f'与工作流 {code} 共享任务 {task_code}，拒绝删除')
+                task_type = task.get('taskType')
+                if not isinstance(task_type, str) or not task_code:
+                    raise ToolError('引用检查时任务身份不完整')
+                if task_type != 'SUB_PROCESS':
                     continue
                 params = task.get('taskParams') or {}
                 if isinstance(params, str):
                     try:
                         params = json.loads(params)
                     except ValueError as exc:
-                        raise ToolError(f"工作流 {code} 子流程参数无法解析，拒绝删除") from exc
+                        raise ToolError(f'工作流 {code} 子流程参数无法解析，拒绝删除') from exc
                 if not isinstance(params, dict) or not str(params.get('processDefinitionCode')).isdecimal():
                     raise ToolError('子流程引用不完整，拒绝删除')
                 if str(params.get('processDefinitionCode')) == self.code:
-                    references.append({'workflowCode': code, 'taskCode': str(task.get('code')),
-                                       'taskName': task.get('name')})
-        if references:
-            raise ToolError(f'仍有工作流引用目标子流程，拒绝删除：{references}')
+                    raise ToolError(f'工作流 {code} 仍有子流程引用，拒绝删除')
+
+    async def delete_workflow_offline(self, expected_instance_count: int = 0) -> dict[str, Any]:
+        root, schedule = await self.snapshot()
+        if root.get('releaseState') != 'OFFLINE' or schedule:
+            raise ToolError('删除前要求工作流 OFFLINE 且无任何调度')
+        if type(expected_instance_count) is not int or expected_instance_count < 0:
+            raise ToolError('expected_instance_count 必须为非负整数')
+        if self.instance_count != expected_instance_count:
+            raise ToolError(f'删除会级联清理历史记录，当前可见实例 {self.instance_count} 条，与确认数量 {expected_instance_count} 不符')
+        await self._check_delete_references()
         await self.client.check_deployment_contract('deleteProcessDefinitionByCode', set())
         baseline = {'id': root.get('id'), 'version': root.get('version'), 'releaseState': root.get('releaseState'),
-                    'taskCount': len((await self.client.get_workflow_definition(self.project, self.code))
-                                     .get('data', {}).get('taskDefinitionList') or [])}
-        self.authorize(self.request(action='delete'), baseline,
+                    'instanceCount': self.instance_count}
+        self.authorize(self.request(action='delete', expected_instance_count=expected_instance_count), baseline,
                        [('definition.delete', 'deleteProcessDefinitionByCode')])
+        await self._check_delete_references()
         latest, latest_schedule = await self.snapshot()
         if (latest.get('version') != root.get('version') or latest.get('releaseState') != 'OFFLINE'
-                or latest_schedule):
-            raise ToolError('删除前工作流基线变化，停止删除')
+                or latest_schedule or self.instance_count != expected_instance_count):
+            raise ToolError('删除前工作流、实例或调度基线变化，停止删除')
         result = await self.send('deleteProcessDefinitionByCode', {}, self.code)
-        remaining = await pages(lambda page_no: self.client.list_workflow_definitions(self.project, page_no, 100), 'code')
+        remaining = await pages(lambda n: self.client.list_workflow_definitions(self.project, n, 100), 'code')
         if any(str(row.get('code')) == self.code for row in remaining):
             raise ToolError('DS 删除请求已返回，但工作流仍可见；需人工核对')
         self.finish(True)

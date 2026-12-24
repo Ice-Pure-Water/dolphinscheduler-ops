@@ -430,3 +430,17 @@ def test_log_contract_uses_bounded_paging_query_and_rejects_missing_required_fie
     with pytest.raises(DSClientError) as error:
         asyncio.run(other.get_task_log("77", 0, 200))
     assert error.value.code == "contract_mismatch"
+
+
+def test_instance_detail_rejects_missing_or_malformed_identity():
+    document = {"info": {"version": "3.2.0"}, "paths": {
+        "/projects/{projectCode}/process-instances/{id}": {"get": {"operationId": "queryProcessInstanceById", "parameters": []}},
+    }}
+    for data in (None, [], {}, {"processDefinitionCode": None}, {"processDefinitionCode": "other"}):
+        def handler(request, data=data):
+            if request.url.path.endswith("/v3/api-docs"):
+                return httpx.Response(200, json=document)
+            return httpx.Response(200, json={"code": 0, "data": data})
+        client = DolphinSchedulerClient(DSSettings("https://ds.example.test", "token"), httpx.MockTransport(handler))
+        with pytest.raises(DSClientError, match="不属于|身份|结构"):
+            asyncio.run(client.get_workflow_instance("12", "44", "88"))

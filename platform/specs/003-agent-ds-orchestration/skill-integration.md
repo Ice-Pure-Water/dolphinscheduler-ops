@@ -56,11 +56,11 @@ HTTP MCP 的 API key 只认证客户端到 MCP 的访问；它不替代 DS Acces
 | `dolphinscheduler_create_workflow_offline` | 按步骤创建 OFFLINE 工作流；首批支持 SQL、SHELL、SUB_PROCESS | 默认拒绝；需 `definition.create` 动作白名单、项目白名单与新建工作流名称白名单 `DS_ALLOWED_WORKFLOW_CREATE_NAMES`；幂等，不覆盖 |
 | `dolphinscheduler_save_workflow_offline` | 核对既有 OFFLINE 工作流与步骤一致 | 目标不存在或定义不一致时拒绝，不覆盖其他工作流 |
 | `dolphinscheduler_update_workflow_offline` | 更新 OFFLINE 工作流中 SQL/SHELL/SUB_PROCESS 的类型参数 | 默认拒绝；保留其他任务和 DAG；要求无活动实例、版本基线一致和写后回读 |
-| `dolphinscheduler_delete_workflow_offline` | 删除 OFFLINE 工作流 | 默认拒绝；要求无活动实例、无调度、且项目内无 SUB_PROCESS 引用；定义读取不完整时拒绝 |
+| `dolphinscheduler_delete_workflow_offline` | 删除 OFFLINE 工作流 | 默认拒绝；要求无活动实例、无调度、无共享任务、且项目内无 SUB_PROCESS 引用；`expected_instance_count` 必须等于当前可见历史实例数，写前再次扫描引用；定义读取不完整时拒绝 |
 | `dolphinscheduler_release_workflow` | 发布工作流为 ONLINE | 默认拒绝；需 `definition.release` 动作白名单与项目/工作流白名单；幂等 |
 | `dolphinscheduler_set_schedule_state` | 启用或停用工作流定时 | 默认拒绝；需 `schedule.create/update/online/offline` 动作白名单；按现有告警/失败策略基线更新并写后回读验收，多条调度时拒绝自动变更 |
 
-SQL/SHELL/SUB_PROCESS 是当前首批具名写任务类型；SWITCH 与其他任务类型仍只读。其他实例启动、重跑、补数、资源写入仍未开放。所有写工具还需通过服务端 `DS_WRITE_ENABLED`、项目/工作流/动作 allowlist 和审批策略；写后回读验收未通过或回执不明时停止并读回，不盲目重试。
+SQL/SHELL/SUB_PROCESS 是当前首批具名写任务类型；SWITCH 与其他任务类型仍只读。其他实例启动、重跑、补数、资源写入仍未开放。所有写工具还需通过服务端 `DS_WRITE_ENABLED`、项目/工作流/动作 allowlist 和审批策略；审批拒绝或过期会把未执行作业置为 `failed`，派发失败/回执不明置为 `reconcile_required`，写后回读验收未通过时停止并保留证据，不盲目重试。
 
 创建步骤契约示例（省略幂等键与项目参数）；workflow-level `global_params`、`description`、`timeout`、`execution_type` 作为创建工具的独立参数传入并回读核验：
 
@@ -79,12 +79,12 @@ SQL/SHELL/SUB_PROCESS 是当前首批具名写任务类型；SWITCH 与其他任
 
 HTTP MCP 提供：
 
-- `/healthz`：健康状态与优化摘要。
+- `/healthz`：健康状态与优化摘要（需 API key）。
 - `/metrics`：请求数、错误数、错误率、p95 和建议。
 - `/admin/reload`：热加载 runtime JSON 配置。
 - `/admin/source/repair`：受控源码修复上传，默认关闭。
 
-运行指标只生成建议，不自动修改 DS Token、DS 地址、DS ACL 或 DS 写策略。Python 源码修复通过临时 worktree、路径白名单和 MCP 测试后推送 `repair/ds-mcp/*` 分支；它不直接推送 `main`，上传后由 supervisor/systemd 重启服务加载新源码。
+运行指标只生成建议，不自动修改 DS Token、DS 地址、DS ACL 或 DS 写策略。`autoReload` 控制 runtime 配置自动读取；`maxRequestBodySize` 在每个请求上限制请求体。Python 源码修复在临时 worktree 中校验路径、分支、补丁上限与普通文件，先以清理掉凭据的环境运行基线 `test_ds_mcp.py`，再运行当前测试，通过后推送 `repair/ds-mcp/*` 分支；不直接推送 `main`，上传后由 supervisor/systemd 重启服务加载新源码。
 
 ## 多账号
 

@@ -188,7 +188,7 @@ def test_real_resource_drift_still_blocks_acceptance(ds):
 
 def test_shared_task_blocks_single_node_write(ds):
     parent(ds)
-    ds.docs["22"]["taskDefinitionList"] = [dict(code=101)]
+    ds.docs["22"]["taskDefinitionList"] = [dict(code=101, taskType="SQL")]
     with pytest.raises(ToolError, match="唯一"):
         update()
     assert not ds.calls
@@ -223,3 +223,178 @@ def test_delete_checks_references(ds):
     ds.docs["22"]["taskDefinitionList"] = []
     assert call("delete_workflow_offline", definition_code="44").verified
     assert ds.calls == ["deleteProcessDefinitionByCode"]
+
+
+def test_offline_verification_and_idempotent_replay(ds):
+    steps = [dict(id="n", name="start", dependencies=[], command="true")]
+    assert call("create_workflow_offline", steps=steps).created
+    assert call("save_workflow_offline", definition_code="44", steps=steps).verified
+    assert not call("create_workflow_offline", steps=steps).created
+    ds.docs["44"]["processDefinition"]["releaseState"] = "ONLINE"
+    for op, kwargs in [("save_workflow_offline", {"definition_code": "44"}), ("create_workflow_offline", {})]:
+        with pytest.raises(ToolError, match="OFFLINE"):
+            call(op, steps=steps, **kwargs)
+
+
+def test_delete_rejects_history_and_shared_tasks(ds):
+    parent(ds)
+    async def instances(*args):
+        return {"data": {"total": 1, "totalList": [dict(id=17, processDefinitionCode=44, state="SUCCESS")]}}
+    original = ds.list_workflow_instances
+    ds.list_workflow_instances = instances
+    with pytest.raises(ToolError, match="历史"):
+        call("delete_workflow_offline", definition_code="44")
+    ds.list_workflow_instances = original
+    ds.docs["22"]["taskDefinitionList"] = [dict(code=101, taskType="SQL")]
+    with pytest.raises(ToolError, match="共享"):
+        call("delete_workflow_offline", definition_code="44")
+    assert not ds.calls
+
+
+def test_delete_rechecks_references_immediately_before_write(ds):
+    parent(ds)
+    original = ds.list_workflow_definitions
+    scans = 0
+    async def changing(*args):
+        nonlocal scans
+        scans += 1
+        if scans == 2:
+            ds.docs["22"]["taskDefinitionList"] = [
+                dict(code=201, taskType="SUB_PROCESS", taskParams={"processDefinitionCode": 44})]
+        return await original(*args)
+    ds.list_workflow_definitions = changing
+    with pytest.raises(ToolError, match="引用"):
+        call("delete_workflow_offline", definition_code="44")
+    assert not ds.calls
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_schedule_disable_has_terminal_audit(ds, monkeypatch, failure):
+    from dataclasses import replace
+    from app.models import ToolCall
+    policy = PolicySettings.from_environment()
+    monkeypatch.setattr(PolicySettings, "from_environment", classmethod(
+        lambda cls: replace(policy, allowed_actions=frozenset({"schedule.offline"}))))
+    parent(ds)
+    ds.docs["44"]["processDefinition"]["releaseState"] = "ONLINE"
+    ds.schedule["44"] = dict(id=9, processDefinitionCode=44, releaseState="ONLINE")
+    async def contract(op, fields):
+        assert op == "offlineSchedule"
+    async def deploy(op, project, target, fields):
+        assert target == "9"
+        if failure:
+            raise DSClientError("outcome_unknown", "untrusted message")
+        ds.schedule["44"]["releaseState"] = "OFFLINE"
+        return {"data": None}
+    ds.check_deployment_contract = contract
+    ds.deploy_operation = deploy
+    if failure:
+        with pytest.raises(ToolError, match="outcome_unknown"):
+            call("set_schedule_state", definition_code="44", enabled=False)
+    else:
+        assert call("set_schedule_state", definition_code="44", enabled=False).verified
+    with server.SessionLocal() as session:
+        job = session.scalar(select(AgentJob))
+        audit = session.scalar(select(ToolCall))
+        assert job.status == ("reconcile_required" if failure else "succeeded")
+        assert audit.outcome == ("reconcile_required" if failure else "verified")
+        assert audit.finished_at is not None
+        assert audit.error_code == ("outcome_unknown" if failure else None)
+
+
+def test_approval_is_bound_to_live_definition(ds, monkeypatch):
+    from dataclasses import replace
+    from app.ds.jobs import decide_approval
+    from app.models import Approval
+    parent(ds)
+    policy = PolicySettings.from_environment()
+    monkeypatch.setattr(PolicySettings, "from_environment", classmethod(
+        lambda cls: replace(policy, approval_required=True)))
+    with pytest.raises(ToolError, match="审批"):
+        call("release_workflow", definition_code="44")
+    with server.SessionLocal() as session:
+        decide_approval(session, session.scalar(select(Approval)), decision="approved", decided_by="reviewer")
+        session.commit()
+    ds.docs["44"]["taskDefinitionList"][0]["taskParams"]["processDefinitionCode"] = 23
+    with pytest.raises(ToolError, match="基线"):
+        call("release_workflow", definition_code="44")
+    assert not ds.calls
+
+
+def test_no_replay_after_unknown_create(ds):
+    steps = [dict(id="s", name="job", command="true", dependencies=[])]
+    original = ds.deploy_operation
+    async def uncertain(op, *args):
+        data = await original(op, *args)
+        if op == "createProcessDefinition":
+            raise DSClientError("outcome_unknown", "lost response")
+        return data
+    ds.deploy_operation = uncertain
+    with pytest.raises(ToolError, match="outcome_unknown"):
+        call("create_workflow_offline", steps=steps)
+    with server.SessionLocal() as session:
+        job = session.scalar(select(AgentJob))
+        assert job.status == "reconcile_required" and job.workflow_code == "44"
+    with pytest.raises(ToolError):
+        call("create_workflow_offline", steps=steps)
+    assert ds.calls == ["genTaskCodeList", "createProcessDefinition"]
+
+
+def test_reject_dependency_cycle(ds):
+    parent(ds)
+    ds.docs["22"]["taskDefinitionList"] = [
+        dict(code=331, taskType="SUB_PROCESS", taskParams={"processDefinitionCode": 44})]
+    with pytest.raises(ToolError, match="循环"):
+        update()
+    assert ds.calls == []
+
+
+def test_step_error_does_not_include_supplied_content(ds):
+    with pytest.raises(ToolError) as exc:
+        call("create_workflow_offline", steps=[dict(id="x", name="n", dependencies=[], command="true",
+                                                   custom="SENSITIVE_SENTINEL")])
+    assert "SENSITIVE_SENTINEL" not in str(exc.value)
+
+def test_rejected_approval_is_terminal_and_does_not_dispatch(ds, monkeypatch):
+    from dataclasses import replace
+    from app.ds.jobs import decide_approval
+    from app.models import Approval
+    parent(ds)
+    policy = PolicySettings.from_environment()
+    monkeypatch.setattr(PolicySettings, "from_environment", classmethod(
+        lambda cls: replace(policy, approval_required=True)))
+    with pytest.raises(ToolError, match="审批"):
+        call("release_workflow", definition_code="44")
+    with server.SessionLocal() as session:
+        decide_approval(session, session.scalar(select(Approval)), decision="rejected",
+                        decided_by="reviewer", note="not approved")
+        session.commit()
+    with pytest.raises(ToolError, match="未决作业"):
+        call("release_workflow", definition_code="44")
+    with server.SessionLocal() as session:
+        assert session.scalar(select(AgentJob)).status == "failed"
+    assert ds.calls == []
+
+
+def test_reconcile_required_job_blocks_same_key_and_different_request(ds):
+    parent(ds)
+    ds.reject = True
+    with pytest.raises(ToolError, match="business_error"):
+        update()
+    with pytest.raises(ToolError, match="同名|不同请求|未决|禁止"):
+        update()
+    assert ds.calls == ["updateTaskDefinition_1"]
+
+
+def test_dispatch_error_records_error_code_without_raw_message(ds):
+    from app.models import ToolCall
+    parent(ds)
+    ds.reject = True
+    with pytest.raises(ToolError) as exc:
+        update()
+    assert "SENSITIVE" not in str(exc.value)
+    with server.SessionLocal() as session:
+        call_row = session.scalar(select(ToolCall))
+        assert call_row.outcome == "reconcile_required"
+        assert call_row.error_code == "business_error"
+        assert call_row.finished_at is not None

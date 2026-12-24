@@ -56,3 +56,32 @@ def test_unverified_changes_cannot_be_approved_and_cancel_is_persistable(session
     assert job.cancel_requested is True
     tool_call = record_tool_call(session, job_id=job.id, tool_name="ds.read", operation_id="queryProcessDefinitionByCode", request={"token": "not-stored"}, outcome="success")
     assert tool_call.request_digest and "not-stored" not in repr(tool_call)
+
+
+def test_rejected_approval_terminates_job_and_blocks_dispatch(session):
+    job, _ = create_job(session, kind="deploy", idempotency_key="rejected-key-0123456789", request={"workflow": "44"})
+    transition_job(session, job, status="planning", stage="preview", expected_revision=1)
+    change = create_change_set(session, job, baseline_digest="base", proposed_digest="diff", diff_summary=[],
+                               structural_issues=[], task_types_verified=True)
+    approval = request_approval(session, job, change, requested_by="human")
+    decide_approval(session, approval, decision="rejected", decided_by="human", note="no")
+    assert job.status == "failed" and job.stage == "approval_rejected"
+    with pytest.raises(JobConflict):
+        transition_job(session, job, status="executing", stage="deploy", expected_revision=job.revision)
+
+
+def test_expired_approval_terminates_job_and_prevents_dispatch(session):
+    from datetime import timedelta
+    from app.models import now
+    job, _ = create_job(session, kind="deploy", idempotency_key="expired-key-0123456789", request={"workflow": "44"})
+    transition_job(session, job, status="planning", stage="preview", expected_revision=1)
+    change = create_change_set(session, job, baseline_digest="base", proposed_digest="diff", diff_summary=[],
+                               structural_issues=[], task_types_verified=True)
+    approval = request_approval(session, job, change, requested_by="human")
+    approval.expires_at = now() - timedelta(seconds=1)
+    with pytest.raises(JobConflict, match="过期"):
+        decide_approval(session, approval, decision="approved", decided_by="human")
+    assert approval.status == "expired"
+    assert job.status == "failed" and job.stage == "approval_expired"
+    with pytest.raises(JobConflict):
+        transition_job(session, job, status="executing", stage="deploy", expected_revision=job.revision)
