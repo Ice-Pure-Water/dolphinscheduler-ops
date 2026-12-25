@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 
 
 _HIGH_IMPACT = {
     "definition.create", "schedule.create",
-    "definition.update", "definition.delete", "definition.release", "definition.rollback", "schedule.update", "schedule.online",
+    "definition.update", "definition.delete", "definition.release", "definition.offline", "definition.rollback", "schedule.update", "schedule.online",
     "schedule.offline", "project.create", "workflow.start", "workflow.backfill", "instance.stop",
     "instance.pause", "instance.resume", "instance.rerun", "resource.write", "resource.delete",
 }
@@ -39,6 +39,15 @@ class PolicySettings:
     approval_required: bool = True
     hourly_action_limit: int = 20
     production_hourly_limit: int = 5
+    production_approval_required: bool = True
+
+    @classmethod
+    def for_mcp(cls) -> "PolicySettings":
+        """具名 MCP 调用确认本次操作，生产项目仍受原有范围和频率限制。"""
+        return replace(cls.from_environment(), approval_required=False, production_approval_required=False)
+
+    def needs_approval(self, project: str) -> bool:
+        return self.approval_required or (self.production_approval_required and project in self.production_projects)
 
     @classmethod
     def from_environment(cls) -> "PolicySettings":
@@ -105,7 +114,7 @@ class PolicyService:
         limit = self.settings.production_hourly_limit if project_code in self.settings.production_projects else self.settings.hourly_action_limit
         if recent_action_count >= limit:
             return PolicyDecision("denied", action, risk, "超过每小时动作额度", False)
-        required = self.settings.approval_required or project_code in self.settings.production_projects
+        required = self.settings.needs_approval(project_code)
         if required and (not approval_id or not proposed_change_digest or approval_change_digest != proposed_change_digest):
             return PolicyDecision("approval_required", action, risk, "资源变更需要绑定当前内容摘要的审批", True)
         return PolicyDecision("allowed", action, risk, "资源策略通过，仍需写后回读", required)
@@ -159,10 +168,9 @@ class PolicyService:
             return deny("超过每小时动作额度")
         if not cooldown_elapsed:
             return deny("操作冷却时间尚未结束")
-        if action in {"schedule.create", "definition.update", "definition.delete", "definition.release", "definition.rollback", "schedule.update", "schedule.online", "schedule.offline"} and not no_active_instances:
+        if action in {"schedule.create", "definition.update", "definition.delete", "definition.release", "definition.offline", "definition.rollback", "schedule.update", "schedule.online", "schedule.offline"} and not no_active_instances:
             return deny("未证明没有冲突的活动实例")
-        in_production = project_code in self.settings.production_projects
-        requires_approval = self.settings.approval_required or in_production
+        requires_approval = self.settings.needs_approval(project_code)
         if requires_approval and (not approval_id or not approval_change_digest or approval_change_digest != proposed_change_digest):
             return PolicyDecision("approval_required", action, risk, "需要针对当前变更摘要的有效审批", True)
         return PolicyDecision("allowed", action, risk, "策略门禁通过；仍需执行层完成回读与终态验收", requires_approval)

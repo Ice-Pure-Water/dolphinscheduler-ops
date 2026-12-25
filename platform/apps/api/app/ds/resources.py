@@ -7,11 +7,12 @@ from datetime import timedelta
 import re
 from pathlib import PurePosixPath
 from typing import Any
+from urllib.parse import urlsplit
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import sessionmaker
 
-from app.ds.jobs import (JobConflict, create_change_set, create_job, record_tool_call,
+from app.ds.jobs import (JobConflict, approved_for_change, create_change_set, create_job, record_tool_call,
                          request_approval, request_digest, transition_job)
 from app.ds.policy import PolicyService, PolicySettings
 from app.models import AgentJob, Approval, ChangeSet, ToolCall, now
@@ -28,12 +29,22 @@ class ResourceDeployment:
         self.dispatch_error: str | None = None
 
     def validate_target(self) -> tuple[str, str]:
-        if (not self.path.startswith("/") or "\\" in self.path or "\x00" in self.path
-                or ".." in PurePosixPath(self.path).parts or self.path.endswith("/") or len(self.path) > 1024):
+        if (not self.path or "\\" in self.path or "\x00" in self.path
+                or len(self.path) > 1024):
             raise ValueError("资源目标必须是规范的 DS FILE 全路径")
-        prefix_ok = any(self.path.startswith(prefix.rstrip("/") + "/")
-                        for prefix in self.policy.allowed_resource_prefixes)
-        if not prefix_ok:
+        if self.path.startswith("/"):
+            if ".." in PurePosixPath(self.path).parts or self.path.endswith("/"):
+                raise ValueError("资源目标必须是规范的 DS FILE 全路径")
+        else:
+            parsed = urlsplit(self.path)
+            if (parsed.scheme not in {"hdfs", "s3a", "file"} or not parsed.netloc
+                    or not parsed.path.startswith("/") or parsed.path.endswith("/")
+                    or "\\" in parsed.path or "\x00" in parsed.path
+                    or any(part in {"", ".", ".."} for part in parsed.path.split("/")[1:])
+                    or parsed.query or parsed.fragment):
+                raise ValueError("资源目标必须是规范的 DS FILE 全路径")
+        if not any(self.path.startswith(prefix.rstrip("/") + "/")
+                   for prefix in self.policy.allowed_resource_prefixes):
             raise ValueError("资源目标不在 DS_ALLOWED_RESOURCE_PREFIXES")
         parent, filename = self.path.rsplit("/", 1)
         if (not filename or len(filename) > 255
@@ -143,6 +154,8 @@ class ResourceDeployment:
                                            structural_issues=[], task_types_verified=True)
             elif change is None or change.proposed_digest != digest or approval is None:
                 raise JobConflict("资源审批或基线摘要不匹配")
+            elif approved_for_change(session, approval.id, change) is None:
+                raise JobConflict("历史资源审批尚未通过、已拒绝或过期")
             count = session.scalar(select(func.count()).select_from(ToolCall).join(AgentJob).where(
                 AgentJob.project_code == self.project,
                 ToolCall.started_at >= now() - timedelta(hours=1),

@@ -171,6 +171,12 @@ class DolphinSchedulerClient:
         return await self._get_read_operation("queryTaskDefinitionDetail",
                                               "/projects/{projectCode}/task-definition/{code}", path, {})
 
+    async def get_workflow_tasks(self, project_code: str, definition_code: str) -> dict:
+        path = (f"/projects/{quote(project_code, safe='')}/process-definition/"
+                f"{quote(definition_code, safe='')}/tasks")
+        return await self._get_read_operation("getNodeListByDefinitionCode",
+                                              "/projects/{projectCode}/process-definition/{code}/tasks", path, {})
+
     async def list_workflow_versions(self, project_code: str, definition_code: str, page_no: int, page_size: int) -> dict:
         path = f"/projects/{quote(project_code, safe='')}/process-definition/{quote(definition_code, safe='')}/versions"
         return await self._get_read_operation("queryProcessDefinitionVersions",
@@ -317,6 +323,9 @@ class DolphinSchedulerClient:
                     response = await client.request(method, self.base_url + path, params=query,
                                                     data=body, headers={"content-type": "application/x-www-form-urlencoded"})
                 elif operation_id == "updateTaskDefinition_1":
+                    response = await client.request(method, self.base_url + path, data=fields)
+                elif operation_id == "startProcessInstance":
+                    # 启动参数可能包含大清单，不能放入 URL 或代理访问日志。
                     response = await client.request(method, self.base_url + path, data=fields)
                 elif operation_id in {"onlineCreateResource", "updateResourceContent"}:
                     body_keys = {"content"}
@@ -480,6 +489,7 @@ _READ_ONLY_OPERATIONS = {
     ("GET", "/projects/{projectCode}/process-definition", "queryProcessDefinitionListPaging"),
     ("GET", "/projects/{projectCode}/process-definition/{code}", "queryProcessDefinitionByCode"),
     ("GET", "/projects/{projectCode}/task-definition/{code}", "queryTaskDefinitionDetail"),
+    ("GET", "/projects/{projectCode}/process-definition/{code}/tasks", "getNodeListByDefinitionCode"),
     ("GET", "/projects/{projectCode}/process-definition/{code}/versions", "queryProcessDefinitionVersions"),
     ("GET", "/projects/{projectCode}/task-definition/{code}/versions", "queryTaskDefinitionVersions"),
     ("GET", "/projects/{projectCode}/process-instances/trigger", "queryProcessInstancesByTriggerCode"),

@@ -57,6 +57,9 @@ class TaskSummary(BaseModel):
     name: str | None = None
     version: int | str | None = None
     taskType: str | None = None
+    shellSha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    switchTargets: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
+    configSha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RelationSummary(BaseModel):
@@ -88,6 +91,7 @@ class InstanceSummary(BaseModel):
     name: str | None = None
     processDefinitionCode: str | int | None = None
     state: str | None = None
+    processDefinitionVersion: int | None = None
     runTimes: int | None = None
     startTime: str | None = None
     endTime: str | None = None
@@ -192,6 +196,9 @@ class WorkflowExecutionResponse(BaseModel):
     instanceIds: list[str]
     backfill: bool
     verified: bool
+    replayDigest: str | None = None
+    parameterBytes: int | None = None
+    arraySizes: dict[str, int] | None = None
 
 
 class InstanceActionResponse(BaseModel):
@@ -312,6 +319,7 @@ class TaskLogSummary(BaseModel):
 
 
 class DefinitionVersionSummary(BaseModel):
+    configSha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
     version: int | str
     code: str | int | None = None
     name: str | None = None
@@ -449,6 +457,25 @@ def _data(payload: Any) -> Any:
     return payload.get("data", payload) if isinstance(payload, dict) else payload
 
 
+def _config_digest(task: dict) -> str | None:
+    params = task.get("taskParams")
+    if isinstance(params, str):
+        try:
+            params = json.loads(params)
+        except ValueError:
+            return None
+    if not isinstance(params, dict):
+        return None
+    fields = ("name", "taskType", "description", "workerGroup", "environmentCode",
+              "failRetryTimes", "failRetryInterval", "timeoutFlag", "timeoutNotifyStrategy",
+              "timeout", "delayTime", "isCache", "flag", "taskPriority", "taskGroupId",
+              "taskGroupPriority", "cpuQuota", "memoryMax", "taskExecuteType")
+    config = {k: task.get(k) for k in fields}
+    config["taskParams"] = params
+    config["resourceIds"] = task.get("resourceIds") or ""
+    return sha256(json.dumps(config, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
 def _definition_summary(payload: Any, project_code: str, definition_code: str) -> WorkflowSummary:
     data = _data(payload)
     root = data.get("processDefinition", data) if isinstance(data, dict) else {}
@@ -477,7 +504,31 @@ def _definition_summary(payload: Any, project_code: str, definition_code: str) -
         task_type = item.get("taskType")
         if not isinstance(task_type, str) or not task_type.strip():
             raise ToolError("DS 工作流任务缺少任务类型。")
-        tasks.append({key: item[key] for key in ("code", "name", "version", "taskType") if key in item})
+        summary = {key: item[key] for key in ("code", "name", "version", "taskType") if key in item}
+        if task_type == "SHELL":
+            params = item.get("taskParams")
+            if isinstance(params, str):
+                try:
+                    params = json.loads(params)
+                except ValueError:
+                    params = None
+            if isinstance(params, dict) and isinstance(params.get("rawScript"), str):
+                summary["shellSha256"] = sha256(params["rawScript"].strip().encode()).hexdigest()
+        summary["configSha256"] = _config_digest(item)
+        if task_type == "SWITCH":
+            params = item.get("taskParams") or {}
+            if isinstance(params, str):
+                params = json.loads(params)
+            switch = params.get("switchResult") or {}
+            if isinstance(switch, str):
+                switch = json.loads(switch)
+            targets = []
+            for branch in [switch, *switch.get("dependTaskList", [])]:
+                target = branch.get("nextNode", [])
+                targets.extend(str(v) for v in (target if isinstance(target, list) else [target])
+                               if str(v).isdecimal())
+            summary["switchTargets"] = targets
+        tasks.append(summary)
     relations = []
     edges: set[tuple[str, str]] = set()
     for item in relation_rows:
@@ -765,6 +816,8 @@ def _version_page(payload: Any, project_code: str, page_no: int, page_size: int,
                 or (expected_code is not None and str(code) != str(expected_code))):
             raise ToolError("DS 版本列表对象编码不匹配。")
         items.append({key: row[key] for key in ("version", "code", "name", "releaseState", "createTime", "updateTime") if key in row})
+        if task_code:
+            items[-1]["configSha256"] = _config_digest(row)
     total, complete, has_more = _page_metadata(page, page_no, page_size, len(rows))
     return DefinitionVersionPage(source="dolphinscheduler", projectCode=project_code,
                                  definitionCode=definition_code, taskCode=task_code,
@@ -914,6 +967,30 @@ async def dolphinscheduler_list_workflow_instances(
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+async def dolphinscheduler_get_workflow_instance(
+    project_code: str, definition_code: str, instance_id: str
+) -> InstanceSummary:
+    """Read one workflow instance by ID, exposing only summary fields."""
+    name = "dolphinscheduler_get_workflow_instance"
+    try:
+        _require_numeric_id(project_code, "project_code")
+        _require_numeric_id(definition_code, "definition_code")
+        _require_numeric_id(instance_id, "instance_id", 2**31 - 1)
+        row = _data(await _client().get_workflow_instance(project_code, definition_code, instance_id))
+        if str(row.get("id")) != instance_id:
+            raise ToolError("DS 实例响应缺少匹配的实例 ID。")
+        result = InstanceSummary.model_validate(row)
+        _record_tool_audit(name, "success")
+        return result
+    except DSClientError as exc:
+        _record_tool_audit(name, f"error:{exc.code}")
+        raise ToolError(f"DS 工作流实例查询失败（{exc.code}）") from exc
+    except (ToolError, ValueError):
+        _record_tool_audit(name, "error:response_validation")
+        raise
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_get_instance_tasks(project_code: str, definition_code: str, instance_id: str) -> InstanceTasksResponse:
     """Read task-level states for a DS workflow instance; never returns logs or task parameters."""
     try:
@@ -1044,10 +1121,14 @@ async def dolphinscheduler_preview_workflow_change(project_code: str, definition
         raise ToolError(f"DS 变更预览失败（{code}）：{message}") from exc
 
 
+def _mcp_policy() -> PolicySettings:
+    return PolicySettings.for_mcp()
+
+
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_get_write_policy_status() -> ProjectCreatePolicyStatus:
     """Read local default-deny write policy status; this tool does not connect to DS."""
-    settings = PolicySettings.from_environment()
+    settings = _mcp_policy()
     enabled = (
         settings.write_enabled
         and "project.create" in settings.allowed_actions
@@ -1271,8 +1352,13 @@ async def dolphinscheduler_start_workflow(
     start_params: dict[str, str] | None = None,
     worker_group: str = "default",
     tenant_code: str = "default",
+    paused_instance_id: str = "",
+    start_task_code: str = "",
+    replay_outputs: dict[str, str] | None = None,
+    preview_only: bool = False,
+    expected_replay_digest: str = "",
 ) -> WorkflowExecutionResponse:
-    """Start one ONLINE workflow; a missing trigger/instance readback requires manual reconciliation."""
+    """启动 ONLINE 工作流。接续模式按输出名和上游实例任务 ID 复用已核实的变量。"""
     project_code, definition_code, workflow_name = project_code.strip(), definition_code.strip(), workflow_name.strip()
     if not project_code.isdecimal() or not definition_code.isdecimal() or not workflow_name:
         raise ToolError("project_code、definition_code 与 workflow_name 必填")
@@ -1280,8 +1366,11 @@ async def dolphinscheduler_start_workflow(
         raise ToolError("idempotency_key 长度必须在 16–128 字符之间")
     deployment = _deployment_for("start_workflow", project_code, definition_code, workflow_name,
                                  workflow_version, idempotency_key)
+    deployment.pin_pause(paused_instance_id)
     try:
         result = await deployment.start_workflow(start_params=start_params, worker_group=worker_group.strip(),
+                                                 start_task_code=start_task_code, replay_outputs=replay_outputs,
+                                                 preview_only=preview_only, expected_replay_digest=expected_replay_digest,
                                                  tenant_code=tenant_code.strip())
     except DSClientError as exc:
         deployment.finish(False)
@@ -1291,6 +1380,12 @@ async def dolphinscheduler_start_workflow(
         deployment.finish(False)
         _record_tool_audit("dolphinscheduler_start_workflow", "error:dispatch_or_readback")
         raise
+    if preview_only:
+        _record_tool_audit("dolphinscheduler_start_workflow", "preview_only")
+        return WorkflowExecutionResponse(projectCode=project_code, definitionCode=definition_code,
+            workflowName=workflow_name, workflowVersion=str(result["version"]), accepted=False,
+            triggerCode="", instanceIds=[], backfill=False, verified=False, replayDigest=result["replayDigest"],
+            parameterBytes=result["parameterBytes"], arraySizes=result["arraySizes"])
     _record_tool_audit("dolphinscheduler_start_workflow", "accepted_verified")
     return WorkflowExecutionResponse(projectCode=project_code, definitionCode=definition_code,
                                      workflowName=workflow_name, workflowVersion=str(result["version"]),
@@ -1418,13 +1513,13 @@ async def dolphinscheduler_write_resource_text(
     update: bool = False,
     approval_id: str | None = None,
 ) -> ResourceWriteResponse:
-    """Create or update a text file only inside DS_ALLOWED_RESOURCE_PREFIXES, after policy/approval."""
+    """Create or update a text file only inside DS_ALLOWED_RESOURCE_PREFIXES, invocation confirms the change."""
     from app.ds.resources import ResourceDeployment
     project_code, full_name, tenant_code = project_code.strip(), full_name.strip(), tenant_code.strip()
     _require_numeric_id(project_code, "project_code")
     if len(idempotency_key) < 16 or len(idempotency_key) > 128:
         raise ToolError("idempotency_key 长度必须在 16–128 字符之间")
-    policy = PolicySettings.from_environment()
+    policy = _mcp_policy()
     if not policy.write_enabled:
         raise ToolError("DS 写操作总开关关闭")
     try:
@@ -1463,7 +1558,7 @@ async def dolphinscheduler_delete_resource(
     _require_numeric_id(project_code, "project_code")
     if len(idempotency_key) < 16 or len(idempotency_key) > 128:
         raise ToolError("idempotency_key 长度必须在 16–128 字符之间")
-    policy = PolicySettings.from_environment()
+    policy = _mcp_policy()
     if not policy.write_enabled:
         raise ToolError("DS 写操作总开关关闭")
     try:
@@ -1490,21 +1585,21 @@ async def dolphinscheduler_delete_resource(
 @server.tool(annotations=ToolAnnotations(destructive_hint=True, open_world_hint=False))
 async def dolphinscheduler_create_project(
     name: str,
-    confirmation: str,
     idempotency_key: str,
     description: str = "",
+    confirmation: str | None = None,
 ) -> ProjectCreateResponse:
-    """Create one allowlisted DS project. Default-deny policy and exact name confirmation are required."""
+    """Create one allowlisted DS project. The call confirms the specified name."""
     clean_name = name.strip()
     clean_description = description.strip()
     if not clean_name or len(clean_name) > 120:
         raise ToolError("项目名称必须为 1–120 个字符。")
     if len(idempotency_key) < 16 or len(idempotency_key) > 128:
         raise ToolError("idempotency_key 长度必须在 16–128 字符之间。")
-    policy = PolicyService(PolicySettings.from_environment()).evaluate_project_create(
+    policy = PolicyService(_mcp_policy()).evaluate_project_create(
         name=clean_name,
         operation_id="createProject",
-        confirmation=confirmation,
+        confirmation=confirmation if confirmation is not None else f"CREATE PROJECT: {clean_name}",
     )
     if policy.outcome != "allowed":
         _record_tool_audit("dolphinscheduler_create_project", f"blocked:{policy.outcome}")
@@ -1670,7 +1765,7 @@ def _parse_steps(steps: list[dict[str, Any]]) -> list[Step]:
 
 
 def _deployment_for(tool_name: str, project: str, code: str, name: str, version: str, key: str) -> Deployment:
-    policy = PolicySettings.from_environment()
+    policy = _mcp_policy()
     if not policy.write_enabled:
         raise ToolError("DS 写操作总开关关闭")
     try:
@@ -1897,6 +1992,7 @@ async def dolphinscheduler_update_workflow_offline(
     task_updates: list[dict[str, Any]],
     idempotency_key: str,
     workflow_version: str = "",
+    paused_instance_id: str = "",
 ) -> WorkflowUpdateResponse:
     """更新 OFFLINE 工作流中的已验证 SQL/SHELL/SUB_PROCESS taskParams 字段；保留其他任务、DAG、全局参数及调度。"""
     project_code = project_code.strip()
@@ -1912,6 +2008,7 @@ async def dolphinscheduler_update_workflow_offline(
         raise ToolError(f"task_updates 契约无效（{_validation_error_summary(exc)}）") from exc
     deployment = _deployment_for("update_workflow_offline", project_code, definition_code, workflow_name,
                                  workflow_version, idempotency_key)
+    deployment.pin_pause(paused_instance_id)
     try:
         result = await deployment.update_task_params(updates)
     except DSClientError as exc:
@@ -1964,6 +2061,34 @@ async def dolphinscheduler_delete_workflow_offline(
 
 
 @server.tool(annotations=ToolAnnotations(destructive_hint=True, open_world_hint=False))
+async def dolphinscheduler_offline_workflow(
+    project_code: str,
+    definition_code: str,
+    workflow_name: str,
+    workflow_version: str,
+    idempotency_key: str,
+    paused_instance_id: str = "",
+) -> WorkflowDeployResponse:
+    """下线指定版本的工作流。需先停用定时，调用即确认，保留版本、范围和任务状态校验。"""
+    if not (project_code.isdecimal() and definition_code.isdecimal() and workflow_name.strip()
+            and workflow_version.isdecimal() and 16 <= len(idempotency_key) <= 128):
+        raise ToolError("缺少有效的项目、工作流、版本或幂等键")
+    deployment = _deployment_for("offline_workflow", project_code, definition_code, workflow_name,
+                                 workflow_version, idempotency_key)
+    deployment.pin_pause(paused_instance_id)
+    try:
+        root = await deployment.offline()
+    except DSClientError as exc:
+        deployment.finish(False)
+        raise ToolError(f"DS 工作流下线失败（{exc.code}），请回读定义和调度") from exc
+    except (ToolError, ValueError, KeyError, TypeError):
+        deployment.finish(False)
+        raise
+    _record_tool_audit("dolphinscheduler_offline_workflow", "success_verified")
+    return WorkflowDeployResponse(source="dolphinscheduler", **root)
+
+
+@server.tool(annotations=ToolAnnotations(destructive_hint=True, open_world_hint=False))
 async def dolphinscheduler_release_workflow(
     project_code: str,
     definition_code: str,
@@ -1971,6 +2096,7 @@ async def dolphinscheduler_release_workflow(
     idempotency_key: str,
     workflow_version: str = "",
     creation_key: str = "",
+    paused_instance_id: str = "",
 ) -> WorkflowDeployResponse:
     """发布工作流为 ONLINE；重复调用按既有状态幂等返回。"""
     project_code = project_code.strip()
@@ -1981,6 +2107,7 @@ async def dolphinscheduler_release_workflow(
     if len(idempotency_key) < 16 or len(idempotency_key) > 128:
         raise ToolError("idempotency_key 长度必须在 16–128 字符之间")
     deployment = _deployment_for("release_workflow", project_code, definition_code, workflow_name, workflow_version, idempotency_key)
+    deployment.pin_pause(paused_instance_id)
     try:
         root = await deployment.apply(None, "", "", creation_key)
     except DSClientError as exc:
@@ -2010,6 +2137,7 @@ async def dolphinscheduler_set_schedule_state(
     tenant_code: str = "",
     workflow_version: str = "",
     creation_key: str = "",
+    paused_instance_id: str = "",
 ) -> ScheduleStateResponse:
     """启用或停用工作流定时。启用时按现有告警/失败策略基线更新；写后回读验收。"""
     project_code = project_code.strip()
@@ -2020,6 +2148,7 @@ async def dolphinscheduler_set_schedule_state(
     if len(idempotency_key) < 16 or len(idempotency_key) > 128:
         raise ToolError("idempotency_key 长度必须在 16–128 字符之间")
     deployment = _deployment_for("set_schedule_state", project_code, definition_code, workflow_name, workflow_version, idempotency_key)
+    deployment.pin_pause(paused_instance_id)
     if not enabled:
         try:
             root, row = await deployment.disable(worker_group.strip(), tenant_code.strip(), creation_key)

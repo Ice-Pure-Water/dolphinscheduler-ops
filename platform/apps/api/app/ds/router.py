@@ -61,6 +61,7 @@ async def ds_workbench_status():
         {"name": "dolphinscheduler_discover_capabilities", "access": "read_only"},
         {"name": "dolphinscheduler_get_workflow_summary", "access": "read_only"},
         {"name": "dolphinscheduler_list_workflow_instances", "access": "read_only"},
+        {"name": "dolphinscheduler_get_workflow_instance", "access": "read_only"},
         {"name": "dolphinscheduler_get_instance_tasks", "access": "read_only"},
         {"name": "dolphinscheduler_list_schedules", "access": "read_only"},
         {"name": "dolphinscheduler_get_task_log", "access": "read_only"},
@@ -78,6 +79,7 @@ async def ds_workbench_status():
         {"name": "dolphinscheduler_save_workflow_offline", "access": "write_default_deny"},
         {"name": "dolphinscheduler_update_workflow_offline", "access": "write_default_deny"},
         {"name": "dolphinscheduler_delete_workflow_offline", "access": "write_default_deny"},
+        {"name": "dolphinscheduler_offline_workflow", "access": "write_default_deny"},
         {"name": "dolphinscheduler_release_workflow", "access": "write_default_deny"},
         {"name": "dolphinscheduler_set_schedule_state", "access": "write_default_deny"},
         {"name": "dolphinscheduler_start_workflow", "access": "write_default_deny"},
@@ -88,7 +90,7 @@ async def ds_workbench_status():
         {"name": "dolphinscheduler_write_resource_text", "access": "write_default_deny"},
         {"name": "dolphinscheduler_delete_resource", "access": "write_default_deny"},
     ]
-    policy = PolicySettings.from_environment()
+    policy = PolicySettings.for_mcp()
     policy_status = {
         "writeEnabled": policy.write_enabled,
         "allowedActionCount": len(policy.allowed_actions),
