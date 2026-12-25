@@ -86,6 +86,22 @@ def test_resource_policy_requires_exact_prefix_action_and_bound_approval():
     assert service.evaluate_resource(**{**kwargs, "action": "raw_http"}).outcome == "denied"
 
 
+def test_resource_policy_accepts_hdfs_uri_prefix_but_rejects_prefix_sibling():
+    service = PolicyService(_settings(
+        allowed_actions=frozenset({"resource.write"}),
+        allowed_resource_prefixes=frozenset({"hdfs://zgg-prod/dolphinscheduler/root/resources/Legal/"}),
+        approval_required=True,
+    ))
+    kwargs = dict(action="resource.write", project_code="12",
+                  operation_id="onlineCreateResource", baseline_present=True,
+                  idempotency_key="0123456789abcdef", approval_id="a",
+                  proposed_change_digest="new", approval_change_digest="new")
+    base = "hdfs://zgg-prod/dolphinscheduler/root/resources"
+    assert service.evaluate_resource(**kwargs, full_name=base + "/Legal/a.sql").outcome == "allowed"
+    assert service.evaluate_resource(**kwargs, full_name=base + "/Legaltask/a.sql").outcome == "denied"
+    assert service.evaluate_resource(**kwargs, full_name="hdfs://zgg-prod/dolphinscheduler/root/resources/Legal").outcome == "denied"
+
+
 def test_production_requires_approval_even_if_global_approval_disabled():
     service = PolicyService(_settings(approval_required=False, production_projects=frozenset({"12"})))
     decision = _evaluate(service)

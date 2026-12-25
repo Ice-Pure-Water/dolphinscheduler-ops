@@ -52,15 +52,22 @@ HTTP MCP 的 API key 只认证客户端到 MCP 的访问；它不替代 DS Acces
 
 | 写工具 | 用途 | 边界 |
 |---|---|---|
-| `dolphinscheduler_create_project` | 创建指定名称的 DS 项目 | 默认拒绝；需 `project.create` 动作白名单、`DS_ALLOWED_PROJECT_CREATE_NAMES` 精确名称白名单和完全匹配的确认短语 |
+| `dolphinscheduler_create_project` | 创建指定名称的 DS 项目 | 默认拒绝；需 `project.create` 动作白名单、`DS_ALLOWED_PROJECT_CREATE_NAMES` 精确名称白名单，调用即确认指定名称 |
 | `dolphinscheduler_create_workflow_offline` | 按步骤创建 OFFLINE 工作流；首批支持 SQL、SHELL、SUB_PROCESS | 默认拒绝；需 `definition.create` 动作白名单、项目白名单与新建工作流名称白名单 `DS_ALLOWED_WORKFLOW_CREATE_NAMES`；幂等，不覆盖 |
 | `dolphinscheduler_save_workflow_offline` | 核对既有 OFFLINE 工作流与步骤一致 | 目标不存在或定义不一致时拒绝，不覆盖其他工作流 |
 | `dolphinscheduler_update_workflow_offline` | 更新 OFFLINE 工作流中 SQL/SHELL/SUB_PROCESS 的类型参数 | 默认拒绝；保留其他任务和 DAG；要求无活动实例、版本基线一致和写后回读 |
 | `dolphinscheduler_delete_workflow_offline` | 删除 OFFLINE 工作流 | 默认拒绝；要求无活动实例、无调度、无共享任务、且项目内无 SUB_PROCESS 引用；`expected_instance_count` 必须等于当前可见历史实例数，写前再次扫描引用；定义读取不完整时拒绝 |
+| `dolphinscheduler_offline_workflow` | 下线已有工作流 | 需 `definition.offline`、项目和工作流白名单、精确版本及已停用的定时，回读版本和调度 |
 | `dolphinscheduler_release_workflow` | 发布工作流为 ONLINE | 默认拒绝；需 `definition.release` 动作白名单与项目/工作流白名单；幂等 |
 | `dolphinscheduler_set_schedule_state` | 启用或停用工作流定时 | 默认拒绝；需 `schedule.create/update/online/offline` 动作白名单；按现有告警/失败策略基线更新并写后回读验收，多条调度时拒绝自动变更 |
 
-SQL/SHELL/SUB_PROCESS 是当前适配的工作流写任务类型；其他任务类型只读观察，未知类型不允许写入。所有写工具还需通过服务端 `DS_WRITE_ENABLED`、项目/工作流/动作 allowlist 和审批策略；审批拒绝或过期会把未执行作业置为 `failed`，派发失败/回执不明置为 `reconcile_required`，写后回读验收未通过时停止并保留证据，不盲目重试。
+维护定义时默认拒绝暂停实例。停用或恢复定时、下线、更新任务及发布可以显式指定 `paused_instance_id` 和 `workflow_version`。只允许一条已暂停实例，必须逐次核对其全部任务归属和状态，仅接受 SUCCESS 与 PAUSE 且至少有一项 PAUSE。服务端核对动作授权、额度和实例状态。新 MCP 调用即确认当前请求，由 DS 账号权限决定能否执行。已进入审批的历史作业不会自动批准或重放。不会恢复实例，也不放宽新启动、回滚或删除的检查。
+
+SQL/SHELL/SUB_PROCESS 支持更新参数。`SWITCH` 仅支持用 `remapTargets` 将单个失效编号映射到已存在的直接下游，条件、顺序和默认分支属性保持不变。重建任务时禁止直接替换 SWITCH 的下游节点。其余未适配类型只读。
+
+`start_workflow` 的接续模式要求明确版本、`paused_instance_id`、`start_task_code` 和 `replay_outputs`（输出名到已成功的上游任务实例 ID）。只支持单链上游、同名同类型且原先已成功的起点。用 `preview_only=true` 检查参数长度和数组数量，再用同一组请求和 `expected_replay_digest` 启动新版的起点与下游。原实例保持暂停，禁止并行恢复。运行批次的持有权和有效期仍需业务侧核实。提交后仅按 trigger 轮询，回读延迟不重发启动。
+
+所有写工具还需通过服务端 `DS_WRITE_ENABLED`、项目/工作流/动作 allowlist 和额度校验。全局审批开关与生产项目标记不会为新 MCP 调用创建审批单，生产项目仍受专用频率限制。派发失败/回执不明置为 `reconcile_required`，写后回读验收未通过时停止并保留证据，不盲目重试。
 
 只读工具包括工作流/任务历史版本、项目内任务类型观察、资源列表和脱敏文本摘要、实例诊断以及业务结果验证。实例诊断只汇总定义/实例/任务状态，不自动修改 DS。业务验证仅调用服务端显式注册的 Python validator；未注册时返回 `unverified`，不接受模型提供的 SQL。
 
@@ -80,7 +87,7 @@ SQL/SHELL/SUB_PROCESS 是当前适配的工作流写任务类型；其他任务�
 
 `SHELL` 保持兼容现有 `command` 字段；`SUB_PROCESS` 使用 `task_type` 和 `task_params.processDefinitionCode`。全局参数示例：`[{"prop":"run_date","value":"$[yyyyMMdd]","direct":"IN","type":"VARCHAR"}]`。更新任务参数时，`task_updates` 项包含 `task_code`、`task_type` 和字段白名单内的 `patch`，例如切换子流程 code：`{"task_code":"<task code>","task_type":"SUB_PROCESS","patch":{"processDefinitionCode":123456789}}`。目标子流程必须属于同项目且可读取。
 
-创建步骤可传 `description`、`environment_code`、`fail_retry_times` 和 `fail_retry_interval`（分钟）。模板使用 BATCH 和 NO 缓存。创建后按 code 回读任务执行配置。发布新流程使用已验收的创建幂等键作为 `creation_key`，服务端仍校验项目、名称、动作和审批。调度权限独立控制。命中 `10001` 时按 `references/update-failure-diagnosis.md` 核对最终任务和关系 JSON。
+创建步骤可传 `description`、`environment_code`、`fail_retry_times` 和 `fail_retry_interval`（分钟）。模板使用 BATCH 和 NO 缓存。创建后按 code 回读任务执行配置。发布新流程使用已验收的创建幂等键作为 `creation_key`，服务端仍校验项目、名称与动作。调度权限独立控制。命中 `10001` 时按 `references/update-failure-diagnosis.md` 核对最终任务和关系 JSON。
 
 ## 运行优化和热加载
 
@@ -107,3 +114,7 @@ HTTP MCP 提供：
 4. Token 不出现在客户端配置、模型上下文、返回内容或日志中。
 5. 未授权客户端收到 401。
 6. DS 账号无权限时保留 DS 的 401/403，不切换身份或扩大范围。
+
+### 按实例 ID 查询
+
+已知项目、工作流和实例 ID 时，可用 `dolphinscheduler_get_workflow_instance` 读取状态、工作流版本和执行时间。工具通过 DS 核对归属，仅返回摘要字段，变量池和任务参数不包含在结果中。

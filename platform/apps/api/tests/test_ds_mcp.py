@@ -18,6 +18,7 @@ def test_mcp_registers_named_reads_and_default_deny_project_create():
         "dolphinscheduler_update_workflow_offline",
         "dolphinscheduler_delete_workflow_offline",
         "dolphinscheduler_release_workflow",
+        "dolphinscheduler_offline_workflow",
         "dolphinscheduler_set_schedule_state",
         "dolphinscheduler_clone_workflow_offline",
         "dolphinscheduler_rollback_workflow_version",
@@ -30,6 +31,7 @@ def test_mcp_registers_named_reads_and_default_deny_project_create():
         "dolphinscheduler_list_workflow_definitions",
         "dolphinscheduler_get_workflow_summary",
         "dolphinscheduler_list_workflow_instances",
+        "dolphinscheduler_get_workflow_instance",
         "dolphinscheduler_get_instance_tasks",
         "dolphinscheduler_list_schedules",
         "dolphinscheduler_get_task_log",
@@ -99,6 +101,7 @@ def test_project_create_policy_status_is_local_and_default_denied(monkeypatch):
     payload = json.loads(result.content[0].text)
     assert payload["projectCreateEnabled"] is False
     assert payload["writeEnabled"] is False
+    assert payload["approvalRequired"] is False
     assert "默认关闭" in payload["reason"]
 
 
@@ -1135,3 +1138,18 @@ def test_resource_read_tools_bound_paths_pages_and_secret_content(monkeypatch):
         asyncio.run(mcp_module.server.call_tool("dolphinscheduler_view_resource", {
             "full_name": "/root/../secret", "tenant_code": "default",
         }))
+
+
+def test_get_workflow_instance_returns_only_summary(monkeypatch):
+    class FakeClient:
+        async def get_workflow_instance(self, project, workflow, instance):
+            assert (project, workflow, instance) == ("10", "20", "30")
+            return {"data": {"id": 30, "processDefinitionCode": 20,
+                             "processDefinitionVersion": 32, "state": "SUCCESS",
+                             "varPool": "private upstream output"}}
+
+    monkeypatch.setattr(mcp_module, "_client", lambda: FakeClient())
+    result = asyncio.run(mcp_module.dolphinscheduler_get_workflow_instance("10", "20", "30"))
+    assert result.processDefinitionVersion == 32
+    assert result.state == "SUCCESS"
+    assert "varPool" not in result.model_dump()

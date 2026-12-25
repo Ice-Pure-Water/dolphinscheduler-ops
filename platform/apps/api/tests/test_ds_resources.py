@@ -96,7 +96,7 @@ def test_resource_text_create_update_delete_are_verified_with_readback(resource)
     engine.dispose()
 
 
-def test_resource_write_rejects_prefix_path_duplicate_and_approval(resource, monkeypatch):
+def test_resource_write_checks_scope_and_uses_call_as_confirmation(resource, monkeypatch):
     fake, engine = resource
     with pytest.raises(ToolError, match="PREFIX"):
         asyncio.run(server.dolphinscheduler_write_resource_text(
@@ -117,13 +117,41 @@ def test_resource_write_rejects_prefix_path_duplicate_and_approval(resource, mon
                               allowed_resource_prefixes=frozenset({"/root/project"}),
                               approval_required=True)
     monkeypatch.setattr(PolicySettings, "from_environment", classmethod(lambda cls: required))
-    with pytest.raises(ToolError, match="审批"):
-        asyncio.run(server.dolphinscheduler_write_resource_text(
-            project_code="12", full_name="/root/project/b.sql", tenant_code="default",
-            content="new", idempotency_key="resource-needs-approval-1"))
-    assert "/root/project/b.sql" not in fake.files
+    result = asyncio.run(server.dolphinscheduler_write_resource_text(
+        project_code="12", full_name="/root/project/b.sql", tenant_code="default",
+        content="new", idempotency_key="resource-confirmed-by-call"))
+    assert result.verified and "/root/project/b.sql" in fake.files
     with server.SessionLocal() as session:
-        assert any(job.status == "approval_required" for job in session.scalars(select(AgentJob)).all())
+        assert all(job.status != "approval_required" for job in session.scalars(select(AgentJob)).all())
+    engine.dispose()
+
+
+def test_resource_hdfs_uri_targets_are_scoped_to_prefix(resource, monkeypatch):
+    fake, engine = resource
+    root = "hdfs://zgg-prod/dolphinscheduler/root/resources"
+    policy = PolicySettings(write_enabled=True, allowed_projects=frozenset({"12"}),
+                            allowed_workflows=frozenset(), production_projects=frozenset(),
+                            allowed_actions=frozenset({"resource.write"}),
+                            allowed_resource_prefixes=frozenset({root + "/Legal/"}),
+                            approval_required=False)
+    monkeypatch.setattr(PolicySettings, "from_environment", classmethod(lambda cls: policy))
+    updated = asyncio.run(server.dolphinscheduler_write_resource_text(
+        project_code="12", full_name=root + "/Legal/a.sql", tenant_code="root",
+        content="SELECT 1", idempotency_key="resource-uri-write-001"))
+    assert updated.verified and updated.fullName == root + "/Legal/a.sql"
+    assert fake.files[root + "/Legal/a.sql"] == "SELECT 1"
+    with pytest.raises(ToolError, match="PREFIX|ALLOWED_RESOURCE"):
+        asyncio.run(server.dolphinscheduler_write_resource_text(
+            project_code="12", full_name=root + "/Legaltask/a.sql", tenant_code="root",
+            content="x", idempotency_key="resource-uri-prefix-001"))
+    with pytest.raises(ToolError, match="路径|资源"):
+        asyncio.run(server.dolphinscheduler_write_resource_text(
+            project_code="12", full_name=root + "/Legal/../escape.sql", tenant_code="root",
+            content="x", idempotency_key="resource-uri-traversal-1"))
+    with pytest.raises(ToolError, match="路径|资源"):
+        asyncio.run(server.dolphinscheduler_write_resource_text(
+            project_code="12", full_name=root + "/Legal/dir/", tenant_code="root",
+            content="x", idempotency_key="resource-uri-directory-1"))
     engine.dispose()
 
 

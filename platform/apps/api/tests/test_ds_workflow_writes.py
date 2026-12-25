@@ -21,6 +21,7 @@ class FakeDS:
         self.updated_resources = ""
         self.schedule = {}
         self.instances = {}
+        self.task_detail_50043 = False
 
     async def check_deployment_contract(self, operation, fields):
         assert operation in {"updateTaskDefinition_1", "genTaskCodeList", "createProcessDefinition", "updateProcessDefinition",
@@ -28,8 +29,18 @@ class FakeDS:
                              "startProcessInstance", "execute_1"}
 
     async def get_task_definition(self, project, code):
+        if self.task_detail_50043:
+            raise DSClientError("business_error", "DS API 返回业务错误码 50043")
         assert code == "101"
-        return {"data": dict(self.docs["44"]["taskDefinitionList"][0], projectCode=12)}
+        task = dict(self.docs["44"]["taskDefinitionList"][0])
+        if not str(task.get("code", "")).startswith("101"):
+            return {"data": task}
+        return {"data": dict(task, projectCode=12, taskParams=json.dumps(task["taskParams"], ensure_ascii=False))}
+
+    async def get_workflow_tasks(self, project, definition):
+        assert definition == "44"
+        rows = deepcopy(self.docs["44"]["taskDefinitionList"])
+        return {"data": [dict(row, projectCode=int(project)) for row in rows]}
 
     async def list_workflow_definitions(self, project, page, size):
         rows = [doc["processDefinition"] for doc in self.docs.values()]
@@ -70,7 +81,16 @@ class FakeDS:
     async def deploy_operation(self, operation, project, target, fields):
         self.calls.append(operation)
         if operation == "genTaskCodeList":
-            return {"data": list(range(101, 101 + fields["genNum"]))}
+            reserved = set()
+            for doc in self.docs.values():
+                reserved.update(str(t.get("code")) for t in doc.get("taskDefinitionList", []))
+            start = 101
+            codes = []
+            while len(codes) < fields["genNum"]:
+                if str(start) not in reserved:
+                    codes.append(start)
+                start += 1
+            return {"data": codes}
         if operation == "startProcessInstance":
             assert fields["execType"] in {"START_PROCESS", "COMPLEMENT_DATA"}
             assert fields["version"] == self.docs[str(fields["processDefinitionCode"])]["processDefinition"]["version"]
@@ -92,34 +112,57 @@ class FakeDS:
         if self.reject:
             raise DSClientError("business_error", "request rejected")
         if operation == "updateTaskDefinition_1":
-            assert target == "101" and set(fields) == {"taskDefinitionJsonObj"}
+            assert target.isdecimal() and set(fields) == {"taskDefinitionJsonObj"}
             task = json.loads(fields["taskDefinitionJsonObj"])
-            assert task["version"] == 1 and task["taskType"] == "SUB_PROCESS"
+            assert task["version"] == 1 and task["taskType"] in {"SUB_PROCESS", "SHELL", "SWITCH"}
             task["version"] += 1
             task["resourceIds"] = self.updated_resources
             task["taskParams"] = json.loads(task["taskParams"])
             doc = self.docs["44"]
-            doc["taskDefinitionList"][0] = task
+            idx = next(i for i, t in enumerate(doc["taskDefinitionList"]) if str(t["code"]) == target)
+            doc["taskDefinitionList"][idx] = task
             doc["processDefinition"]["version"] += 1
-            doc["processTaskRelationList"][0].update(postTaskVersion=2, processDefinitionVersion=2)
+            for rel in doc["processTaskRelationList"]:
+                rel["processDefinitionVersion"] = 2
+                if str(rel.get("postTaskCode")) == target:
+                    rel["postTaskVersion"] = 2
+                if str(rel.get("preTaskCode")) == target:
+                    rel["preTaskVersion"] = 2
             return {"data": 101}
         code = target or ("44" if fields["name"] == "demo" else "77")
-        tasks = json.loads(fields["taskDefinitionJson"])
+        incoming = json.loads(fields["taskDefinitionJson"])
         edges = json.loads(fields["taskRelationJson"])
-        for t in tasks:
+        existing = self.docs.get(code, {}).get("taskDefinitionList", [])
+        tasks_by_code = {str(t.get("code")): deepcopy(t) for t in existing}
+        for t in incoming:
             # DS 3.2 transformTask dereferences getIsCache().getCode().
             assert t.get("isCache") == "NO"
             assert t["taskExecuteType"] == "BATCH"
             t["taskParams"] = json.loads(t["taskParams"])
-            t["version"] = t.get("version", 0) + 1
+            old = tasks_by_code.get(str(t.get("code")))
+            if old is None:
+                t["version"] = 1
+            elif (old.get("taskParams") != t.get("taskParams")
+                  or old.get("description") != t.get("description")
+                  or old.get("name") != t.get("name")
+                  or old.get("taskType") != t.get("taskType")):
+                t["version"] = int(old.get("version", 0)) + 1
+            else:
+                t["version"] = old.get("version", 1)
+            tasks_by_code[str(t.get("code"))] = t
+        ordered = incoming
+        assert {str(t["code"]) for t in ordered} == {str(edge["postTaskCode"]) for edge in edges}
         for edge in edges:
             assert edge["conditionType"] == "NONE"
-            edge["processDefinitionVersion"] = 2 if target else 1
-            edge["postTaskVersion"] = tasks[0]["version"] if target else 1
+            edge["processDefinitionVersion"] = 2 if code in self.docs else 1
+            post = next((t for t in ordered if str(t.get("code")) == str(edge.get("postTaskCode"))), None)
+            pre = next((t for t in ordered if str(t.get("code")) == str(edge.get("preTaskCode"))), None)
+            edge["postTaskVersion"] = post["version"] if post else 1
+            edge["preTaskVersion"] = pre["version"] if pre and edge.get("preTaskCode") else 0
         root = {k: v for k, v in fields.items() if k not in {"taskDefinitionJson", "taskRelationJson"}}
         root.update(id=5, projectCode=project, code=int(code), version=2 if target else 1,
                     releaseState="OFFLINE")
-        self.docs[code] = dict(processDefinition=root, taskDefinitionList=tasks, processTaskRelationList=edges)
+        self.docs[code] = dict(processDefinition=root, taskDefinitionList=ordered, processTaskRelationList=edges)
         return {"data": root}
 
 
@@ -134,7 +177,7 @@ def ds(monkeypatch):
     policy = PolicySettings(write_enabled=True, allowed_projects=frozenset({"12"}),
                             allowed_workflows=frozenset({"44"}), production_projects=frozenset(),
                             allowed_actions=frozenset({"definition.create", "definition.update",
-                                                       "definition.release", "definition.delete",
+                                                       "definition.release", "definition.offline", "definition.delete",
                                                        "workflow.start", "workflow.backfill",
                                                        "instance.pause", "instance.stop", "instance.resume",
                                                        "instance.rerun", "definition.rollback"}),
@@ -147,6 +190,67 @@ def ds(monkeypatch):
 def call(op, **extra):
     return asyncio.run(getattr(server, "dolphinscheduler_" + op)(
         project_code="12", workflow_name="demo", idempotency_key="deployment-test-" + op, **extra))
+
+
+def test_offline_preserves_schedule_and_blocks_unsafe_states(ds):
+    call("create_workflow_offline", steps=[dict(id="a", name="task", dependencies=[], command="true")])
+    call("release_workflow", definition_code="44")
+    ds.calls.clear()
+    ds.schedule["44"] = dict(id=8, processDefinitionCode=44, releaseState="ONLINE")
+    args = dict(definition_code="44", workflow_version="1")
+    with pytest.raises(ToolError, match="调度"):
+        call("offline_workflow", **args)
+    ds.schedule["44"]["releaseState"] = "OFFLINE"
+    with pytest.raises(ToolError, match="版本"):
+        call("offline_workflow", definition_code="44", workflow_version="2")
+    ds.instances["11"] = dict(id=11, processDefinitionCode=44, state="READY_PAUSE")
+    with pytest.raises(ToolError, match="活动实例"):
+        call("offline_workflow", **args)
+    ds.instances["11"]["state"] = "PAUSE"
+    with pytest.raises(ToolError, match="活动实例"):
+        call("offline_workflow", **args)
+    assert ds.calls == []
+    ds.instances.clear()
+    for _ in range(2):
+        result = call("offline_workflow", **args)
+        assert result.verified and result.releaseState == "OFFLINE"
+    assert ds.calls == ["releaseProcessDefinition"]
+    assert ds.schedule["44"]["releaseState"] == "OFFLINE"
+
+
+@pytest.mark.parametrize("approval_required,production", [
+    (False, False),
+    (True, False),
+    (False, True),
+    (True, True),
+])
+def test_offline_pinned_pause_respects_policy(ds, monkeypatch, approval_required, production):
+    from dataclasses import replace
+
+    from app.models import Approval
+
+    call("create_workflow_offline", steps=[dict(id="a", name="task", dependencies=[], command="true")])
+    call("release_workflow", definition_code="44")
+    ds.calls.clear()
+    ds.instances["11"] = dict(id=11, processDefinitionCode=44, state="PAUSE", runTimes=1)
+    args = dict(definition_code="44", workflow_version="1", paused_instance_id="11")
+    tasks = [dict(id=55, state="RUNNING_EXECUTION", processInstanceId=11)]
+
+    async def list_tasks(project, code, instance):
+        assert (project, code, instance) == ("12", "44", "11")
+        return {"data": {"taskList": tasks}}
+
+    monkeypatch.setattr(ds, "list_instance_tasks", list_tasks, raising=False)
+    policy = replace(PolicySettings.from_environment(), approval_required=approval_required,
+                     production_projects=frozenset({"12"}) if production else frozenset())
+    monkeypatch.setattr(PolicySettings, "from_environment", classmethod(lambda cls: policy))
+    with pytest.raises(ToolError, match="任务"):
+        call("offline_workflow", **args)
+    tasks[0]["state"] = "PAUSE"
+    assert call("offline_workflow", **args).releaseState == "OFFLINE"
+    assert ds.calls == ["releaseProcessDefinition"]
+    with server.SessionLocal() as session:
+        assert session.scalar(select(Approval)) is None
 
 
 def test_create_and_replay(ds):
@@ -198,7 +302,11 @@ def parent(ds):
                                releaseState="OFFLINE", locations="[]", globalParams="[]",
                                description="", timeout=0, executionType="PARALLEL"),
         taskDefinitionList=[dict(code=101, version=1, name="sub", taskType="SUB_PROCESS",
-                                 taskParams={"processDefinitionCode": 33}, taskExecuteType="BATCH", isCache="NO")],
+                                 taskParams={"processDefinitionCode": 33}, taskExecuteType="BATCH", isCache="NO",
+                                 projectCode=12, workerGroup="default", environmentCode=-1, timeoutFlag="CLOSE",
+                                 timeoutNotifyStrategy="WARN", timeout=0, delayTime=0, failRetryTimes=0,
+                                 failRetryInterval=0, flag="YES", taskPriority="MEDIUM", taskGroupId=0,
+                                 taskGroupPriority=0, cpuQuota=-1, memoryMax=-1, description="")],
         processTaskRelationList=[dict(preTaskCode=0, preTaskVersion=0, postTaskCode=101,
                                       postTaskVersion=1, conditionType="NONE", conditionParams={})])
 
@@ -214,6 +322,86 @@ def test_change_subprocess_preserves_schedule(ds):
     assert update().verified
     assert ds.docs["44"]["taskDefinitionList"][0]["taskParams"]["processDefinitionCode"] == 22
     assert ds.calls == ["updateTaskDefinition_1"]
+
+
+def test_shell_update_uses_workflow_tasks_when_task_detail_returns_50043(ds):
+    call("create_workflow_offline", steps=[dict(id="s", name="parse", dependencies=[], command="old-script")])
+    ds.task_detail_50043 = True
+    ds.calls.clear()
+    updated = call("update_workflow_offline", definition_code="44", workflow_version="1",
+                   task_updates=[dict(task_code="101", task_type="SHELL", patch={"rawScript": "new-script"})])
+    assert updated.verified and updated.version == "2" and updated.updatedTaskCodes == ["101"]
+    assert ds.calls == ["updateTaskDefinition_1"]
+    task = ds.docs["44"]["taskDefinitionList"][0]
+    assert task["version"] == 2 and task["taskParams"]["rawScript"] == "new-script"
+
+
+def test_recreate_task_code_replaces_broken_shell_node_without_touching_others(ds):
+    call("create_workflow_offline", steps=[
+        dict(id="parse", name="parse", dependencies=[], command="old-script",
+             description="parse"),
+        dict(id="check", name="check", dependencies=["parse"], command="check-script")])
+    old_code = str(ds.docs["44"]["taskDefinitionList"][0]["code"])
+    ds.task_detail_50043 = True
+    ds.schedule["44"] = dict(id=7, processDefinitionCode=44, releaseState="OFFLINE")
+    ds.calls.clear()
+    updated = call("update_workflow_offline", definition_code="44", workflow_version="1",
+                   task_updates=[dict(task_code=old_code, task_type="SHELL", recreate_task_code=True,
+                                      patch={"rawScript": "new-script"})],
+                   paused_instance_id="")
+    assert updated.verified and updated.version == "2"
+    assert updated.updatedTaskCodes != [old_code]
+    assert ds.calls == ["genTaskCodeList", "updateProcessDefinition"]
+    doc = ds.docs["44"]
+    codes = sorted(str(t["code"]) for t in doc["taskDefinitionList"])
+    assert old_code not in codes and len(codes) == 2
+    new_code = updated.updatedTaskCodes[0]
+    new_task = next(t for t in doc["taskDefinitionList"] if str(t["code"]) == new_code)
+    assert new_task["taskParams"]["rawScript"] == "new-script"
+    other = next(t for t in doc["taskDefinitionList"] if str(t["code"]) != new_code)
+    assert other["taskParams"]["rawScript"] == "check-script"
+    assert doc["processDefinition"]["version"] == 2
+    locations = json.loads(doc["processDefinition"]["locations"])
+    assert {str(x["taskCode"]) for x in locations} == set(codes)
+    assert any(str(edge["preTaskCode"]) == new_code and str(edge["postTaskCode"]) == str(other["code"])
+               for edge in doc["processTaskRelationList"])
+
+
+def test_shell_update_uses_single_task_endpoint_and_verifies_readback(ds):
+    call("create_workflow_offline", steps=[dict(id="s", name="parse", dependencies=[], command="old-script")])
+    ds.calls.clear()
+    updated = call("update_workflow_offline", definition_code="44", workflow_version="1",
+                   task_updates=[dict(task_code="101", task_type="SHELL", patch={"rawScript": "new-script"})])
+    assert updated.verified and updated.version == "2" and updated.updatedTaskCodes == ["101"]
+    assert ds.calls == ["updateTaskDefinition_1"]
+    task = ds.docs["44"]["taskDefinitionList"][0]
+    assert task["version"] == 2 and task["taskParams"]["rawScript"] == "new-script"
+    assert task["taskParams"]["localParams"] == [] and task["taskParams"]["resourceList"] == []
+    assert ds.docs["44"]["processDefinition"]["version"] == 2
+
+
+@pytest.mark.parametrize("new_code", ["102", "999"])
+def test_switch_only_repairs_dangling_targets(ds, new_code):
+    parent(ds)
+    doc = ds.docs["44"]
+    node = doc["taskDefinitionList"][0]
+    node.update(taskType="SWITCH", taskParams={"localParams": [], "switchResult": {
+        "nextNode": [103], "dependTaskList": [{"condition": "x == 0", "nextNode": ["777"]}]}})
+    for code in (102, 103):
+        doc["taskDefinitionList"].append(dict(node, code=code, taskType="SHELL",
+                                              taskParams={"rawScript": "true"}))
+        doc["processTaskRelationList"].append(dict(preTaskCode=101, preTaskVersion=1,
+            postTaskCode=code, postTaskVersion=1, conditionType="NONE", conditionParams={}))
+    args = dict(definition_code="44", workflow_version="1", task_updates=[dict(
+        task_code="101", task_type="SWITCH", patch={"remapTargets": {"777": new_code}})])
+    if new_code == "999":
+        with pytest.raises(ToolError, match="SWITCH"):
+            call("update_workflow_offline", **args)
+        assert not ds.calls
+        return
+    assert call("update_workflow_offline", **args).verified
+    switch = doc["taskDefinitionList"][0]["taskParams"]["switchResult"]
+    assert switch == {"nextNode": [103], "dependTaskList": [{"condition": "x == 0", "nextNode": ["102"]}]}
 
 
 def test_real_resource_drift_still_blocks_acceptance(ds):
@@ -339,16 +527,54 @@ def test_schedule_disable_has_terminal_audit(ds, monkeypatch, failure):
         assert audit.error_code == ("outcome_unknown" if failure else None)
 
 
-def test_approval_is_bound_to_live_definition(ds, monkeypatch):
+def legacy_approval_policy(monkeypatch):
+    """仅用于构造升级前已有的待审批作业。"""
     from dataclasses import replace
+
+    policy = replace(PolicySettings.from_environment(), approval_required=True)
+    monkeypatch.setattr(server, "_mcp_policy", lambda: policy)
+
+
+def test_batch_denied_before_requesting_approval_when_quota_insufficient(ds, monkeypatch):
+    from dataclasses import replace
+    from app.models import Approval
+
+    policy = replace(PolicySettings.from_environment(), approval_required=True, hourly_action_limit=1)
+    monkeypatch.setattr(PolicySettings, "from_environment", classmethod(lambda cls: policy))
+    with pytest.raises(ToolError, match="额度"):
+        call("create_workflow_offline", steps=[dict(id="a", name="task", dependencies=[], command="true")])
+    assert not ds.calls
+    with server.SessionLocal() as session:
+        assert session.scalar(select(Approval)) is None
+
+
+def test_pending_approval_keeps_same_job_after_policy_change(ds, monkeypatch):
+    from app.models import Approval
+
+    parent(ds)
+    original = server._mcp_policy
+    legacy_approval_policy(monkeypatch)
+    with pytest.raises(ToolError, match="需要审批") as first:
+        call("release_workflow", definition_code="44")
+    monkeypatch.setattr(server, "_mcp_policy", original)
+    with pytest.raises(ToolError, match="审批尚未通过") as retry:
+        call("release_workflow", definition_code="44")
+    with server.SessionLocal() as session:
+        approval = session.scalars(select(Approval)).one()
+        assert approval.job_id in str(first.value) and approval.job_id in str(retry.value)
+        assert approval.status == "pending"
+    assert not ds.calls
+
+
+def test_approval_is_bound_to_live_definition(ds, monkeypatch):
     from app.ds.jobs import decide_approval
     from app.models import Approval
     parent(ds)
-    policy = PolicySettings.from_environment()
-    monkeypatch.setattr(PolicySettings, "from_environment", classmethod(
-        lambda cls: replace(policy, approval_required=True)))
+    original = server._mcp_policy
+    legacy_approval_policy(monkeypatch)
     with pytest.raises(ToolError, match="审批"):
         call("release_workflow", definition_code="44")
+    monkeypatch.setattr(server, "_mcp_policy", original)
     with server.SessionLocal() as session:
         decide_approval(session, session.scalar(select(Approval)), decision="approved", decided_by="reviewer")
         session.commit()
@@ -393,15 +619,14 @@ def test_step_error_does_not_include_supplied_content(ds):
     assert "SENSITIVE_SENTINEL" not in str(exc.value)
 
 def test_rejected_approval_is_terminal_and_does_not_dispatch(ds, monkeypatch):
-    from dataclasses import replace
     from app.ds.jobs import decide_approval
     from app.models import Approval
     parent(ds)
-    policy = PolicySettings.from_environment()
-    monkeypatch.setattr(PolicySettings, "from_environment", classmethod(
-        lambda cls: replace(policy, approval_required=True)))
+    original = server._mcp_policy
+    legacy_approval_policy(monkeypatch)
     with pytest.raises(ToolError, match="审批"):
         call("release_workflow", definition_code="44")
+    monkeypatch.setattr(server, "_mcp_policy", original)
     with server.SessionLocal() as session:
         decide_approval(session, session.scalar(select(Approval)), decision="rejected",
                         decided_by="reviewer", note="not approved")
@@ -452,6 +677,25 @@ def test_rollback_requires_offline_version_contract_and_readback(ds):
             workflow_version="1", idempotency_key="rollback-version-key-02"))
 
 
+def test_start_waits_for_trigger_without_second_submission(ds, monkeypatch):
+    parent(ds)
+    ds.docs["44"]["processDefinition"]["releaseState"] = "ONLINE"
+    lookup = ds.list_instances_by_trigger
+    reads = []
+
+    async def delayed(project, trigger):
+        reads.append(trigger)
+        if len(reads) == 1:
+            return {"data": []}
+        return await lookup(project, trigger)
+
+    monkeypatch.setattr(ds, "list_instances_by_trigger", delayed)
+    result = call("start_workflow", definition_code="44")
+    assert result.instanceIds == ["9001"] and result.verified
+    assert reads == ["77", "77"]
+    assert ds.calls == ["startProcessInstance"]
+
+
 def test_start_and_backfill_require_offline_gate_and_trigger_readback(ds):
     parent(ds)
     ds.docs["44"]["processDefinition"]["releaseState"] = "ONLINE"
@@ -468,6 +712,44 @@ def test_start_and_backfill_require_offline_gate_and_trigger_readback(ds):
     assert backfill.backfill and backfill.instanceIds == ["9001"]
 
 
+@pytest.mark.parametrize("state", ["SUCCESS", "RUNNING_EXECUTION"])
+def test_restart_with_upstream_outputs(ds, monkeypatch, state):
+    call("create_workflow_offline", steps=[
+        dict(id="s", name="source", dependencies=[], command="source"),
+        dict(id="p", name="parse", dependencies=["s"], command="parse"),
+        dict(id="w", name="write", dependencies=["p"], command="write")])
+    doc = ds.docs["44"]
+    doc["processDefinition"]["releaseState"] = "ONLINE"
+    doc["taskDefinitionList"][0]["taskParams"]["localParams"] = [
+        {"prop": "file_count", "direct": "OUT", "type": "VARCHAR"}]
+    ds.instances["11"] = dict(id=11, state="PAUSE", processDefinitionCode=44, runTimes=1)
+    async def tasks(project, code, instance):
+        return {"data": {"taskList": [
+            dict(id=1, processInstanceId=11, name="source", taskType="SHELL", state=state,
+                 varPool=json.dumps([{"prop": "file_count", "value": "17"}])),
+            dict(id=2, processInstanceId=11, name="parse", taskType="SHELL", state="SUCCESS"),
+            dict(id=3, processInstanceId=11, name="write", taskType="SHELL", state="PAUSE")]}}
+    monkeypatch.setattr(ds, "list_instance_tasks", tasks, raising=False)
+    original = ds.deploy_operation
+    async def submit(op, project, target, fields):
+        assert fields["taskDependType"] == "TASK_POST" and fields["startNodeList"] == "102"
+        assert json.loads(fields["startParams"]) == {"file_count": "17"}
+        return await original(op, project, target, fields)
+    ds.deploy_operation = submit
+    ds.calls.clear()
+    args = dict(definition_code="44", workflow_version="1", paused_instance_id="11",
+                start_task_code="102", replay_outputs={"file_count": "1"})
+    if state == "SUCCESS":
+        preview = call("start_workflow", preview_only=True, **args)
+        assert not preview.accepted and not ds.calls
+        assert call("start_workflow", expected_replay_digest=preview.replayDigest, **args).verified
+        assert ds.calls == ["startProcessInstance"]
+    else:
+        with pytest.raises(ToolError, match="任务"):
+            call("start_workflow", **args)
+        assert not ds.calls
+
+
 def test_instance_action_is_state_checked_and_verified(ds):
     parent(ds)
     ds.instances["9001"] = {"id": 9001, "processDefinitionCode": 44,
@@ -476,7 +758,14 @@ def test_instance_action_is_state_checked_and_verified(ds):
     assert paused.accepted and paused.transitionConfirmed and paused.stateAfter == "PAUSE"
     with pytest.raises(ToolError, match="不兼容"):
         call("instance_action", definition_code="44", instance_id="9001", action="pause")
-    assert ds.calls == ["execute_1"]
+    with pytest.raises(ToolError, match="不兼容"):
+        call("instance_action", definition_code="44", instance_id="9001", action="stop")
+    ds.instances["9001"]["state"] = "READY_PAUSE"
+    stopped = asyncio.run(server.dolphinscheduler_instance_action(
+        project_code="12", definition_code="44", workflow_name="demo", instance_id="9001",
+        action="stop", idempotency_key="instance-action-stop-key-01"))
+    assert stopped.accepted and stopped.transitionConfirmed and stopped.stateAfter == "STOP"
+    assert ds.calls == ["execute_1", "execute_1"]
 
 
 def test_clone_workflow_preserves_supported_nodes_and_layout(ds):

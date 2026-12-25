@@ -77,7 +77,11 @@ DS_MCP_SOURCE_REPAIR_ENABLED=true
 
 ## DS 写入边界
 
-项目创建、工作流创建/任务参数更新/删除、发布、调度、实例生命周期、历史版本切换和资源写入由服务端策略和具名工具控制。工作流写入首批支持 SQL、SHELL、SUB_PROCESS；未知类型只读。新增版本历史、资源只读、实例诊断和业务验证器工具；无注册业务验证器时结果为 `unverified`。启动/补数/实例动作、克隆、回滚和资源写入均默认拒绝，仍受 DS_WRITE_ENABLED、项目/工作流/动作 allowlist 与审批策略控制。独立审批 API 使用 `DS_APPROVAL_API_KEY`/`DS_APPROVER_IDS`，与 DS Token 分离；过期作业仅转入 reconcile，不自动重试未知写入。资源删除前核对工作流引用及完整分页，回读不确定时停止并保留核对记录。
+项目创建、工作流创建/任务参数更新/删除、发布、调度、实例生命周期、历史版本切换和资源写入由服务端策略和具名工具控制。工作流写入首批支持 SQL、SHELL、SUB_PROCESS；未知类型只读。新增版本历史、资源只读、实例诊断和业务验证器工具；无注册业务验证器时结果为 `unverified`。启动/补数/实例动作、克隆、回滚和资源写入均默认拒绝，仍受 DS_WRITE_ENABLED、项目/工作流/动作 allowlist 与额度限制。具名 MCP 调用即确认当前操作，按服务端 DS Token 的账号权限执行，不再为生产项目或全局审批配置生成独立审批。历史待审批作业不会自动执行。独立审批 API 使用 `DS_APPROVAL_API_KEY`/`DS_APPROVER_IDS`，与 DS Token 分离；过期作业仅转入 reconcile，不自动重试未知写入。资源删除前核对工作流引用及完整分页，回读不确定时停止并保留核对记录。
+
+## MCP 升级验收
+
+部署新提交并重启常驻 MCP 服务后，从实际客户端重新连接并查询工具清单。确认 `dolphinscheduler_offline_workflow` 和 `dolphinscheduler_get_workflow_instance` 可见，再使用已知项目、工作流及实例 ID 做一次只读查询，核对实例状态和定义版本。工作流下线前先停用关联调度，工具会在写入后回读发布状态。接续启动先用 `preview_only` 核对上游输出和摘要，再携带 `expected_replay_digest` 提交。
 
 ## 本地验证
 
