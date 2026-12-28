@@ -51,19 +51,27 @@ class PolicySettings:
 
     @classmethod
     def from_environment(cls) -> "PolicySettings":
-        def csv(name: str) -> frozenset[str]:
+        from app.mcp.ds_context import get_request_ds_config
+
+        request_config = get_request_ds_config()
+
+        def csv(name: str, override: frozenset[str] | None) -> frozenset[str]:
+            if override is not None:
+                return override
             return frozenset(value.strip() for value in os.getenv(name, "").split(",") if value.strip())
 
+        request_write_enabled = request_config.write_enabled if request_config else None
         return cls(
-            write_enabled=os.getenv("DS_WRITE_ENABLED", "false").lower() == "true",
-            allowed_projects=csv("DS_ALLOWED_PROJECT_CODES"),
-            allowed_workflows=csv("DS_ALLOWED_WORKFLOW_CODES"),
-            allowed_workflow_create_names=csv("DS_ALLOWED_WORKFLOW_CREATE_NAMES"),
-            allowed_resource_prefixes=csv("DS_ALLOWED_RESOURCE_PREFIXES"),
+            write_enabled=(request_write_enabled if request_write_enabled is not None
+                           else os.getenv("DS_WRITE_ENABLED", "false").lower() == "true"),
+            allowed_projects=csv("DS_ALLOWED_PROJECT_CODES", request_config.allowed_project_codes if request_config else None),
+            allowed_workflows=csv("DS_ALLOWED_WORKFLOW_CODES", request_config.allowed_workflow_codes if request_config else None),
+            allowed_workflow_create_names=csv("DS_ALLOWED_WORKFLOW_CREATE_NAMES", request_config.allowed_workflow_create_names if request_config else None),
+            allowed_resource_prefixes=csv("DS_ALLOWED_RESOURCE_PREFIXES", request_config.allowed_resource_prefixes if request_config else None),
             resource_delete_global_scan_confirmed=os.getenv("DS_RESOURCE_DELETE_GLOBAL_SCAN_CONFIRMED", "false").strip().lower() in {"true", "1", "yes"},
-            allowed_actions=csv("DS_ALLOWED_WRITE_ACTIONS"),
-            production_projects=csv("DS_PRODUCTION_PROJECT_CODES"),
-            allowed_project_create_names=csv("DS_ALLOWED_PROJECT_CREATE_NAMES"),
+            allowed_actions=csv("DS_ALLOWED_WRITE_ACTIONS", request_config.allowed_actions if request_config else None),
+            production_projects=csv("DS_PRODUCTION_PROJECT_CODES", None),
+            allowed_project_create_names=csv("DS_ALLOWED_PROJECT_CREATE_NAMES", request_config.allowed_project_create_names if request_config else None),
             project_create_contract_reviewed=os.getenv("DS_PROJECT_CREATE_CONTRACT_REVIEWED", "false").lower() == "true",
             approval_required=os.getenv("DS_APPROVAL_REQUIRED", "true").lower() != "false",
             hourly_action_limit=_positive_int("DS_HOURLY_ACTION_LIMIT", 20),

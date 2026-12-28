@@ -43,8 +43,18 @@ class DSSettings:
     def from_environment(cls) -> DSSettings | None:
         import os
 
-        api_url = os.getenv("DS_API_URL", "").strip()
-        access_token = os.getenv("DS_ACCESS_TOKEN", "").strip()
+        from app.mcp.ds_context import get_request_ds_config
+
+        request_config = get_request_ds_config()
+        request_url = request_config.api_url if request_config else None
+        request_token = request_config.access_token if request_config else None
+        if bool(request_url) != bool(request_token):
+            raise DSClientError("incomplete_request_configuration", "x-ds-api-url 和 x-ds-access-token 必须同时提供")
+        if request_url and request_token:
+            api_url, access_token = request_url, request_token
+        else:
+            api_url = os.getenv("DS_API_URL", "").strip()
+            access_token = os.getenv("DS_ACCESS_TOKEN", "").strip()
         if not api_url and not access_token:
             return None
         if not api_url or not access_token:

@@ -16,6 +16,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from app.mcp.ds_context import parse_request_ds_config, reset_request_ds_config, set_request_ds_config
 from app.mcp.runtime import MAX_REQUEST_BODY_SIZE, RuntimeController
 from app.mcp.server import server
 from app.mcp.source_repair import repair_and_upload
@@ -38,6 +39,8 @@ class ApiKeyAndMetricsMiddleware(BaseHTTPMiddleware):
                 authorization = request.headers.get("authorization", "")
                 if authorization.lower().startswith("bearer "):
                     supplied = authorization[7:].strip()
+            if not supplied:
+                supplied = request.query_params.get("key", "") or request.query_params.get("api_key", "")
             valid = bool(supplied) and hmac.compare_digest(supplied.encode("utf-8"), config.api_key.encode("utf-8"))
             if not valid:
                 return JSONResponse({"error": "未授权：请提供有效的 MCP API Key。"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
@@ -52,12 +55,19 @@ class ApiKeyAndMetricsMiddleware(BaseHTTPMiddleware):
                 if len(body) > config.max_request_body_size:
                     self.controller.record(1.0, 413)
                     return JSONResponse({"error": "请求正文超过允许的大小上限。"}, status_code=413)
+        try:
+            request_config = parse_request_ds_config(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        context_token = set_request_ds_config(request_config)
         started = time.perf_counter()
         try:
             response = await call_next(request)
         except Exception:
             self.controller.record((time.perf_counter() - started) * 1000, 500)
             raise
+        finally:
+            reset_request_ds_config(context_token)
         self.controller.record((time.perf_counter() - started) * 1000, response.status_code)
         return response
 

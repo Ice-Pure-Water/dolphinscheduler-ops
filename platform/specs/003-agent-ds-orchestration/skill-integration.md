@@ -42,7 +42,11 @@ DS_ACCESS_TOKEN='<DS Access Token>' \
 uv run --project apps/api uvicorn app.mcp.http_server:app --host 0.0.0.0 --port 8790
 ```
 
-HTTP MCP 的 API key 只认证客户端到 MCP 的访问；它不替代 DS Access Token，也不改变 DS ACL。
+HTTP MCP 的 API key 只认证客户端到 MCP 的访问；它不替代 DS Access Token，也不改变 DS ACL。客户端可选用 `x-api-key` 或 `Authorization: Bearer` 传递 MCP key；也接受 `?key=` 或 `?api_key=`，供只能配置 URL 的客户端使用。URL 查询参数可能进入代理访问日志，部署方应结合网络边界和日志策略评估后选择传递方式。
+
+MCP HTTP 入口支持每请求 DS 配置头：`x-ds-api-url`、`x-ds-access-token`、`x-ds-write-enabled`、`x-ds-allowed-write-actions`、`x-ds-allowed-project-codes`、`x-ds-allowed-workflow-codes`、`x-ds-allowed-workflow-create-names`、`x-ds-allowed-project-create-names`、`x-ds-allowed-resource-prefixes`。连接地址与 Token 必须成对传入；请求级字段覆盖对应进程环境值，未传的策略白名单沿用进程配置。白名单为逗号分隔值，各值先 URL 解码。
+
+这些字段属于 MCP 服务端协议能力。具体客户端或编排软件需要自行实现配置管理、凭据保护和请求头注入；本协议不代表某个产品已支持该适配，也不规定其用户界面或存储方式。
 
 ## 具名工具边界
 

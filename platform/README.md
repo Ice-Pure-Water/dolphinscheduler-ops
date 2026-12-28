@@ -35,6 +35,22 @@ URL: http://<MCP_HOST>:8790/mcp
 Header: Authorization: Bearer <DS_MCP_HTTP_API_KEY>
 ```
 
+MCP HTTP 入口可按请求接收以下可选 DS 配置头。请求头存在时覆盖对应进程环境值；未提供的策略头沿用服务端环境配置。`x-ds-api-url` 与 `x-ds-access-token` 必须成对提供。白名单头使用逗号分隔；每个条目会先做 URL 解码，便于传递含中文或逗号编码的名称。
+
+| 请求头 | 用途 |
+|---|---|
+| `x-ds-api-url` | 本请求使用的 DS API 地址 |
+| `x-ds-access-token` | 本请求使用的 DS Access Token |
+| `x-ds-write-enabled` | 本请求写入总开关，值为 `true` 或 `false` |
+| `x-ds-allowed-write-actions` | 本请求允许的写动作 |
+| `x-ds-allowed-project-codes` | 本请求允许的项目编码 |
+| `x-ds-allowed-workflow-codes` | 本请求允许的工作流编码 |
+| `x-ds-allowed-workflow-create-names` | 本请求允许新建的工作流名称 |
+| `x-ds-allowed-project-create-names` | 本请求允许新建的项目名称 |
+| `x-ds-allowed-resource-prefixes` | 本请求允许的资源路径前缀 |
+
+这些是 MCP 服务端接受的协议字段。各 MCP 客户端或上游编排产品是否支持收集用户配置并注入这些请求头，由对应产品自行适配；本仓库不假设特定产品已经支持。
+
 HTTP 入口支持：
 
 - `/healthz`：服务健康与运行优化摘要（同样要求 API key）
@@ -42,7 +58,7 @@ HTTP 入口支持：
 - `/admin/reload`：重新加载 runtime JSON 配置
 - `/admin/source/repair`：受控源码修复上传，默认关闭；忽略调用方的跳过测试参数
 
-`DS_API_URL` 和 `DS_ACCESS_TOKEN` 只存在于 MCP 服务端运行环境，不能写进 Data Loop MCP 配置、客户端配置、模型上下文或日志。
+未使用请求级 DS 请求头时，`DS_API_URL` 和 `DS_ACCESS_TOKEN` 从 MCP 服务端运行环境读取。若上游客户端负责提供请求级配置，应通过受保护的连接传递，并由客户端适配层负责安全存储与注入；MCP 不规定该适配层的产品配置方式。
 
 ## 客户端和账号边界
 
