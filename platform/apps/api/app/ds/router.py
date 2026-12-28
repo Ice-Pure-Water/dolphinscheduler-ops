@@ -155,7 +155,7 @@ def decide_job_approval(
             decide_approval(session, approval, decision=body.decision, decided_by=body.approver_id)
             session.commit()
         except JobConflict as exc:
-            # decide_approval can persist an expired/stale decision before it raises.
+            # decide_approval 可能先持久化已过期或过时的审批决定，再抛出异常。
             session.commit()
             raise HTTPException(status_code=409, detail={"code": "approval_conflict", "message": str(exc)}) from exc
         return {"jobId": job.id, "jobStatus": job.status, "approvalId": approval.id,

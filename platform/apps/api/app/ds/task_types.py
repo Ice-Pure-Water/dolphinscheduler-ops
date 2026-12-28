@@ -98,7 +98,7 @@ class TaskTypeRegistry:
             except ValueError as exc:
                 raise TaskTypeError("taskParams 不是有效 JSON，拒绝重建") from exc
             self.validate_write(task_type, parsed)
-            # Preserve the DS string encoding when no explicit taskParams patch occurred.
+            # 未显式修改 taskParams 时，保留 DS 返回的原始字符串编码。
             if "taskParams" not in patch:
                 updated["taskParams"] = params
         elif isinstance(params, dict):

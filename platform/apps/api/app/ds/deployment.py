@@ -253,7 +253,7 @@ def definition_fields(name, steps, codes, worker, *, description='', global_para
         tasks.append(dict(code=code, name=step.name, taskType=step.task_type,
                           taskParams=json.dumps(task_params, ensure_ascii=False),
                           taskPriority='MEDIUM', workerGroup=worker or 'default', flag='YES',
-                          # DS 3.2 transformTask calls getIsCache().getCode() without a null check.
+                          # DS 3.2 的 transformTask 未做空值检查便调用 getIsCache().getCode()。
                           isCache='NO', taskExecuteType='BATCH', description=step.description,
                           failRetryTimes=step.fail_retry_times, failRetryInterval=step.fail_retry_interval,
                           timeoutFlag='CLOSE', timeoutNotifyStrategy='WARN', timeout=0,
@@ -681,9 +681,8 @@ class Deployment:
                 raise ToolError('任务详情响应结构无效')
             return detail
         except DSClientError as exc:
-            # This DS 3.2 deployment returns 50043 from queryTaskDefinitionDetail for
-            # several tasks. Cross-check with the reviewed workflow task-list read,
-            # never treat it as proof that the task is missing.
+            # 当前 DS 3.2 部署对部分任务的 queryTaskDefinitionDetail 返回 50043。
+            # 必须与已核验的工作流任务列表交叉检查，不能据此断定任务不存在。
             if exc.code != 'business_error' or exc.message != 'DS API 返回业务错误码 50043':
                 raise
         payload = await self.client.get_workflow_tasks(self.project, self.code)
@@ -1040,8 +1039,8 @@ class Deployment:
             'executionType': process_definition.get('executionType') or 'PARALLEL',
         }
         operation, target = 'updateProcessDefinition', self.code
-        # Single-task endpoint preserves other tasks, global params, and schedule.
-        # A failed workflow-level PUT must not be replayed; use its own version/key.
+        # 单任务接口会保留其他任务、全局参数和调度。
+        # 工作流级 PUT 失败后不得重放；单任务更新必须使用独立版本与幂等键。
         if len(updates) == 1:
             target = updates[0].task_code
             if not any(str(edge.get("postTaskCode")) == target for edge in source_relations):
@@ -1076,7 +1075,7 @@ class Deployment:
         try:
             result = await self.send(operation, fields, target)
         except DSClientError as exc:
-            # A rejected or interrupted PUT may still have changed the remote object.
+            # 被拒绝或中断的 PUT 仍可能已修改远端对象。
             try:
                 observed = (await self.client.get_workflow_definition(self.project, self.code))['data']
                 state = '定义未变' if observed == data else '定义有变更'
@@ -1100,8 +1099,8 @@ class Deployment:
         for task in after_tasks:
             code = str(task['code'])
             original = task_by_code[code]
-            # DS recomputes resourceIds on a single task update. Empty bindings
-            # may round-trip as "" even if the workflow log originally used null.
+            # DS 在单任务更新时会重新计算 resourceIds。即使工作流日志原先是 null，
+            # 空资源绑定回读时也可能变成空字符串。
             ignored = {'id', 'version', 'taskParams', 'userId', 'dependence'}
             if (operation == 'updateTaskDefinition_1' and code == target
                     and original.get('resourceIds') in (None, '') and task.get('resourceIds') in (None, '')

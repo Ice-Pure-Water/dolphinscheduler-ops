@@ -1,7 +1,7 @@
-"""Read-only MCP surface for the configured DolphinScheduler instance.
+"""为已配置的 DolphinScheduler 实例提供具名 MCP 工具。
 
-Run as a local stdio server with ``uv run --project apps/api python -m app.mcp.server``.
-The transport is intentionally not an unauthenticated network listener.
+可通过 ``uv run --project apps/api python -m app.mcp.server`` 启动本机 stdio 服务。
+本模块不会启动未认证的网络监听器。
 """
 
 from __future__ import annotations
@@ -26,9 +26,9 @@ from app.models import AgentJob, AuditEvent
 
 
 server = MCPServer(
-    "DolphinScheduler Agent",
-    title="DolphinScheduler Agent Tools",
-    instructions="Only query explicitly selected DS objects. Results are summaries from DS APIs; unknown or incomplete data must remain unknown.",
+    "DolphinScheduler 运维",
+    title="DolphinScheduler 运维工具",
+    instructions="只查询用户明确指定的 DS 对象。结果是 DS API 返回的摘要；未知或不完整的数据必须如实标记为未知，不得推断补全。写操作必须满足服务端策略并回读验收。",
     version="0.1.0",
 )
 _cached_client: DolphinSchedulerClient | None = None
@@ -826,8 +826,7 @@ def _version_page(payload: Any, project_code: str, page_no: int, page_size: int,
 
 
 def _record_tool_audit(tool_name: str, outcome: str) -> None:
-    # MCP is commonly launched as a separate process. Create the local schema if
-    # the API service has not been started yet; record only tool/outcome metadata.
+    # MCP 通常作为独立进程启动。若 API 服务尚未创建本地 schema，则在此创建；审计记录只保存工具名和执行结果元数据。
     Base.metadata.create_all(engine)
     with SessionLocal() as session:
         session.add(AuditEvent(object_type="ds_mcp_tool", object_id="dolphinscheduler", action=tool_name, detail=outcome[:80]))
@@ -875,7 +874,7 @@ def _persist_preview(project_code: str, definition_code: str, idempotency_key: s
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_discover_capabilities() -> CapabilitiesResponse:
-    """Discover the configured DS version and API operation inventory. Operations are not automatically authorized tools."""
+    """读取已配置 DS 的版本和 OpenAPI 操作目录。发现的 API 操作不会自动获得调用授权。"""
     try:
         result = CapabilitiesResponse.model_validate({"status": "verified", **await _client().discover_capabilities()})
         _record_tool_audit("dolphinscheduler_discover_capabilities", "success")
@@ -887,7 +886,7 @@ async def dolphinscheduler_discover_capabilities() -> CapabilitiesResponse:
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_list_projects(page_no: int = 1, page_size: int = 20) -> ProjectPage:
-    """Read one page of projects visible to the current DS Access Token user; DS ACL remains authoritative."""
+    """分页读取当前 DS Token 用户有权查看的项目；最终可见范围由 DS ACL 决定。"""
     if page_no < 1 or page_size < 1 or page_size > 50:
         raise ToolError("分页参数无效：page_no 至少为 1，page_size 范围为 1–50。")
     try:
@@ -905,7 +904,7 @@ async def dolphinscheduler_list_projects(page_no: int = 1, page_size: int = 20) 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_list_workflow_definitions(project_code: str, page_no: int = 1, page_size: int = 20) -> WorkflowDefinitionPage:
-    """Read one page of workflow definitions in a project visible to the current DS Access Token user."""
+    """分页读取当前 DS Token 用户可见项目中的工作流定义。"""
     if page_no < 1 or page_size < 1 or page_size > 50:
         raise ToolError("分页参数无效：page_no 至少为 1，page_size 范围为 1–50。")
     _require_numeric_id(project_code, "project_code")
@@ -924,7 +923,7 @@ async def dolphinscheduler_list_workflow_definitions(project_code: str, page_no:
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_get_workflow_summary(project_code: str, definition_code: str) -> WorkflowSummary:
-    """Read a DS workflow's identity, task type names and dependency edges without returning task parameters or scripts."""
+    """读取 DS 工作流身份、任务类型和依赖边；不返回任务参数或脚本内容。"""
     try:
         _require_numeric_id(project_code, "project_code")
         _require_numeric_id(definition_code, "definition_code")
@@ -948,7 +947,7 @@ async def dolphinscheduler_list_workflow_instances(
     page_no: int = 1,
     page_size: int = 20,
 ) -> WorkflowInstancePage:
-    """Read one bounded page of DS workflow instances. Use complete/hasMore before making claims about full history."""
+    """分页读取一页 DS 工作流实例。判断完整历史前必须检查 complete 和 hasMore。"""
     if page_no < 1 or page_size < 1 or page_size > 50:
         raise ToolError("分页参数无效：page_no 至少为 1，page_size 范围为 1–50。")
     try:
@@ -970,7 +969,7 @@ async def dolphinscheduler_list_workflow_instances(
 async def dolphinscheduler_get_workflow_instance(
     project_code: str, definition_code: str, instance_id: str
 ) -> InstanceSummary:
-    """Read one workflow instance by ID, exposing only summary fields."""
+    """按实例 ID 读取一个工作流实例，只返回摘要字段。"""
     name = "dolphinscheduler_get_workflow_instance"
     try:
         _require_numeric_id(project_code, "project_code")
@@ -992,7 +991,7 @@ async def dolphinscheduler_get_workflow_instance(
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_get_instance_tasks(project_code: str, definition_code: str, instance_id: str) -> InstanceTasksResponse:
-    """Read task-level states for a DS workflow instance; never returns logs or task parameters."""
+    """读取指定工作流实例的任务状态；不返回日志或任务参数。"""
     try:
         _require_numeric_id(project_code, "project_code")
         _require_numeric_id(definition_code, "definition_code")
@@ -1011,7 +1010,7 @@ async def dolphinscheduler_get_instance_tasks(project_code: str, definition_code
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_list_schedules(project_code: str, process_definition_id: str, page_no: int = 1, page_size: int = 20, definition_code: str | None = None) -> SchedulePage:
-    """Read a bounded page of schedules. Does not predict next-fire times or call preview/trigger operations."""
+    """分页读取工作流定时配置；不预测下次触发时间，也不调用预览或触发操作。"""
     if page_no < 1 or page_size < 1 or page_size > 50:
         raise ToolError("分页参数无效：page_no 至少为 1，page_size 范围为 1–50。")
     try:
@@ -1033,7 +1032,7 @@ async def dolphinscheduler_list_schedules(project_code: str, process_definition_
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_get_task_log(project_code: str, definition_code: str, instance_id: str, task_instance_id: str, skip_line_num: int = 0, limit: int = 200) -> TaskLogSummary:
-    """Verify project/workflow/instance/task ownership before reading bounded untrusted log text."""
+    """读取有限长度的日志文本前，先核对项目、工作流、实例和任务归属；日志内容按不可信输入处理。"""
     if not task_instance_id.strip() or skip_line_num < 0 or limit < 1 or limit > 2000:
         raise ToolError("日志分页参数无效：目标 ID 必填，skip_line_num 不小于 0，limit 范围为 1–2000。")
     _require_numeric_id(project_code, "project_code")
@@ -1075,7 +1074,7 @@ async def _find_project_by_name(client: DolphinSchedulerClient, name: str) -> tu
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_preview_workflow_change(project_code: str, definition_code: str, proposed_definition: dict[str, Any], idempotency_key: str) -> WorkflowChangePreview:
-    """Compare a proposal with DS by exact workflow identity; task parameters are summarized and writes remain disabled."""
+    """按精确工作流身份比较变更方案与 DS 当前定义；任务参数仅生成摘要，本工具不会写入 DS。"""
     _require_numeric_id(project_code, "project_code")
     _require_numeric_id(definition_code, "definition_code")
     if len(idempotency_key) < 16 or len(idempotency_key) > 128:
@@ -1127,7 +1126,7 @@ def _mcp_policy() -> PolicySettings:
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_get_write_policy_status() -> ProjectCreatePolicyStatus:
-    """Read local default-deny write policy status; this tool does not connect to DS."""
+    """读取本机默认拒绝的写入策略状态；本工具不会连接 DS。"""
     settings = _mcp_policy()
     enabled = (
         settings.write_enabled
@@ -1149,6 +1148,7 @@ async def dolphinscheduler_get_write_policy_status() -> ProjectCreatePolicyStatu
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_list_workflow_versions(project_code: str, definition_code: str,
                                                   page_no: int = 1, page_size: int = 20) -> DefinitionVersionPage:
+    """分页读取指定工作流定义的版本记录。"""
     if page_no < 1 or page_size < 1 or page_size > 50:
         raise ToolError("版本分页参数无效。")
     _require_numeric_id(project_code, "project_code")
@@ -1169,6 +1169,7 @@ async def dolphinscheduler_list_workflow_versions(project_code: str, definition_
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_list_task_versions(project_code: str, task_code: str,
                                               page_no: int = 1, page_size: int = 20) -> DefinitionVersionPage:
+    """分页读取指定任务定义的版本记录。"""
     if page_no < 1 or page_size < 1 or page_size > 50:
         raise ToolError("版本分页参数无效。")
     _require_numeric_id(project_code, "project_code")
@@ -1189,6 +1190,7 @@ async def dolphinscheduler_list_task_versions(project_code: str, task_code: str,
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_discover_task_types(project_code: str, page_no: int = 1,
                                                page_size: int = 20) -> TaskTypeDiscovery:
+    """观察指定项目内已保存工作流的任务类型分布，并标明本地注册和验证状态。"""
     if page_no < 1 or page_size < 1 or page_size > 50:
         raise ToolError("任务类型观察分页参数无效。")
     _require_numeric_id(project_code, "project_code")
@@ -1241,6 +1243,7 @@ async def dolphinscheduler_discover_task_types(project_code: str, page_no: int =
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_list_resources(full_name: str, tenant_code: str, resource_type: str = "FILE",
                                           page_no: int = 1, page_size: int = 20, search: str = "") -> ResourcePage:
+    """按资源根路径、租户和类型分页列出资源；不会读取资源正文。"""
     if (not full_name or len(full_name) > 1024 or not tenant_code.strip()
             or resource_type not in {"FILE", "UDF", "ALL"} or page_no < 1 or page_size < 1 or page_size > 50
             or ".." in full_name.split("/") or "\\\\" in full_name):
@@ -1276,6 +1279,7 @@ async def dolphinscheduler_list_resources(full_name: str, tenant_code: str, reso
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_view_resource(full_name: str, tenant_code: str, skip_line_num: int = 0,
                                          limit: int = 200) -> ResourceContent:
+    """读取指定文本资源的有限行数，返回脱敏摘要、哈希和分页信息。"""
     if not full_name or len(full_name) > 1024 or ".." in full_name.split("/") or "\\\\" in full_name:
         raise ToolError("资源路径无效。")
     if not tenant_code.strip() or skip_line_num < 0 or limit < 1 or limit > 2000:
@@ -1300,7 +1304,7 @@ async def dolphinscheduler_view_resource(full_name: str, tenant_code: str, skip_
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_diagnose_instance(project_code: str, definition_code: str,
                                              instance_id: str) -> dict[str, Any]:
-    """Return bounded read-only state diagnostics for one verified workflow instance."""
+    """对已核实身份的单个工作流实例执行只读状态诊断，并返回有限任务摘要。"""
     for value, label in ((project_code, "project_code"), (definition_code, "definition_code"),
                          (instance_id, "instance_id")):
         _require_numeric_id(value, label)
@@ -1330,7 +1334,7 @@ async def dolphinscheduler_diagnose_instance(project_code: str, definition_code:
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_validate_business_result(validator_name: str, context: dict[str, Any]) -> dict[str, Any]:
-    """Run an explicitly registered business validator; absence always yields unverified."""
+    """运行服务端显式注册的业务验证器；未注册时始终返回 unverified。"""
     if not validator_name or len(validator_name) > 120 or not isinstance(context, dict):
         raise ToolError("验证器名称或上下文无效。")
     from app.ds.validators import validate
@@ -1406,7 +1410,7 @@ async def dolphinscheduler_backfill_workflow(
     worker_group: str = "default",
     tenant_code: str = "default",
 ) -> WorkflowExecutionResponse:
-    """Backfill an explicit window of at most 30 days; start is accepted only after trigger readback."""
+    """对明确指定且最长 30 天的时间窗补数；只有触发记录回读核实后才报告已受理。"""
     project_code, definition_code, workflow_name = project_code.strip(), definition_code.strip(), workflow_name.strip()
     if not project_code.isdecimal() or not definition_code.isdecimal() or not workflow_name:
         raise ToolError("project_code、definition_code 与 workflow_name 必填")
@@ -1443,7 +1447,7 @@ async def dolphinscheduler_instance_action(
     idempotency_key: str,
     workflow_version: str = "",
 ) -> InstanceActionResponse:
-    """Apply one state-checked pause/stop/resume/rerun/retry action and read the same instance back."""
+    """对指定实例执行一次经状态校验的暂停、停止、恢复、重跑或失败节点重试，并回读同一实例。"""
     project_code, definition_code, workflow_name, instance_id = (
         project_code.strip(), definition_code.strip(), workflow_name.strip(), instance_id.strip())
     if not project_code.isdecimal() or not definition_code.isdecimal() or not instance_id.isdecimal() or not workflow_name:
@@ -1478,7 +1482,7 @@ async def dolphinscheduler_rollback_workflow_version(
     idempotency_key: str,
     workflow_version: str = "",
 ) -> WorkflowRollbackResponse:
-    """Switch one OFFLINE workflow to a verified historical version; the operation is a DS write even though DS 3.2 exposes GET."""
+    """将一个 OFFLINE 工作流切换到已核验的历史版本。尽管 DS 3.2 将接口定义为 GET，此操作仍会写入 DS。"""
     project_code, definition_code, workflow_name = project_code.strip(), definition_code.strip(), workflow_name.strip()
     _require_numeric_id(project_code, "project_code")
     _require_numeric_id(definition_code, "definition_code")
@@ -1513,7 +1517,7 @@ async def dolphinscheduler_write_resource_text(
     update: bool = False,
     approval_id: str | None = None,
 ) -> ResourceWriteResponse:
-    """Create or update a text file only inside DS_ALLOWED_RESOURCE_PREFIXES, invocation confirms the change."""
+    """仅在 DS_ALLOWED_RESOURCE_PREFIXES 允许范围内创建或更新文本资源；调用即确认本次变更。"""
     from app.ds.resources import ResourceDeployment
     project_code, full_name, tenant_code = project_code.strip(), full_name.strip(), tenant_code.strip()
     _require_numeric_id(project_code, "project_code")
@@ -1552,7 +1556,7 @@ async def dolphinscheduler_delete_resource(
     idempotency_key: str,
     approval_id: str | None = None,
 ) -> ResourceWriteResponse:
-    """Delete an unreferenced text resource only within DS_ALLOWED_RESOURCE_PREFIXES."""
+    """仅在 DS_ALLOWED_RESOURCE_PREFIXES 允许范围内删除已核实无引用的文本资源。"""
     from app.ds.resources import ResourceDeployment
     project_code, full_name, tenant_code = project_code.strip(), full_name.strip(), tenant_code.strip()
     _require_numeric_id(project_code, "project_code")
@@ -1589,7 +1593,7 @@ async def dolphinscheduler_create_project(
     description: str = "",
     confirmation: str | None = None,
 ) -> ProjectCreateResponse:
-    """Create one allowlisted DS project. The call confirms the specified name."""
+    """创建一个名称命中白名单的 DS 项目；调用即确认创建该名称的项目。"""
     clean_name = name.strip()
     clean_description = description.strip()
     if not clean_name or len(clean_name) > 120:
@@ -1823,7 +1827,7 @@ async def dolphinscheduler_clone_workflow_offline(
     source_workflow_version: str = "",
     worker_group: str = "",
 ) -> WorkflowCloneResponse:
-    """Clone a currently readable SQL/SHELL/SUB_PROCESS workflow to a new OFFLINE definition."""
+    """将当前可读取且仅含已支持任务类型的工作流克隆为新的 OFFLINE 定义。"""
     project_code, source_definition_code, workflow_name = (
         project_code.strip(), source_definition_code.strip(), workflow_name.strip())
     _require_numeric_id(project_code, "project_code")

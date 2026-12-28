@@ -149,9 +149,9 @@ class DolphinSchedulerClient:
         return document
 
     async def list_projects(self, page_no: int, page_size: int) -> dict:
-        # DS 3.2.0 declares GET /projects with OpenAPI operationId
-        # queryProjectListPaging_1. GET /v2/projects uses the unsuffixed id
-        # queryProjectListPaging and is a separate route/contract, not a fallback.
+        # DS 3.2.0 的 OpenAPI 将 GET /projects 标记为 operationId
+        # queryProjectListPaging_1。GET /v2/projects 使用无后缀的
+        # queryProjectListPaging；两者是不同路由和契约，不能互作回退接口。
         return await self._get_read_operation("queryProjectListPaging_1", "/projects", "/projects", {
             "pageNo": page_no, "pageSize": page_size,
         })
@@ -297,7 +297,7 @@ class DolphinSchedulerClient:
         params = op.get("parameters", [])
         declared = {p["name"] for p in params if p.get("in") == "query"}
         required = {p["name"] for p in params if p.get("required") and p.get("in") != "path"}
-        # DS 3.2.0 documents a phantom 'name' without an 'in' on release.
+        # DS 3.2.0 在 release 接口文档中列出了缺少 'in' 字段的虚假 'name' 参数。
         if operation_id == "releaseProcessDefinition" and any(p.get("name") == "name" and not p.get("in") for p in params):
             required.discard("name")
         if not required <= fields <= declared:
@@ -313,9 +313,8 @@ class DolphinSchedulerClient:
         try:
             async with httpx.AsyncClient(transport=self._transport, follow_redirects=False,
                                          timeout=15, headers={"token": self._token}) as client:
-                # DS 3.2 binds definition fields from request parameters. Keep the
-                # two large JSON arrays in a form body for create and update to avoid
-                # URI limits and proxy logs.
+                # DS 3.2 从请求参数绑定定义字段。创建和更新时将两个较大的 JSON 数组放入
+                # form body，避免触发 URI 长度限制或写入代理访问日志。
                 if operation_id in {"createProcessDefinition", "updateProcessDefinition"}:
                     body_keys = {"taskRelationJson", "taskDefinitionJson"}
                     query = {key: value for key, value in fields.items() if key not in body_keys}
@@ -462,8 +461,8 @@ class DolphinSchedulerClient:
         return payload
 
 
-# Only operations explicitly reviewed in the bundled DS 3.2.0 safety map receive
-# a risk label. Runtime tool calls still require exact operationId/path matching.
+# 仅为随包 DS 3.2.0 安全接口表中明确审查过的操作标记风险等级。
+# 运行时工具调用仍必须精确匹配 operationId 和路径。
 _PROJECT = "/projects/{projectCode}"
 _DEPLOYMENT_OPERATIONS = {
     "genTaskCodeList": ("get", _PROJECT + "/task-definition/gen-task-codes"),

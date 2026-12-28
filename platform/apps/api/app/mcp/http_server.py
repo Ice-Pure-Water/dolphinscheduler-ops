@@ -1,8 +1,7 @@
-"""Authenticated and hot-reloadable Streamable HTTP entry point for DS MCP.
+"""提供经 API Key 认证且支持运行时配置热加载的 DS MCP Streamable HTTP 入口。
 
-The default MCP entry point remains stdio. This module is opt-in for a remote
-Data Loop deployment. It requires DS_MCP_HTTP_API_KEY or a runtime JSON config
-file and never changes DS write policy automatically.
+默认 MCP 入口仍为 stdio。本模块用于远程 Data Loop 部署，必须配置
+DS_MCP_HTTP_API_KEY 或运行时 JSON 配置文件，且不会自动修改 DS 写入策略。
 """
 
 from __future__ import annotations
@@ -41,18 +40,18 @@ class ApiKeyAndMetricsMiddleware(BaseHTTPMiddleware):
                     supplied = authorization[7:].strip()
             valid = bool(supplied) and hmac.compare_digest(supplied.encode("utf-8"), config.api_key.encode("utf-8"))
             if not valid:
-                return JSONResponse({"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
+                return JSONResponse({"error": "未授权：请提供有效的 MCP API Key。"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
         if path == mcp_path or path.startswith(mcp_path + "/"):
             length_header = request.headers.get("content-length")
             if length_header is not None:
                 if not length_header.isdecimal() or int(length_header) > config.max_request_body_size:
                     self.controller.record(1.0, 413)
-                    return JSONResponse({"error": "request body too large"}, status_code=413)
+                    return JSONResponse({"error": "请求正文超过允许的大小上限。"}, status_code=413)
             elif request.method.upper() in {"POST", "PUT", "PATCH"}:
                 body = await request.body()
                 if len(body) > config.max_request_body_size:
                     self.controller.record(1.0, 413)
-                    return JSONResponse({"error": "request body too large"}, status_code=413)
+                    return JSONResponse({"error": "请求正文超过允许的大小上限。"}, status_code=413)
         started = time.perf_counter()
         try:
             response = await call_next(request)
@@ -67,14 +66,14 @@ def build_app() -> Any:
     path = os.getenv("DS_MCP_HTTP_PATH", "/mcp").strip() or "/mcp"
     controller = RuntimeController()
     if not controller.config.api_key:
-        raise RuntimeError("DS_MCP_HTTP_API_KEY or DS_MCP_RUNTIME_CONFIG_FILE.apiKey is required")
+        raise RuntimeError("必须配置 DS_MCP_HTTP_API_KEY 或 DS_MCP_RUNTIME_CONFIG_FILE.apiKey。")
 
     app = server.streamable_http_app(
         streamable_http_path=path,
         stateless_http=True,
         host=os.getenv("DS_MCP_HTTP_HOST", "0.0.0.0"),
-        # Per-request runtime config enforces the active limit; the SDK cap is
-        # the hard upper bound and keeps chunked payloads bounded as well.
+        # 每个请求都按当前运行时配置执行限制；SDK 上限提供硬性保护，
+        # 同时限制未声明 Content-Length 的分块请求体大小。
         max_request_body_size=MAX_REQUEST_BODY_SIZE,
     )
 
@@ -109,7 +108,7 @@ def build_app() -> Any:
         except (ValueError, RuntimeError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
         except Exception:
-            return JSONResponse({"error": "source repair failed"}, status_code=500)
+            return JSONResponse({"error": "源码修复处理失败。"}, status_code=500)
 
     app.routes.extend([
         Route("/healthz", healthz, methods=["GET"]),
