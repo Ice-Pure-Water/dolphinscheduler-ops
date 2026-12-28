@@ -25,6 +25,7 @@ def load(name):
 
 
 init = load("init_ds_token")
+init._is_macos = lambda: True  # This test uses the fake Swift Keychain helper below.
 wrapper = load("run_with_keychain_token")
 task = {
     "code": 10,

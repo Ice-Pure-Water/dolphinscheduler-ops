@@ -275,6 +275,10 @@ def logout(client: DSClient) -> None:
         pass
 
 
+def _is_macos() -> bool:
+    return sys.platform == "darwin"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -303,7 +307,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if sys.platform != "darwin":
+    if not _is_macos():
         parser.error(
             "This initializer stores the token in macOS Keychain and requires macOS"
         )
