@@ -40,7 +40,7 @@ flowchart LR
     S -->|受控 repair 分支上传| G
 ```
 
-不同 DS 账号使用不同 MCP 实例和 API key。Data Loop Profile 绑定 MCP 服务名，因此可以让不同项目使用不同 DS 账号。DS 项目、工作流、调度和实例权限完全由对应 Access Token 用户的 DS ACL 决定。
+不同 DS 账号使用不同 MCP 实例和 API key。客户端可用不同 MCP endpoint 选择对应 DS 账号；Profile 配置和请求头适配由客户端自行实现。DS 项目、工作流、调度和实例权限完全由对应 Access Token 用户的 DS ACL 决定。
 
 ## 快速开始
 
@@ -49,7 +49,7 @@ flowchart LR
 ```bash
 DS_API_URL="<DS API 地址>" \
 DS_ACCESS_TOKEN="<由安全环境注入的 Token>" \
-uv run --project platform/apps/api python -m app.mcp.server
+python3 scripts/run_mcp_deployment.py stdio
 ```
 
 ### Streamable HTTP
@@ -58,9 +58,7 @@ uv run --project platform/apps/api python -m app.mcp.server
 DS_MCP_HTTP_API_KEY="<HTTP MCP key>" \
 DS_API_URL="<DS API 地址>" \
 DS_ACCESS_TOKEN="<由安全环境注入的 Token>" \
-uv run --project platform/apps/api \
-  uvicorn app.mcp.http_server:app \
-  --host 0.0.0.0 --port 8790
+python3 scripts/run_mcp_deployment.py http --host 0.0.0.0 --port 8790
 ```
 
 客户端填写：
@@ -72,6 +70,18 @@ Authorization: Bearer <DS_MCP_HTTP_API_KEY>
 
 不要把 `DS_ACCESS_TOKEN` 写进客户端配置、仓库、普通数据库或模型上下文。
 
+## 自动更新部署
+
+`run_mcp_deployment.py` 在启动 HTTP 或 stdio MCP 前，将干净的仓库 checkout 快进到 GitHub `main`。HTTP MCP 在每日首次受保护请求时再检查一次；检测到新提交后返回 503/`Retry-After: 2`，发送完响应并等待其他请求结束后以新代码重启自身；MCP 客户端适配层需按 `Retry-After` 策略重试该请求。也可将 GitHub `push` webhook 指向 `/admin/github/push`，配置服务端 `DS_MCP_GITHUB_WEBHOOK_SECRET` 并只订阅 `main`，让合并后立即更新。更新只允许官方 `origin`、`main` 分支和无本地改动的 checkout；网络失败、分支偏离或工作区有改动时保留当前版本并记录检查状态。
+
+Skill 安装/更新入口：
+
+```bash
+python3 scripts/install_skill.py --target ~/.codex/skills/dolphinscheduler-ops --replace-static-copy
+```
+
+首次接管静态 Skill 副本时加 `--replace-static-copy`；旧目录会保留为带时间戳的备份。Git 管理的安装目录之后会安全快进到 `main`。
+
 ## HTTP MCP 运维接口
 
 | 地址 | 用途 | 认证 |
@@ -81,6 +91,7 @@ Authorization: Bearer <DS_MCP_HTTP_API_KEY>
 | `/metrics` | 请求数、错误率、p95、优化建议 | API key |
 | `/admin/reload` | 热加载 runtime JSON 配置 | API key |
 | `/admin/source/repair` | 受控源码修复上传 | API key |
+| `/admin/github/push` | GitHub main push 更新触发器 | GitHub HMAC signature |
 
 源码修复默认关闭。开启后只能创建 `repair/ds-mcp/*` 分支，只能改 MCP 源码和测试目录；补丁上限 1 MiB，不允许符号链接或 `..`。上传前使用清理后的环境运行基线 `test_ds_mcp.py` 与当前 MCP 测试，不能由调用方跳过测试；禁止直接推送 `main`、force push 或删除分支。
 

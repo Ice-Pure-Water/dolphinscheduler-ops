@@ -120,6 +120,14 @@
 3. 最后补诊断与 validator adapter、workbench approval state、Skill/API/operation contract 文档。
 4. 所有 write tools 默认拒绝；只在 fake DS 回归通过和目标 operation contract 明确后，逐动作配置 allowlist。生产实例运行及业务数据写入不属于本地验收。
 
+## GitHub main 自动更新部署
+
+仓库根目录提供统一部署更新入口。它只对 `origin` 指向本仓库、当前分支为 `main` 且工作区干净的 checkout 执行 `fetch` 与 `merge --ff-only`；本地 ahead/diverged、脏工作区、错误 remote 或网络失败均停止，不重置或覆盖文件。
+
+HTTP MCP 在启动前更新一次，随后由受保护请求触发每日检查。若发现更新，当前请求返回 503/Retry-After；响应完成并等待已进入的请求结束后，HTTP 进程以新代码重启。可选 GitHub `main` push webhook 用独立 HMAC secret 验签并强制触发同一更新流程。stdio MCP 启动器在启动前检查。Skill 安装器把静态目录备份后转换为 Git 管理的 `main` checkout；Skill 每次任务开始也可调用更新脚本并在更新后重读。
+
+HTTP 自重启通过 `exec` 复用当前服务进程，不依赖特定 systemd/supervisor 部署；服务管理器仍可按自身策略监控失败退出。DS 凭据只由现有环境注入流程持有，更新脚本不读取或传递凭据。
+
 ## 关键验证
 
 - fake DS 覆盖 401/403、HTTP 错误、非零 DS 业务 code、超时、TLS、重定向、重复页、缺字段、恶意日志和敏感信息。

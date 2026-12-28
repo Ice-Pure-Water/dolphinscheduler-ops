@@ -12,6 +12,8 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from update_checkout import UpdateError, update_checkout
+
 
 SERVICE = "com.codex.dolphinscheduler-ops"
 EXPECTED_API_ROOT = "http://172.16.1.35:12345/dolphinscheduler"
@@ -49,6 +51,14 @@ def _resource_directory(value: object) -> str:
 
 
 def main() -> int:
+    try:
+        update = update_checkout(REPOSITORY_ROOT)
+    except UpdateError as exc:
+        print(f"MCP source update stopped: {exc}", file=sys.stderr)
+        return 2
+    if update["updated"]:
+        os.execvpe(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]], os.environ.copy())
+
     try:
         config = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
         # Deliberately consume only these three non-secret configuration values.

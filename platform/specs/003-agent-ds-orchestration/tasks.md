@@ -137,6 +137,9 @@
 - [x] T054 [US5] 在 `platform/apps/api/app/ds/router.py` 与 `platform/apps/web/src/components/AgentChatPanel.vue` 展示待审审批和人工决策入口，使用独立 operator auth。
 - [x] T055 [US5] 同步 `platform/specs/003-agent-ds-orchestration/skill-integration.md`、`platform/README.md`、`README.md` 与 `docs/usage.md` 的新增工具边界和 operation 合同。
 - [x] T056 [US6] 用完整 API/Skill fake 回归覆盖新增所有读写动作；真实生产运行和业务数据写入保持未验证。
+- [x] T057 [US6] 新增 `update_checkout.py`，只允许官方 origin/main 的干净 Git checkout fast-forward 更新；本地改动、分叉、错误 remote 和非 main 分支 fail closed。
+- [x] T058 [US6] 新增 HTTP/stdio MCP 部署启动器；HTTP 运行期间每日首次受保护请求检查 main，更新后等待在途请求完成并自重启；支持验签的 main push webhook 即时触发；stdio 启动前更新。
+- [x] T059 [US6] 新增 Skill 部署/迁移入口，静态副本迁移前备份，Skill 每项任务开始前刷新 checkout 并要求更新后重读。
 
 **顺序**：T037–T039 → T040–T044 → T045–T048 → T049–T053 → T054–T056。版本/类型读取和审批模型可并行。每个写动作须独立默认拒绝、以精确 scope/operation/幂等键绑定基线、完成写后回读。
 
@@ -150,3 +153,4 @@
 | FR-011 DS 事实来源 | T001、T006–T012、T023–T030 |
 | FR-012–FR-013 原生 DS Web 和 Agent 页面 | T001、T005、T014、T025 |
 | FR-014–FR-015 Skill/权限分层及 fake/真实隔离 | T002–T014、T020–T031 |
+| FR-023 GitHub main 自动更新部署 | T057–T059 |

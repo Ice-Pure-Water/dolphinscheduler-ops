@@ -26,7 +26,7 @@ Codex、Pi、Claude Code、Cursor 和其他兼容客户端都可以注册该进�
 
 ### Streamable HTTP
 
-适合 Data Loop 和多客户端共享：
+适合多个兼容 MCP 客户端共享：
 
 ```text
 URL: http://<MCP_HOST>:8790/mcp
@@ -39,7 +39,7 @@ Header: Authorization: Bearer <DS_MCP_HTTP_API_KEY>
 DS_MCP_HTTP_API_KEY='<HTTP MCP key>' \
 DS_API_URL='<DS API 地址>' \
 DS_ACCESS_TOKEN='<DS Access Token>' \
-uv run --project apps/api uvicorn app.mcp.http_server:app --host 0.0.0.0 --port 8790
+python3 scripts/run_mcp_deployment.py http --host 0.0.0.0 --port 8790
 ```
 
 HTTP MCP 的 API key 只认证客户端到 MCP 的访问；它不替代 DS Access Token，也不改变 DS ACL。客户端可选用 `x-api-key` 或 `Authorization: Bearer` 传递 MCP key；也接受 `?key=` 或 `?api_key=`，供只能配置 URL 的客户端使用。URL 查询参数可能进入代理访问日志，部署方应结合网络边界和日志策略评估后选择传递方式。
@@ -47,6 +47,16 @@ HTTP MCP 的 API key 只认证客户端到 MCP 的访问；它不替代 DS Acces
 MCP HTTP 入口支持每请求 DS 配置头：`x-ds-api-url`、`x-ds-access-token`、`x-ds-write-enabled`、`x-ds-allowed-write-actions`、`x-ds-allowed-project-codes`、`x-ds-allowed-workflow-codes`、`x-ds-allowed-workflow-create-names`、`x-ds-allowed-project-create-names`、`x-ds-allowed-resource-prefixes`。连接地址与 Token 必须成对传入；请求级字段覆盖对应进程环境值，未传的策略白名单沿用进程配置。白名单为逗号分隔值，各值先 URL 解码。
 
 这些字段属于 MCP 服务端协议能力。具体客户端或编排软件需要自行实现配置管理、凭据保护和请求头注入；本协议不代表某个产品已支持该适配，也不规定其用户界面或存储方式。
+
+## GitHub main 自动更新
+
+MCP 部署通过仓库根目录的 `scripts/run_mcp_deployment.py` 启动。启动时检查 GitHub `main`；HTTP MCP 运行期间每 24 小时在首个受保护请求上再次检查。发现新提交后，HTTP 入口先返回 503 与 `Retry-After: 2`，待响应发送且已进入的请求完成后重启当前进程，客户端适配层需读取 `Retry-After` 并按自身重试策略处理。stdio MCP 由启动器在进程启动时检查并更新。
+
+要在 `main` 合并后立即部署，可配置 GitHub `push` webhook 到 `/admin/github/push`，服务端设置独立 `DS_MCP_GITHUB_WEBHOOK_SECRET`，事件范围仅限 `main`。端点验证 `X-Hub-Signature-256`、仓库名和分支后强制更新并重启。源码修复工具只推 repair 分支，不会跳过 PR 合并。
+
+Skill 以 Git checkout 部署时，每项任务开始运行 `python3 scripts/update_checkout.py`；若更新了提交，重新读取 Skill 文件。静态 Skill 副本用 `scripts/install_skill.py --replace-static-copy` 转换，旧目录保留为备份。
+
+自动更新只接受官方仓库 `origin` 的 `main`，且仅对干净 checkout 做 fast-forward。存在本地改动、分支偏离或网络失败时不覆盖文件，HTTP MCP 保持已运行版本并在 `/healthz` 报告检查结果。
 
 ## 具名工具边界
 
@@ -106,7 +116,7 @@ HTTP MCP 提供：
 
 ## 多账号
 
-一个 DS 账号对应一个 MCP HTTP 实例和一个 API key。Data Loop Profile 绑定 MCP 服务名，从而可以让不同 Profile 使用不同 DS 账号。MCP 不跨账号读取对象，不把 GitHub 账号权限映射为 DS 权限。
+一个 DS 账号对应一个 MCP HTTP 实例和一个 API key。客户端如何用 Profile 绑定 endpoint、存储 MCP 配置并注入请求头由客户端实现。MCP 不跨账号读取对象，不把 GitHub 账号权限映射为 DS 权限。
 
 ## 客户端接入验收
 

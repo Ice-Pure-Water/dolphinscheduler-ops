@@ -11,21 +11,20 @@
 ```bash
 DS_API_URL="<DS API 地址>" \
 DS_ACCESS_TOKEN="<由安全环境注入的 Access Token>" \
-uv run --project apps/api python -m app.mcp.server
+python3 scripts/run_mcp_deployment.py stdio
 ```
 
 Codex、Pi、Claude Code、Cursor 等客户端都可以注册该 stdio 进程。客户端配置不保存 DS Access Token 时，应由启动器或 SecretStore 注入。
 
 ### 远程 Streamable HTTP
 
-远程 Data Loop 或其他 MCP 客户端使用受 API key 保护的入口：
+远程 MCP 客户端通过受 API key 保护的入口接入；是否支持请求级配置由客户端自行实现：
 
 ```bash
 DS_MCP_HTTP_API_KEY="<人工生成的 HTTP MCP key>" \
 DS_API_URL="<DS API 地址>" \
 DS_ACCESS_TOKEN="<由安全环境注入的 Access Token>" \
-uv run --project apps/api \
-  uvicorn app.mcp.http_server:app --host 0.0.0.0 --port 8790
+python3 scripts/run_mcp_deployment.py http --host 0.0.0.0 --port 8790
 ```
 
 客户端配置：
@@ -57,6 +56,7 @@ HTTP 入口支持：
 - `/metrics`：请求数、错误率、p95 和优化建议
 - `/admin/reload`：重新加载 runtime JSON 配置
 - `/admin/source/repair`：受控源码修复上传，默认关闭；忽略调用方的跳过测试参数
+- `/admin/github/push`：GitHub main push webhook；通过独立 HMAC secret 验签
 
 未使用请求级 DS 请求头时，`DS_API_URL` 和 `DS_ACCESS_TOKEN` 从 MCP 服务端运行环境读取。若上游客户端负责提供请求级配置，应通过受保护的连接传递，并由客户端适配层负责安全存储与注入；MCP 不规定该适配层的产品配置方式。
 
@@ -71,7 +71,15 @@ http://mcp-host:8790/mcp  -> DS account A
 http://mcp-host:8791/mcp  -> DS account B
 ```
 
-Data Loop 的 Profile 绑定 MCP 服务名；DS 项目、工作流、调度和实例权限完全由对应 DS Access Token 用户的 DS ACL 决定。MCP 不扩展账号权限，不跨账号读取对象。
+客户端可通过不同 MCP endpoint 选择对应 DS 账号；客户端的 Profile、配置界面和请求头映射由客户端实现。DS 项目、工作流、调度和实例权限仍由对应 DS Access Token 用户的 DS ACL 决定。MCP 不扩展账号权限，不跨账号读取对象。
+
+## 自动更新
+
+HTTP 与 stdio MCP 部署使用仓库根目录的 `scripts/run_mcp_deployment.py` 启动。启动前会核对 GitHub `main` 并对干净 checkout 做 fast-forward 更新。HTTP MCP 运行期间每 24 小时在首个受保护请求上检查一次；发现更新后返回 503/`Retry-After: 2`，等请求响应完成和当前在途请求结束后用新源码自重启。客户端适配层需读取 `Retry-After` 并按自身重试策略重新发起请求。
+
+需要合并后立即更新时，可在 GitHub 仓库配置 `push` webhook，Content type 选 JSON，Secret 配置到服务端 `DS_MCP_GITHUB_WEBHOOK_SECRET`，只订阅 `main` push。接收地址是 `/admin/github/push`；服务校验 GitHub `X-Hub-Signature-256`、事件类型、仓库名和 `refs/heads/main` 后立即更新并自重启。此端点使用独立 webhook secret 认证，不要求 MCP API key。自动源码修复只推 repair 分支，PR 合并到 main 后 webhook 才会触发部署。
+
+检查仅接受官方 `origin` 和 `main`，不覆盖本地改动，不做 reset/rebase。检查失败时服务继续用已部署版本并在 `/healthz` 的 `optimization.githubUpdate` 标记状态。Skill 使用 `scripts/install_skill.py` 安装为 Git checkout；安装后的 Skill 在每项任务开始时运行 `scripts/update_checkout.py`，更新后重新读取 Skill 文件。
 
 ## 自动修复和源码上传
 

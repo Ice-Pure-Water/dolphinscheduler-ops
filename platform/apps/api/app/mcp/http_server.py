@@ -1,18 +1,25 @@
 """提供经 API Key 认证且支持运行时配置热加载的 DS MCP Streamable HTTP 入口。
 
-默认 MCP 入口仍为 stdio。本模块用于远程 Data Loop 部署，必须配置
+默认 MCP 入口仍为 stdio。本模块用于远程兼容 MCP 客户端部署，必须配置
 DS_MCP_HTTP_API_KEY 或运行时 JSON 配置文件，且不会自动修改 DS 写入策略。
 """
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import hmac
+import json
 import os
+import shutil
+import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
+from starlette.background import BackgroundTask
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
@@ -20,6 +27,21 @@ from app.mcp.ds_context import parse_request_ds_config, reset_request_ds_config,
 from app.mcp.runtime import MAX_REQUEST_BODY_SIZE, RuntimeController
 from app.mcp.server import server
 from app.mcp.source_repair import repair_and_upload
+
+
+async def _restart_after_response(controller: RuntimeController) -> None:
+    while controller.active_requests():
+        await asyncio.sleep(0.1)
+    uv = shutil.which("uv")
+    api_project = Path(__file__).resolve().parents[2]
+    if uv and os.getenv("DS_MCP_DEPLOY_MODE") == "http":
+        command = [
+            uv, "run", "--project", str(api_project), "uvicorn", "app.mcp.http_server:app",
+            "--host", os.getenv("DS_MCP_HTTP_HOST", "0.0.0.0"),
+            "--port", os.getenv("DS_MCP_HTTP_PORT", "8790"),
+        ]
+        os.execvpe(uv, command, os.environ.copy())
+    os.execvpe(sys.executable, [sys.executable, *sys.argv], os.environ.copy())
 
 
 class ApiKeyAndMetricsMiddleware(BaseHTTPMiddleware):
@@ -32,6 +54,7 @@ class ApiKeyAndMetricsMiddleware(BaseHTTPMiddleware):
         config = self.controller.config
         path = "/" + request.url.path.strip("/")
         mcp_path = "/" + self.mcp_path.strip("/")
+        webhook = path == "/admin/github/push"
         protected = path in {mcp_path, "/healthz", "/metrics", "/admin/reload", "/admin/source/repair"} or path.startswith(mcp_path + "/")
         if protected:
             supplied = request.headers.get("x-api-key", "")
@@ -44,6 +67,12 @@ class ApiKeyAndMetricsMiddleware(BaseHTTPMiddleware):
             valid = bool(supplied) and hmac.compare_digest(supplied.encode("utf-8"), config.api_key.encode("utf-8"))
             if not valid:
                 return JSONResponse({"error": "未授权：请提供有效的 MCP API Key。"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
+        if webhook:
+            length_header = request.headers.get("content-length")
+            if length_header is not None and (not length_header.isdecimal() or int(length_header) > 1024 * 1024):
+                return JSONResponse({"error": "GitHub webhook payload exceeds 1 MiB."}, status_code=413)
+            if length_header is None and len(await request.body()) > 1024 * 1024:
+                return JSONResponse({"error": "GitHub webhook payload exceeds 1 MiB."}, status_code=413)
         if path == mcp_path or path.startswith(mcp_path + "/"):
             length_header = request.headers.get("content-length")
             if length_header is not None:
@@ -59,15 +88,54 @@ class ApiKeyAndMetricsMiddleware(BaseHTTPMiddleware):
             request_config = parse_request_ds_config(request)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
-        context_token = set_request_ds_config(request_config)
+
+        context_token = None
+        pending_restart = False
+        if protected:
+            async with self.controller.update_gate:
+                pending_restart = self.controller.restart_pending()
+                if not pending_restart:
+                    if self.controller.github_update_due():
+                        while self.controller.active_requests():
+                            await asyncio.sleep(0.1)
+                    await asyncio.to_thread(self.controller.check_github_update_daily)
+                    pending_restart = self.controller.restart_pending()
+                if not pending_restart:
+                    context_token = set_request_ds_config(request_config)
+                    self.controller.begin_request()
+        else:
+            context_token = set_request_ds_config(request_config)
+            self.controller.begin_request()
+
+        if pending_restart:
+            response = JSONResponse(
+                {"error": "MCP 已更新到 GitHub main，服务正在重启；请重试本次请求。"},
+                status_code=503,
+                headers={"Retry-After": "2"},
+            )
+            if self.controller.claim_restart():
+                response.background = BackgroundTask(_restart_after_response, self.controller)
+            return response
+
         started = time.perf_counter()
         try:
             response = await call_next(request)
         except Exception:
+            self.controller.finish_request()
             self.controller.record((time.perf_counter() - started) * 1000, 500)
             raise
         finally:
             reset_request_ds_config(context_token)
+        prior_background = response.background
+
+        async def finish_request() -> None:
+            try:
+                if prior_background is not None:
+                    await prior_background()
+            finally:
+                self.controller.finish_request()
+
+        response.background = BackgroundTask(finish_request)
         self.controller.record((time.perf_counter() - started) * 1000, response.status_code)
         return response
 
@@ -93,6 +161,42 @@ def build_app() -> Any:
 
     async def metrics(_request: Request) -> JSONResponse:
         return JSONResponse(controller.report())
+
+    async def github_push(request: Request) -> JSONResponse:
+        secret = os.getenv("DS_MCP_GITHUB_WEBHOOK_SECRET", "")
+        if not secret:
+            return JSONResponse({"error": "GitHub webhook is not configured."}, status_code=503)
+        body = await request.body()
+        if len(body) > 1024 * 1024:
+            return JSONResponse({"error": "GitHub webhook payload exceeds 1 MiB."}, status_code=413)
+        supplied = request.headers.get("x-hub-signature-256", "")
+        expected = "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(supplied, expected):
+            return JSONResponse({"error": "Invalid GitHub webhook signature."}, status_code=401)
+        if request.headers.get("x-github-event") != "push":
+            return JSONResponse({"accepted": False, "reason": "unsupported_event"}, status_code=202)
+        try:
+            payload = json.loads(body)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return JSONResponse({"error": "Invalid GitHub webhook JSON."}, status_code=400)
+        repository = payload.get("repository") if isinstance(payload, dict) else None
+        if (not isinstance(payload, dict)
+                or payload.get("ref") != "refs/heads/main"
+                or not isinstance(repository, dict)
+                or repository.get("full_name") != "Ice-Pure-Water/dolphinscheduler-ops"):
+            return JSONResponse({"accepted": True, "updated": False, "reason": "not_target_main"}, status_code=202)
+
+        async with controller.update_gate:
+            while controller.active_requests():
+                await asyncio.sleep(0.1)
+            changed = await asyncio.to_thread(controller.check_github_update_daily, force=True)
+        status = controller.report().get("githubUpdate", {})
+        if status.get("status") == "check_failed":
+            return JSONResponse({"accepted": False, "githubUpdate": status}, status_code=503)
+        response = JSONResponse({"accepted": True, "updated": changed, "githubUpdate": status}, status_code=202)
+        if controller.claim_restart():
+            response.background = BackgroundTask(_restart_after_response, controller)
+        return response
 
     async def reload_runtime(_request: Request) -> JSONResponse:
         changed = controller.force_reload()
@@ -124,6 +228,7 @@ def build_app() -> Any:
         Route("/healthz", healthz, methods=["GET"]),
         Route("/metrics", metrics, methods=["GET"]),
         Route("/admin/reload", reload_runtime, methods=["POST"]),
+        Route("/admin/github/push", github_push, methods=["POST"]),
         Route("/admin/source/repair", repair_source, methods=["POST"]),
     ])
     app.add_middleware(ApiKeyAndMetricsMiddleware, controller=controller, mcp_path=path)

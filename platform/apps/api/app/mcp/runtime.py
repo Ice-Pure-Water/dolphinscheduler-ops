@@ -1,13 +1,17 @@
-"""Small in-process optimizer for the authenticated HTTP MCP entry point.
+"""Runtime controller for the authenticated HTTP MCP entry point.
 
-It observes request health and produces bounded recommendations. It never edits
-source code, DS credentials, or write policy automatically.
+It observes request health and manages runtime configuration. GitHub source
+updates use a separate guarded fast-forward operation and never alter DS
+credentials or write policy.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -48,6 +52,13 @@ class RuntimeController:
         self._errors = 0
         self._durations_ms: deque[float] = deque(maxlen=500)
         self._last_error: str | None = None
+        self._update_lock = threading.Lock()
+        self._update_gate = asyncio.Lock()
+        self._last_update_check = 0.0
+        self._update_status: dict[str, Any] = {"status": "not_checked"}
+        self._active_requests = 0
+        self._restart_pending = False
+        self._restart_claimed = False
         self.reload_if_changed(force=True)
 
     @property
@@ -104,6 +115,74 @@ class RuntimeController:
     def force_reload(self) -> bool:
         return self.reload_if_changed(force=True)
 
+    @property
+    def update_gate(self) -> asyncio.Lock:
+        return self._update_gate
+
+    def github_update_due(self) -> bool:
+        with self._update_lock:
+            return time.time() - self._last_update_check >= 24 * 60 * 60
+
+    def check_github_update_daily(self, *, force: bool = False) -> bool:
+        """Check and fast-forward daily, or immediately for a verified GitHub push."""
+        now = time.time()
+        with self._update_lock:
+            if not force and now - self._last_update_check < 24 * 60 * 60:
+                return False
+            self._last_update_check = now
+            root = Path(__file__).resolve().parents[5]
+            updater = root / "scripts" / "update_checkout.py"
+            try:
+                result = subprocess.run(
+                    [sys.executable, str(updater), "--root", str(root)],
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                    check=False,
+                )
+                payload = json.loads(result.stdout) if result.stdout.strip() else {}
+                if result.returncode != 0 or payload.get("ok") is not True:
+                    reason = payload.get("error") if isinstance(payload, dict) else None
+                    with self._lock:
+                        self._update_status = {"status": "check_failed", "reason": str(reason or "update check failed")[:200]}
+                    return False
+                changed = payload.get("updated") is True
+                with self._lock:
+                    self._update_status = {
+                        "status": "updated" if changed else "current",
+                        "commit": payload.get("current"),
+                    }
+                    if changed:
+                        self._restart_pending = True
+                return changed
+            except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+                with self._lock:
+                    self._update_status = {"status": "check_failed", "reason": type(exc).__name__}
+                return False
+
+    def restart_pending(self) -> bool:
+        with self._lock:
+            return self._restart_pending
+
+    def claim_restart(self) -> bool:
+        with self._lock:
+            if not self._restart_pending or self._restart_claimed:
+                return False
+            self._restart_claimed = True
+            return True
+
+    def begin_request(self) -> None:
+        with self._lock:
+            self._active_requests += 1
+
+    def finish_request(self) -> None:
+        with self._lock:
+            self._active_requests = max(0, self._active_requests - 1)
+
+    def active_requests(self) -> int:
+        with self._lock:
+            return self._active_requests
+
     def record(self, duration_ms: float, status_code: int) -> None:
         with self._lock:
             self._total += 1
@@ -118,6 +197,7 @@ class RuntimeController:
             errors = self._errors
             last_error = self._last_error
             last_reload_at = self._last_reload_at
+            update_status = dict(self._update_status)
         p95 = 0.0
         if durations:
             ordered = sorted(durations)
@@ -142,4 +222,5 @@ class RuntimeController:
             "autoReload": self.config.auto_reload,
             "recommendations": recommendations,
             "lastReloadError": last_error,
+            "githubUpdate": update_status,
         }

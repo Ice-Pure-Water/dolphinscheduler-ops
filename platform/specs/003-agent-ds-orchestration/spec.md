@@ -91,6 +91,7 @@ Agent 使用具名 MCP 工具读取定义、版本、调度、实例、任务状
 - **FR-020**：AgentJob 提供过期执行回收与人工 reconcile；服务恢复只能标记未知作业待核对，不自动重发 DS 写请求或伪造业务成功。
 - **FR-021**：资源查询和文本查看只返回白名单字段、有限内容及摘要；资源写入按 DS operation、配置根目录、tenant 与路径 allowlist 单独授权，禁止任意文件系统访问。
 - **FR-022**：诊断工具仅基于真实 DS 定义、实例、任务和脱敏日志形成证据摘要；业务正确性只能由明确注册的业务校验器报告，未注册时返回“未验证”，不得执行任意 SQL。
+- **FR-023**：HTTP MCP 在服务启动和每日首次受保护请求时检查 GitHub `main`；stdio MCP 启动器与 Skill 部署入口在启动/调用时检查。仅允许官方仓库、`main` 和干净 checkout 的 fast-forward 更新；更新后 HTTP 服务等待在途请求完成并重启，更新失败时保留当前可运行版本并报告状态。可选 GitHub `main` push webhook 使用独立 HMAC secret，在合并后立即触发相同更新流程。
 
 ## 非目标与约束
 
@@ -101,6 +102,10 @@ Agent 使用具名 MCP 工具读取定义、版本、调度、实例、任务状
 - DS `SUCCESS` 不自动代表业务数据正确；业务验收须由单独授权的结果校验工具定义。
 
 ## 验收标准
+
+- MCP 部署启动会检查 GitHub `main`；HTTP MCP 每日首次受保护请求也检查更新。GitHub `main` push webhook 可立即触发更新；更新后 MCP 返回 Retry-After 并由新代码处理后续重试。
+- Skill 的 Git 管理部署在每项任务开始前检查更新；更新后重新读取 Skill。静态副本转 Git 管理时保留原目录备份。
+- 本地改动、非 main 分支、分叉历史或网络错误不会触发覆盖、reset 或 rebase，并能报告停止原因。
 
 - 能在 fake DS 上验证连接发现、分页、认证失败、权限拒绝、超时、重定向拒绝、脱敏和 API 业务错误；只读访问不要求配置 `DS_ALLOWED_PROJECT_CODES`。
 - 目标 DS 环境完成版本、权限、任务类型和 operation 矩阵后，Agent 只调用已验证能力。

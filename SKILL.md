@@ -23,6 +23,7 @@ python3 scripts/run_with_keychain_token.py check-workflow \
 
 ## 每次任务的固定顺序
 
+0. **刷新 Skill 源码**：在 Git 管理的 Skill checkout 中运行 `python3 scripts/update_checkout.py`。部署会在每日首次 HTTP MCP 请求时检查 GitHub `main` 并自动快进；stdio MCP 启动器与 Skill 安装器也会检查。若更新器报告已更新，重新读取本 Skill 后再继续。目录不是 Git checkout 或有本地改动时，按更新器错误停止并处理部署目录，不覆盖改动。
 1. **确认目标**：读取 DS 地址、版本、Token 用户、项目和工作流的唯一 code/id。名称只用于搜索，写操作必须绑定稳定标识。
 2. **读取基线**：读取工作流定义、Task、依赖、版本、发布状态、调度和活动实例。分页必须读到 `complete=true` 且 `hasMore=false`。
 3. **判断权限**：确认当前 DS 账号的 ACL 和本次动作授权。客户端权限、GitHub 权限和 DS 权限分开判断。
@@ -40,7 +41,7 @@ MCP 不绑定 Codex。Codex、Pi、Claude Code、Cursor、Data Loop 和其他兼
 - **stdio**：MCP 与客户端在同一台机器，由启动器注入 `DS_API_URL` 和 `DS_ACCESS_TOKEN`。
 - **Streamable HTTP**：客户端访问 `/mcp` 并携带 HTTP API key；DS Token 仍只在 MCP 服务端。
 
-不同 DS 账号运行不同 MCP 实例；Data Loop Profile 绑定 MCP 服务名。MCP 不扩大 DS ACL，不跨账号读取对象，也不把 GitHub 权限转换为 DS 权限。
+不同 DS 账号运行不同 MCP 实例；各客户端如何绑定 MCP 服务、管理 Profile 和注入请求头由客户端自行实现。MCP 不扩大 DS ACL，不跨账号读取对象，也不把 GitHub 权限转换为 DS 权限。
 
 ## 具名工具原则
 

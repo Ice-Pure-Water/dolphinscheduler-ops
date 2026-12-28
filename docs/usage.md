@@ -23,7 +23,7 @@ python3 scripts/run_with_keychain_token.py check-workflow \
 
 ```bash
 mkdir -p ~/.codex/skills
-git clone https://github.com/Ice-Pure-Water/dolphinscheduler-ops.git ~/.codex/skills/dolphinscheduler-ops
+python3 scripts/install_skill.py --target ~/.codex/skills/dolphinscheduler-ops --replace-static-copy
 ```
 
 其他客户端使用自己的技能目录。MCP 工具不绑定客户端类型。
@@ -37,19 +37,18 @@ git clone https://github.com/Ice-Pure-Water/dolphinscheduler-ops.git ~/.codex/sk
 ```bash
 DS_API_URL="<DS API 地址>" \
 DS_ACCESS_TOKEN="<由安全环境注入>" \
-uv run --project platform/apps/api python -m app.mcp.server
+python3 scripts/run_mcp_deployment.py stdio
 ```
 
 ### Streamable HTTP
 
-适用于 Data Loop 和多个客户端共享：
+适用于多个兼容 MCP 客户端共享；具体客户端配置由各产品自行实现：
 
 ```bash
 DS_MCP_HTTP_API_KEY="<HTTP key>" \
 DS_API_URL="<DS API 地址>" \
 DS_ACCESS_TOKEN="<由安全环境注入>" \
-uv run --project platform/apps/api \
-  uvicorn app.mcp.http_server:app --host 0.0.0.0 --port 8790
+python3 scripts/run_mcp_deployment.py http --host 0.0.0.0 --port 8790
 ```
 
 客户端配置：
@@ -61,14 +60,17 @@ Header: Authorization: Bearer <DS_MCP_HTTP_API_KEY>
 
 客户端只保存 HTTP API key。DS Access Token 不进入客户端、模型上下文、仓库或日志。
 
+部署入口在启动时将干净的 `main` checkout 快进到 GitHub 最新提交。HTTP MCP 每日首次受保护请求也会检查；发现更新后会回 503/`Retry-After: 2`，完成当前响应并等待在途请求结束后重启进程；客户端适配层需按 `Retry-After` 策略重试。合并到 `main` 后可用带 `DS_MCP_GITHUB_WEBHOOK_SECRET` 的 GitHub push webhook 立即触发同一更新流程。Skill checkout 每次 Skill 任务开始时运行 `python3 scripts/update_checkout.py`；若更新，重新读取更新后的 `SKILL.md` 再操作。静态 Skill 副本需首次用安装器转换为 Git 管理目录；带 `--replace-static-copy` 时会保留原目录备份。
+
 ## 运行维护
 
-HTTP MCP 提供（均需 `x-api-key` 或 `Authorization: Bearer`）：
+HTTP MCP 的普通管理端点需 `x-api-key` 或 `Authorization: Bearer`；GitHub webhook 单独用 HMAC 签名：
 
 - `/healthz`：健康状态和优化摘要
 - `/metrics`：请求量、错误率、p95 和建议
 - `/admin/reload`：热加载 runtime JSON 配置
 - `/admin/source/repair`：受控源码修复上传，默认关闭
+- `/admin/github/push`：GitHub main push 更新触发器
 
 源码修复只推送 `repair/ds-mcp/*` 分支，必须修改允许目录并与基线 `test_ds_mcp.py` 一起通过回归测试（不能跳过）；补丁上限 1 MiB，不允许符号链接或 `..`。源码上传后由 supervisor/systemd 重启进程；runtime 配置支持热加载，`autoReload` 可关闭自动读取。`/healthz`、`/metrics`、`/mcp`、管理接口均需 API key；运行配置中的 `maxRequestBodySize` 在每个请求上生效。
 
