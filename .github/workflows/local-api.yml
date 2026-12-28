@@ -1,4 +1,4 @@
-name: Local API regression
+name: Skill CLI and local DS mock regression
 
 on: [push, pull_request]
 
@@ -6,7 +6,7 @@ permissions:
   contents: read
 
 jobs:
-  regression:
+  skill-cli-regression:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -17,5 +17,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: for file in scripts/*.mjs; do node --check "$file" || exit; done
-      - run: python3 tests/local_api_smoke.py
+      - name: Check Node CLI scripts
+        run: for file in scripts/*.mjs; do node --check "$file" || exit; done
+      - name: Exercise Skill CLI against local DS mock
+        run: python3 tests/local_api_smoke.py

@@ -20,7 +20,7 @@ python3 tests/local_api_smoke.py
 git diff --check
 ```
 
-[GitHub Actions](https://github.com/Ice-Pure-Water/dolphinscheduler-ops/actions) 在推送与 PR 时运行同一套本机模拟回归。远端是否已运行以对应提交的检查状态为准。
+[GitHub Actions](https://github.com/Ice-Pure-Water/dolphinscheduler-ops/actions) 使用 GitHub 托管的 `ubuntu-latest` runner，在 push 与 PR 时运行 Node CLI 语法检查和 Skill CLI 对本机 mock DS API 的回归。该 workflow 不启动或部署 MCP HTTP 服务，也不依赖自建 runner 或 DS 环境。远端是否已运行以对应提交的检查状态为准。
 
 另需确认：
 
