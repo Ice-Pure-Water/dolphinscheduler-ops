@@ -1,6 +1,6 @@
 # dolphinscheduler-ops
 
-一个面向 Agent 的 DolphinScheduler 运维能力层。
+一个面向 Agent 的 DolphinScheduler 运维能力层。Skill 同时提供本机 CLI（Keychain Token）和 MCP 服务端能力。
 
 本仓库提供两部分能力：
 
@@ -14,24 +14,17 @@ MCP 不绑定某一个 AI 客户端。DS Access Token 只由 MCP 服务端持有
 已实现：
 
 - DS 3.2.0 OpenAPI 版本与 operationId 发现
-- 项目和工作流定义分页读取
-- 工作流结构摘要与依赖边读取
-- 工作流实例、任务实例、调度和脱敏日志读取
-- 工作流变更预览
-- 默认拒绝的项目创建工具
-- 本机 stdio MCP
-- 受 API key 保护的 Streamable HTTP MCP
-- HTTP 健康检查、运行指标、runtime 配置热加载
-- 受控源码修复上传：补丁校验、路径白名单、MCP 回归测试、修复分支推送
+- 项目、工作流定义、实例、任务实例、调度和脱敏日志读取
+- 工作流变更预览与受策略约束的定义更新、发布、调度和实例生命周期操作
+- 资源查询、受控资源写入与引用检查
+- 本机 stdio MCP 和受 API key 保护的 Streamable HTTP MCP
+- HTTP 健康检查、运行指标、runtime 配置热加载和受控源码修复上传
+- 本机 CLI、Keychain Token 初始化、只读 DAG 预检和写后回读
 
-当前未开放：
+安全边界：
 
-- 工作流定义保存和发布
-- 调度上线/下线
-- 实例启动、停止、重跑、补数
-- 资源中心写入
-- 任意 REST passthrough
-- 自动扩大 DS 账号权限
+- 写操作仍受 DS ACL、服务端策略、allowlist、明确授权和写后回读约束
+- 不提供任意 REST passthrough，也不自动扩大 DS 账号权限
 
 ## 架构
 
@@ -107,6 +100,7 @@ Authorization: Bearer <DS_MCP_HTTP_API_KEY>
 ## 文档
 
 - [Skill 使用与接入](SKILL.md)
+- [本机 CLI 使用说明](references/ds-ops-cli.md)
 - [客户端和 MCP 接入约定](platform/specs/003-agent-ds-orchestration/skill-integration.md)
 - [平台部署与 HTTP MCP](platform/README.md)
 - [使用指南](docs/usage.md)

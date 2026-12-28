@@ -7,7 +7,19 @@ description: "当任务涉及 DolphinScheduler 的版本核对、项目/工作�
 
 ## 目标
 
-用可回读、可审计的步骤操作 DolphinScheduler。Skill 负责流程和判断，DS MCP 或 REST 客户端负责具名 API 调用，DS Access Token 只在服务端安全环境中存在。
+用可回读、可审计的步骤操作 DolphinScheduler。Skill 负责流程和判断，可通过具名 MCP 工具或本机 CLI 调用 DS API。
+
+## 本机 CLI 与 Token
+
+本机 CLI 由 `scripts/run_with_keychain_token.py` 注入环境变量，Token 存放在 macOS Keychain。首次初始化使用 `scripts/init_ds_token.py` 的交互式终端流程；日常 API 请求使用 Token 认证。服务地址和默认资源上传目录保存在用户级本机配置中，不写入仓库。
+
+```bash
+python3 scripts/init_ds_token.py
+python3 scripts/run_with_keychain_token.py check-workflow \
+  --project-code "$PROJECT_CODE" --workflow-code "$WORKFLOW_CODE"
+```
+
+本机 CLI 命令和限制见 `references/ds-ops-cli.md`。执行写操作仍须先核对目标 OpenAPI、对象身份、授权、当前状态和可恢复基线，再预览、执行并回读验收。
 
 ## 每次任务的固定顺序
 

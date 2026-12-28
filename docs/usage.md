@@ -4,6 +4,19 @@
 
 本指南适用于 DolphinScheduler 运维 Skill、DS MCP 和依赖它们的 Agent 客户端。它覆盖安装、客户端接入、只读预检、HTTP MCP 部署和安全边界。
 
+## 本机 CLI 与 Token 初始化
+
+本机 CLI 通过 macOS Keychain 读取 DS Access Token。首次初始化从终端输入服务地址并按提示签发、保存 Token；日常命令由包装器注入 Token 和本机环境配置，不需要把凭据写入 shell 配置或仓库。已有 Token 时可用 `--reuse-existing-keychain` 验证并复用。
+
+```bash
+python3 scripts/init_ds_token.py
+python3 scripts/init_ds_token.py --reuse-existing-keychain --environment ds-current
+python3 scripts/run_with_keychain_token.py check-workflow \
+  --project-code "$PROJECT_CODE" --workflow-code "$WORKFLOW_CODE"
+```
+
+具体环境要求、配置位置、离线初始化、凭据处理和命令参数见 [CLI 使用说明](../references/ds-ops-cli.md)。本机 CLI 和 MCP 都遵守目标 DS 的 ACL 与操作授权。
+
 ## 客户端安装
 
 把仓库安装到客户端的 skills 目录。下面以 Codex 为例：
