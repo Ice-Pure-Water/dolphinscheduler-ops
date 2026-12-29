@@ -58,6 +58,7 @@ async def ds_workbench_status():
     tools = [
         {"name": "dolphinscheduler_list_projects", "access": "read_only"},
         {"name": "dolphinscheduler_list_workflow_definitions", "access": "read_only"},
+        {"name": "dolphinscheduler_list_data_sources", "access": "read_only"},
         {"name": "dolphinscheduler_discover_capabilities", "access": "read_only"},
         {"name": "dolphinscheduler_get_workflow_summary", "access": "read_only"},
         {"name": "dolphinscheduler_list_workflow_instances", "access": "read_only"},

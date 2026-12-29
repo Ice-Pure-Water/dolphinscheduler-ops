@@ -46,13 +46,14 @@ def test_discovery_returns_version_and_unclassified_operation_metadata():
     assert "test-token-never-return" not in json.dumps(result)
 
 
-def test_sanitized_live_contract_fixture_lists_reviewed_get_operations_only():
+def test_sanitized_contract_fixture_lists_reviewed_get_operations_only():
     fixture_path = Path(__file__).parent / "fixtures" / "ds-3.2.0-openapi-contract.json"
     fixture = json.loads(fixture_path.read_text())
     assert fixture["_fixture"]["kind"] == "sanitized-live-contract-excerpt"
     assert fixture["info"]["version"] == "3.2.0"
     assert "servers" not in fixture
     assert set(fixture["paths"]) == {
+        "/datasources",
         "/projects",
         "/projects/{projectCode}/process-definition",
         "/projects/{projectCode}/process-definition/{code}",
@@ -341,6 +342,42 @@ def test_project_and_workflow_definition_paging_use_exact_v1_contract():
     with pytest.raises(DSClientError) as workflow_error:
         asyncio.run(other.list_workflow_definitions("12", 1, 20))
     assert workflow_error.value.code == "operation_unavailable"
+
+
+def test_data_source_catalog_uses_exact_3_2_read_contract_and_token_scoped_search():
+    seen = []
+    paths = {"/datasources": {"get": {"operationId": "queryDataSourceListPaging", "parameters": [
+        {"name": "searchVal", "in": "query", "required": False},
+        {"name": "pageNo", "in": "query", "required": True},
+        {"name": "pageSize", "in": "query", "required": True},
+    ]}}}
+
+    def handler(request):
+        seen.append(request)
+        if request.url.path.endswith("/v3/api-docs"):
+            return httpx.Response(200, json={"info": {"version": "3.2.0"}, "paths": paths})
+        return httpx.Response(200, json={"code": 0, "data": {"total": 1, "totalList": [{"id": 37, "name": "legal-starrocks", "type": "STARROCKS"}]}})
+
+    client = DolphinSchedulerClient(DSSettings("https://ds.example.test/dolphinscheduler", "token"), httpx.MockTransport(handler))
+    result = asyncio.run(client.list_data_sources(2, 25, "legal"))
+    assert result["data"]["totalList"][0] == {"id": 37, "name": "legal-starrocks", "type": "STARROCKS"}
+    assert seen[1].url.path == "/dolphinscheduler/datasources"
+    assert dict(seen[1].url.params.multi_items()) == {"pageNo": "2", "pageSize": "25", "searchVal": "legal"}
+    assert seen[1].headers["token"] == "token"
+
+    wrong = DolphinSchedulerClient(DSSettings("https://ds.example.test", "token"), httpx.MockTransport(
+        lambda _request: httpx.Response(200, json={"info": {"version": "3.2.0"}, "paths": {
+            "/datasources": {"get": {"operationId": "queryDataSourceList", "parameters": []}},
+        }})))
+    with pytest.raises(DSClientError) as error:
+        asyncio.run(wrong.list_data_sources(1, 20))
+    assert error.value.code == "operation_unavailable"
+
+    wrong_version = DolphinSchedulerClient(DSSettings("https://ds.example.test", "token"), httpx.MockTransport(
+        lambda _request: httpx.Response(200, json={"info": {"version": "3.3.0"}, "paths": paths})))
+    with pytest.raises(DSClientError) as version_error:
+        asyncio.run(wrong_version.list_data_sources(1, 20))
+    assert version_error.value.code == "contract_mismatch"
 
 
 def test_project_paging_rejects_incomplete_or_unreviewed_parameter_contracts():

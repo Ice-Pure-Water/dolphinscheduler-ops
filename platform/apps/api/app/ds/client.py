@@ -158,6 +158,19 @@ class DolphinSchedulerClient:
         self._openapi = document
         return document
 
+    async def list_data_sources(self, page_no: int, page_size: int, search_val: str = "") -> dict:
+        # DS 3.2.0 DataSourceController.queryDataSourceListPaging exposes a
+        # token-scoped, paginated catalog. Do not read connectionParams.
+        document = await self._get_openapi()
+        if document.get("info", {}).get("version") != "3.2.0":
+            raise DSClientError("contract_mismatch", "数据源目录查询只验证过 DolphinScheduler 3.2.0")
+        query = {"pageNo": page_no, "pageSize": page_size}
+        if search_val:
+            query["searchVal"] = search_val
+        return await self._get_read_operation(
+            "queryDataSourceListPaging", "/datasources", "/datasources", query,
+        )
+
     async def list_projects(self, page_no: int, page_size: int) -> dict:
         # DS 3.2.0 的 OpenAPI 将 GET /projects 标记为 operationId
         # queryProjectListPaging_1。GET /v2/projects 使用无后缀的
@@ -494,6 +507,7 @@ _DEPLOYMENT_OPERATIONS = {
 }
 
 _READ_ONLY_OPERATIONS = {
+    ("GET", "/datasources", "queryDataSourceListPaging"),
     ("GET", "/projects", "queryProjectListPaging_1"),
     ("GET", "/projects/{projectCode}/process-definition", "queryProcessDefinitionListPaging"),
     ("GET", "/projects/{projectCode}/process-definition/{code}", "queryProcessDefinitionByCode"),

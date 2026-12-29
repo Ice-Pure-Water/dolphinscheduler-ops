@@ -26,6 +26,15 @@ def test_contract_version_and_unverified_write_fail_closed():
         TaskTypeRegistry("3.2.0", [TaskTypeContract("3.2.0", "SQL", {}, write_enabled=True)])
 
 
+def test_writable_task_types_only_lists_enabled_verified_contracts():
+    registry = TaskTypeRegistry("3.2.0", [
+        TaskTypeContract("3.2.0", "SHELL", {"type": "object"}, verification="verified", write_enabled=True, writable_paths=("taskParams",)),
+        TaskTypeContract("3.2.0", "SQL", {"type": "object"}),
+        TaskTypeContract("3.2.0", "READONLY", {"type": "object"}, verification="verified", writable_paths=("taskParams",)),
+    ])
+    assert registry.writable_task_types() == ["SHELL"]
+
+
 def test_verified_adapter_validates_schema_and_preserves_untouched_task_params():
     contract = TaskTypeContract(
         ds_version="3.2.0",

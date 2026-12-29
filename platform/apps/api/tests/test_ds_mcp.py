@@ -28,6 +28,7 @@ def test_mcp_registers_named_reads_and_default_deny_project_create():
     read_tools = {
         "dolphinscheduler_discover_capabilities",
         "dolphinscheduler_list_projects",
+        "dolphinscheduler_list_data_sources",
         "dolphinscheduler_list_workflow_definitions",
         "dolphinscheduler_get_workflow_summary",
         "dolphinscheduler_list_workflow_instances",
@@ -54,6 +55,33 @@ def test_mcp_registers_named_reads_and_default_deny_project_create():
         assert tools[name].annotations.destructive_hint is not True
     for name in write_tools:
         assert tools[name].annotations.destructive_hint is True
+
+
+def test_discover_capabilities_declares_verified_writable_task_types(monkeypatch):
+    class FakeClient:
+        async def discover_capabilities(self):
+            return {"version": "3.2.0", "title": "DolphinScheduler API", "operationCount": 0, "operations": []}
+
+    monkeypatch.setattr(mcp_module, "_client", lambda: FakeClient())
+    monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda *_: None)
+    result = asyncio.run(mcp_module.server.call_tool("dolphinscheduler_discover_capabilities", {}))
+    payload = json.loads(result.content[0].text)
+    assert payload["version"] == "3.2.0"
+    assert payload["writableTaskTypes"] == ["SHELL", "SQL", "SUB_PROCESS"]
+
+
+@pytest.mark.parametrize("version", ["3.1.0", "3.3.0", "unknown"])
+def test_discover_capabilities_rejects_unverified_ds_versions(monkeypatch, version):
+    class FakeClient:
+        async def discover_capabilities(self):
+            return {"version": version, "title": "DolphinScheduler API", "operationCount": 0, "operations": []}
+
+    monkeypatch.setattr(mcp_module, "_client", lambda: FakeClient())
+    audit = []
+    monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda *args: audit.append(args))
+    with pytest.raises(ToolError, match="只验证过 DolphinScheduler 3.2.0"):
+        asyncio.run(mcp_module.server.call_tool("dolphinscheduler_discover_capabilities", {}))
+    assert audit == [("dolphinscheduler_discover_capabilities", "error:capability_version_mismatch")]
 
 
 def test_business_result_tool_defaults_to_unverified_without_validator():
@@ -310,6 +338,61 @@ def test_project_catalog_rejects_invalid_rows_duplicates_oversize_and_bad_page_a
         asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_projects", {"page_no": 1, "page_size": 51}))
     with pytest.raises(ToolError, match="分页参数无效"):
         asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_projects", {"page_no": 0, "page_size": 20}))
+
+
+def test_data_source_catalog_returns_only_safe_fields_and_marks_paging_completeness(monkeypatch):
+    calls = []
+
+    class FakeClient:
+        async def list_data_sources(self, page_no, page_size, search_val=""):
+            calls.append((page_no, page_size, search_val))
+            return {"code": 0, "data": {"total": 21, "totalList": [
+                {"id": 37, "name": "legal-starrocks", "type": 13, "connectionParams": "SECRET_CONNECTION", "userName": "SECRET_USER", "note": "SECRET_NOTE"},
+                {"id": 38, "name": "legal-postgres", "type": "POSTGRESQL", "connectionParams": {"password": "SECRET_PASSWORD"}},
+            ]}}
+
+    monkeypatch.setattr(mcp_module, "_client", lambda: FakeClient())
+    audit = []
+    monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda *args: audit.append(args))
+    result = asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_data_sources", {
+        "page_no": 1, "page_size": 20, "search": "legal",
+    }))
+    payload = json.loads(result.content[0].text)
+    assert calls == [(1, 20, "legal")]
+    assert payload["total"] == 21 and payload["complete"] is False and payload["hasMore"] is True
+    assert payload["items"] == [
+        {"id": 37, "name": "legal-starrocks", "type": "STARROCKS"},
+        {"id": 38, "name": "legal-postgres", "type": "POSTGRESQL"},
+    ]
+    for hidden in ("connectionParams", "SECRET_CONNECTION", "SECRET_USER", "SECRET_NOTE", "SECRET_PASSWORD"):
+        assert hidden not in result.content[0].text
+    assert audit == [("dolphinscheduler_list_data_sources", "partial")]
+
+
+def test_data_source_catalog_rejects_incomplete_or_ambiguous_rows(monkeypatch):
+    class FakeClient:
+        payload = None
+
+        async def list_data_sources(self, *_args):
+            return {"code": 0, "data": self.payload}
+
+    client = FakeClient()
+    monkeypatch.setattr(mcp_module, "_client", lambda: client)
+    cases = [
+        ({"total": 1, "totalList": [{"name": "missing id", "type": 13}]}, "无效 ID"),
+        ({"total": 1, "totalList": [{"id": 1, "name": "missing type"}]}, "未识别类型"),
+        ({"total": 2, "totalList": [{"id": 1, "name": "a", "type": 13}, {"id": 1, "name": "b", "type": 13}]}, "重复 ID"),
+        ({"totalList": [{"id": 1, "name": "missing total", "type": 13}]}, "accepted"),
+    ]
+    for payload, _expected in cases[:3]:
+        client.payload = payload
+        with pytest.raises(ToolError):
+            asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_data_sources", {"page_no": 1, "page_size": 20}))
+    client.payload = cases[3][0]
+    incomplete = json.loads(asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_data_sources", {"page_no": 1, "page_size": 20})).content[0].text)
+    assert incomplete["total"] is None and incomplete["complete"] is False and incomplete["hasMore"] is True
+    with pytest.raises(ToolError, match="分页参数无效"):
+        asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_data_sources", {"page_no": 0, "page_size": 20}))
 
 
 def test_workflow_definition_catalog_whitelists_fields_checks_identity_and_pagination(monkeypatch):

@@ -56,6 +56,13 @@ class TaskTypeRegistry:
             raise TaskTypeError("未验证或未声明字段白名单的任务类型不得启用写入")
         self._contracts[contract.task_type] = contract
 
+    def writable_task_types(self) -> list[str]:
+        """Return task types explicitly enabled for verified writes on this DS version."""
+        return sorted(
+            task_type for task_type, contract in self._contracts.items()
+            if contract.write_enabled and contract.verification == "verified"
+        )
+
     def inspect(self, raw_definition: dict[str, Any]) -> TaskTypeView:
         raw = deepcopy(raw_definition)
         task_type = str(raw.get("taskType", "UNKNOWN"))

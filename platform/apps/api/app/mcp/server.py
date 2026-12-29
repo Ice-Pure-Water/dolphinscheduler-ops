@@ -50,6 +50,7 @@ class CapabilitiesResponse(BaseModel):
     title: str
     operationCount: int
     operations: list[OperationSummary]
+    writableTaskTypes: list[str]
 
 
 class TaskSummary(BaseModel):
@@ -112,6 +113,22 @@ class ProjectPage(BaseModel):
     pageSize: int
     total: int | None = None
     items: list[ProjectSummary]
+    complete: bool
+    hasMore: bool
+
+
+class DataSourceSummary(BaseModel):
+    id: int
+    name: str
+    type: str
+
+
+class DataSourcePage(BaseModel):
+    source: str = "dolphinscheduler"
+    pageNo: int
+    pageSize: int
+    total: int | None = None
+    items: list[DataSourceSummary]
     complete: bool
     hasMore: bool
 
@@ -612,6 +629,49 @@ def _project_page(payload: Any, page_no: int, page_size: int) -> ProjectPage:
     return ProjectPage.model_validate({"pageNo": page_no, "pageSize": page_size, "total": total, "items": items, "complete": complete, "hasMore": has_more})
 
 
+_DS_32_DATA_SOURCE_TYPES = {
+    0: "MYSQL", 1: "POSTGRESQL", 2: "HIVE", 3: "SPARK", 4: "CLICKHOUSE",
+    5: "ORACLE", 6: "SQLSERVER", 7: "DB2", 8: "PRESTO", 9: "H2",
+    10: "REDSHIFT", 11: "ATHENA", 12: "TRINO", 13: "STARROCKS", 14: "AZURESQL",
+    15: "DAMENG", 16: "OCEANBASE", 17: "SSH", 18: "KYUUBI", 19: "DATABEND",
+    20: "SNOWFLAKE", 21: "VERTICA", 22: "HANA", 23: "DORIS",
+}
+
+
+def _data_source_page(payload: Any, page_no: int, page_size: int) -> DataSourcePage:
+    page, rows = _page_data(payload, ("totalList", "list", "dataSourceList"), "数据源中心列表")
+    items = []
+    seen: set[int] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ToolError("DS 数据源中心列表含无法识别记录，已拒绝返回。")
+        raw_id = row.get("id")
+        if type(raw_id) is not int or raw_id < 1:
+            raise ToolError("DS 数据源中心列表含无效 ID，已拒绝返回。")
+        if raw_id in seen:
+            raise ToolError("DS 数据源中心列表含重复 ID，已拒绝返回。")
+        seen.add(raw_id)
+        name = row.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ToolError("DS 数据源中心列表含缺失名称，已拒绝返回。")
+        raw_type = row.get("type")
+        if type(raw_type) is int:
+            type_name = _DS_32_DATA_SOURCE_TYPES.get(raw_type)
+        elif isinstance(raw_type, str) and raw_type.strip():
+            type_name = raw_type.strip().upper()
+        else:
+            type_name = None
+        if not type_name:
+            raise ToolError("DS 数据源中心列表含未识别类型，已拒绝返回。")
+        # connectionParams, note, userName and all other fields are intentionally omitted.
+        items.append({"id": raw_id, "name": name, "type": type_name})
+    total, complete, has_more = _page_metadata(page, page_no, page_size, len(rows))
+    return DataSourcePage.model_validate({
+        "pageNo": page_no, "pageSize": page_size, "total": total,
+        "items": items, "complete": complete, "hasMore": has_more,
+    })
+
+
 def _workflow_definition_page(payload: Any, project_code: str, page_no: int, page_size: int) -> WorkflowDefinitionPage:
     page, rows = _page_data(payload, ("totalList", "list", "processDefinitionList"), "工作流定义列表")
     items = []
@@ -874,14 +934,28 @@ def _persist_preview(project_code: str, definition_code: str, idempotency_key: s
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_discover_capabilities() -> CapabilitiesResponse:
-    """读取已配置 DS 的版本和 OpenAPI 操作目录。发现的 API 操作不会自动获得调用授权。"""
+    """读取已配置 DS 的版本、OpenAPI 操作目录和当前已验证可写任务类型。"""
+    from app.ds.deployment import _task_registry
     try:
-        result = CapabilitiesResponse.model_validate({"status": "verified", **await _client().discover_capabilities()})
+        document = await _client().discover_capabilities()
+        if document.get("version") != "3.2.0":
+            raise ToolError(
+                f"当前 MCP 的任务类型写入能力只验证过 DolphinScheduler 3.2.0，实际版本为 {document.get('version', 'unknown')}"
+            )
+        registry = _task_registry()
+        result = CapabilitiesResponse.model_validate({
+            "status": "verified",
+            "writableTaskTypes": registry.writable_task_types(),
+            **document,
+        })
         _record_tool_audit("dolphinscheduler_discover_capabilities", "success")
         return result
     except DSClientError as exc:
         _record_tool_audit("dolphinscheduler_discover_capabilities", f"error:{exc.code}")
         raise ToolError(f"DS 能力发现失败（{exc.code}）：{exc.message}") from exc
+    except ToolError:
+        _record_tool_audit("dolphinscheduler_discover_capabilities", "error:capability_version_mismatch")
+        raise
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
@@ -899,6 +973,24 @@ async def dolphinscheduler_list_projects(page_no: int = 1, page_size: int = 20) 
         raise ToolError(f"DS 项目枚举失败（{exc.code}）：{exc.message}") from exc
     except ToolError:
         _record_tool_audit("dolphinscheduler_list_projects", "error:response_validation")
+        raise
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+async def dolphinscheduler_list_data_sources(page_no: int = 1, page_size: int = 20, search: str = "") -> DataSourcePage:
+    """从 DS 数据源中心读取当前 Token 用户可见的数据源 ID、名称和类型；不返回连接参数或密钥。"""
+    if page_no < 1 or page_size < 1 or page_size > 50 or len(search) > 200:
+        raise ToolError("数据源分页参数无效：page_no 至少为 1，page_size 范围为 1–50，search 最多 200 字符。")
+    try:
+        payload = await _client().list_data_sources(page_no, page_size, search)
+        result = _data_source_page(payload, page_no, page_size)
+        _record_tool_audit("dolphinscheduler_list_data_sources", "success" if result.complete else "partial")
+        return result
+    except DSClientError as exc:
+        _record_tool_audit("dolphinscheduler_list_data_sources", f"error:{exc.code}")
+        raise ToolError(f"DS 数据源中心查询失败（{exc.code}）：{exc.message}") from exc
+    except ToolError:
+        _record_tool_audit("dolphinscheduler_list_data_sources", "error:response_validation")
         raise
 
 

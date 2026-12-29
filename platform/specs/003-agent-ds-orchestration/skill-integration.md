@@ -62,7 +62,7 @@ Skill 以 Git checkout 部署时，每项任务开始运行 `python3 scripts/upd
 
 项目和工作流读取直接由 DS 按当前 Token 用户权限返回。401、403、业务错误、分页不完整和版本契约不一致必须保留并停止后续动作。工具不提供 raw HTTP passthrough，不把 Token 或任务脚本回传给客户端。
 
-当前提供项目/工作流读取、能力发现、工作流摘要、实例和任务状态、调度读取、脱敏日志、变更预览、写策略状态，以及默认拒绝的项目创建与工作流上线写工具：
+当前提供项目/工作流读取、能力发现、工作流摘要、实例和任务状态、调度读取、脱敏日志、变更预览、写策略状态，以及默认拒绝的项目创建与工作流上线写工具。`dolphinscheduler_discover_capabilities` 同时返回当前已验证可写任务类型 `writableTaskTypes`，客户端据此核对方案节点类型，不能从写工具参数 schema 猜测。数据源中心只读工具 `dolphinscheduler_list_data_sources` 返回当前 DS Token 用户可见的数据源 `id`、`name`、`type` 和分页完整性，不回传 `connectionParams`、用户名、备注或密码。
 
 | 写工具 | 用途 | 边界 |
 |---|---|---|
@@ -77,7 +77,7 @@ Skill 以 Git checkout 部署时，每项任务开始运行 `python3 scripts/upd
 
 维护定义时默认拒绝暂停实例。停用或恢复定时、下线、更新任务及发布可以显式指定 `paused_instance_id` 和 `workflow_version`。只允许一条已暂停实例，必须逐次核对其全部任务归属和状态，仅接受 SUCCESS 与 PAUSE 且至少有一项 PAUSE。服务端核对动作授权、额度和实例状态。新 MCP 调用即确认当前请求，由 DS 账号权限决定能否执行。已进入审批的历史作业不会自动批准或重放。不会恢复实例，也不放宽新启动、回滚或删除的检查。
 
-SQL/SHELL/SUB_PROCESS 支持更新参数。`SWITCH` 仅支持用 `remapTargets` 将单个失效编号映射到已存在的直接下游，条件、顺序和默认分支属性保持不变。重建任务时禁止直接替换 SWITCH 的下游节点。其余未适配类型只读。
+SQL/SHELL/SUB_PROCESS 支持更新参数。PySpark 作业按当前已验证能力使用 `SHELL` 节点调用 `spark-submit` 或项目已有启动脚本，不映射为未验证的原生 SPARK/PYTHON 节点；脚本路径或资源不可由 DS Worker 访问时必须阻止上线，不能假定 DataLoop 任务目录会自动挂载。`SWITCH` 仅支持用 `remapTargets` 将单个失效编号映射到已存在的直接下游，条件、顺序和默认分支属性保持不变。重建任务时禁止直接替换 SWITCH 的下游节点。其余未适配类型只读。
 
 `start_workflow` 的接续模式要求明确版本、`paused_instance_id`、`start_task_code` 和 `replay_outputs`（输出名到已成功的上游任务实例 ID）。只支持单链上游、同名同类型且原先已成功的起点。用 `preview_only=true` 检查参数长度和数组数量，再用同一组请求和 `expected_replay_digest` 启动新版的起点与下游。原实例保持暂停，禁止并行恢复。运行批次的持有权和有效期仍需业务侧核实。提交后仅按 trigger 轮询，回读延迟不重发启动。
 

@@ -2,9 +2,9 @@
   "_fixture": {
     "kind": "sanitized-live-contract-excerpt",
     "targetVersion": "3.2.0",
-    "source": "authorized current DS Web OpenAPI metadata",
-    "capturedOn": "2026-12-08",
-    "scope": "eight explicitly reviewed read operations; no server URL, examples, credentials, or business records"
+    "source": "authorized current DS Web OpenAPI metadata for existing operations; Apache DolphinScheduler 3.2.0 DataSourceController source for queryDataSourceListPaging",
+    "capturedOn": "2026-12-08 plus upstream tag source review",
+    "scope": "eight target-observed read operations plus one upstream-reviewed data-source catalog operation; runtime client rechecks exact target version/path/operationId; no server URL, examples, credentials, or business records"
   },
   "openapi": "3.0.1",
   "info": {
@@ -12,6 +12,17 @@
     "version": "3.2.0"
   },
   "paths": {
+    "/datasources": {
+      "get": {
+        "operationId": "queryDataSourceListPaging",
+        "parameters": [
+          {"name": "searchVal", "in": "query", "required": false, "schema": {"type": "string"}},
+          {"name": "pageNo", "in": "query", "required": true, "schema": {"type": "integer", "format": "int32"}},
+          {"name": "pageSize", "in": "query", "required": true, "schema": {"type": "integer", "format": "int32"}}
+        ],
+        "responses": {"200": {"content": {"*/*": {"schema": {"$ref": "#/components/schemas/Result"}}}}}
+      }
+    },
     "/projects": {
       "get": {
         "operationId": "queryProjectListPaging_1",
