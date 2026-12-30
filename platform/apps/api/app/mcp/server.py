@@ -1449,13 +1449,29 @@ async def dolphinscheduler_start_workflow(
     replay_outputs: dict[str, str] | None = None,
     preview_only: bool = False,
     expected_replay_digest: str = "",
+    execution_mode: Literal["INCREMENTAL", "FULL"] | None = None,
+    run_date: str | None = None,
 ) -> WorkflowExecutionResponse:
-    """启动 ONLINE 工作流。接续模式按输出名和上游实例任务 ID 复用已核实的变量。"""
+    """启动 ONLINE 全工作流；可用 INCREMENTAL 默认或 FULL 传空 run_date。接续模式按已核实上游输出运行。"""
     project_code, definition_code, workflow_name = project_code.strip(), definition_code.strip(), workflow_name.strip()
     if not project_code.isdecimal() or not definition_code.isdecimal() or not workflow_name:
         raise ToolError("project_code、definition_code 与 workflow_name 必填")
     if len(idempotency_key) < 16 or len(idempotency_key) > 128:
         raise ToolError("idempotency_key 长度必须在 16–128 字符之间")
+    if execution_mode is None:
+        if run_date is not None:
+            raise ToolError("run_date 必须和 execution_mode 一起传入")
+    else:
+        if start_params is not None or paused_instance_id or start_task_code or replay_outputs or preview_only:
+            raise ToolError("execution_mode 不能与手工参数、接续执行或预览混用")
+        if execution_mode == "FULL":
+            if run_date not in (None, ""):
+                raise ToolError("FULL 模式不接受 run_date；全量以空值运行")
+            start_params = {"run_date": ""}
+        elif run_date is not None:
+            if not re.fullmatch(r"[0-9]{8}", run_date):
+                raise ToolError("INCREMENTAL run_date 必须是 yyyyMMdd")
+            start_params = {"run_date": run_date}
     deployment = _deployment_for("start_workflow", project_code, definition_code, workflow_name,
                                  workflow_version, idempotency_key)
     deployment.pin_pause(paused_instance_id)
@@ -1477,12 +1493,14 @@ async def dolphinscheduler_start_workflow(
         return WorkflowExecutionResponse(projectCode=project_code, definitionCode=definition_code,
             workflowName=workflow_name, workflowVersion=str(result["version"]), accepted=False,
             triggerCode="", instanceIds=[], backfill=False, verified=False, replayDigest=result["replayDigest"],
-            parameterBytes=result["parameterBytes"], arraySizes=result["arraySizes"])
+            parameterBytes=result["parameterBytes"], arraySizes=result["arraySizes"],
+            executionMode=execution_mode)
     _record_tool_audit("dolphinscheduler_start_workflow", "accepted_verified")
     return WorkflowExecutionResponse(projectCode=project_code, definitionCode=definition_code,
                                      workflowName=workflow_name, workflowVersion=str(result["version"]),
                                      accepted=True, triggerCode=result["triggerCode"],
-                                     instanceIds=result["instanceIds"], backfill=False, verified=True)
+                                     instanceIds=result["instanceIds"], backfill=False, verified=True,
+                                     executionMode=execution_mode)
 
 
 @server.tool(annotations=ToolAnnotations(destructive_hint=True, open_world_hint=False))

@@ -97,7 +97,7 @@ DS_MCP_SOURCE_REPAIR_ENABLED=true
 
 更新 OFFLINE 工作流中的 `SUB_PROCESS` 节点时，可显式修改 `processDefinitionVersion`。MCP 只允许绑定同项目当前 ONLINE 版本，并分页确认该版本存在于完整历史；写后回读流程版本、任务版本、目标版本和调度基线。
 
-`dolphinscheduler_start_workflow_task` 可从指定叶子 SQL/SHELL 节点单独启动，避免运行其上游节点。`execution_mode=INCREMENTAL` 默认使用工作流 `run_date`；可选传入 `run_date=yyyyMMdd`。`execution_mode=FULL` 显式以空 `run_date` 启动。该工具要求任务为叶子节点、工作流 ONLINE 且无活动实例；调用前应确认所需 ODS 数据已就绪。
+`dolphinscheduler_start_workflow` 可通过 `execution_mode=INCREMENTAL|FULL` 选择整条 DAG 的范围；INCREMENTAL 默认使用工作流 `run_date`，FULL 显式传空 `run_date`，会按 DAG 执行包括上游 Hive 同步在内的全部节点。`dolphinscheduler_start_workflow_task` 可从指定叶子 SQL/SHELL 节点单独启动，避免运行其上游节点；同样支持两种模式。任务级启动要求工作流 ONLINE 且无活动实例；调用前应确认所需 ODS 数据已就绪。
 
 ## MCP 升级验收
 

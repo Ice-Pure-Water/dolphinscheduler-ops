@@ -644,6 +644,47 @@ def task_only_workflow(ds):
                "preStatements": [], "postStatements": [], "resourceList": [], "displayRows": 10})
 
 
+def two_node_workflow(ds):
+    task_only_workflow(ds)
+    doc = ds.docs["44"]
+    dws = deepcopy(doc["taskDefinitionList"][0])
+    hive = deepcopy(dws)
+    hive.update(code=100, name="hive-sync")
+    dws.update(code=101, name="dws")
+    doc["taskDefinitionList"] = [hive, dws]
+    doc["processTaskRelationList"] = [
+        dict(preTaskCode=0, preTaskVersion=0, postTaskCode=100, postTaskVersion=1,
+             conditionType="NONE", conditionParams={}),
+        dict(preTaskCode=100, preTaskVersion=1, postTaskCode=101, postTaskVersion=1,
+             conditionType="NONE", conditionParams={}),
+    ]
+
+
+def test_full_workflow_start_uses_empty_run_date_and_keeps_hive_in_dag(ds):
+    two_node_workflow(ds)
+    result = call("start_workflow", definition_code="44", execution_mode="FULL")
+    fields = ds.start_fields[-1]
+    assert result.accepted and result.verified and result.executionMode == "FULL"
+    assert "startNodeList" not in fields and "taskDependType" not in fields
+    assert json.loads(fields["startParams"]) == {"run_date": ""}
+    assert [task["name"] for task in ds.docs["44"]["taskDefinitionList"]] == ["hive-sync", "dws"]
+
+
+def test_incremental_workflow_start_uses_default_or_explicit_date(ds):
+    two_node_workflow(ds)
+    implicit = call("start_workflow", definition_code="44", execution_mode="INCREMENTAL")
+    assert implicit.executionMode == "INCREMENTAL"
+    assert "startParams" not in ds.start_fields[-1]
+    ds.instances.clear()
+    explicit = asyncio.run(server.dolphinscheduler_start_workflow(
+        project_code="12", definition_code="44", workflow_name="demo",
+        idempotency_key="workflow-incremental-20261229", execution_mode="INCREMENTAL",
+        run_date="20261229"))
+    assert explicit.executionMode == "INCREMENTAL"
+    assert json.loads(ds.start_fields[-1]["startParams"]) == {"run_date": "20261229"}
+    assert "startNodeList" not in ds.start_fields[-1]
+
+
 def test_task_only_full_start_uses_empty_run_date_and_does_not_start_upstream(ds):
     task_only_workflow(ds)
     result = call("start_workflow_task", definition_code="44", task_code="101", execution_mode="FULL")
