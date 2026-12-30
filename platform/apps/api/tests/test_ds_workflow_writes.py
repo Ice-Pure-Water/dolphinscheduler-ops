@@ -298,6 +298,30 @@ def test_change_subprocess_preserves_schedule(ds):
     assert ds.calls == ["updateTaskDefinition_1"]
 
 
+def test_pin_subprocess_to_existing_workflow_version(ds):
+    parent(ds)
+    ds.docs["22"]["processDefinition"].update(version=2, releaseState="ONLINE")
+    ds.docs["44"]["taskDefinitionList"][0]["taskParams"] = {"processDefinitionCode": 22}
+    result = call("update_workflow_offline", definition_code="44", workflow_version="1",
+                  task_updates=[dict(task_code="101", task_type="SUB_PROCESS",
+                                     patch={"processDefinitionVersion": 2})])
+    params = ds.docs["44"]["taskDefinitionList"][0]["taskParams"]
+    assert result.verified and result.version == "2"
+    assert params == {"processDefinitionCode": 22, "processDefinitionVersion": 2}
+    assert ds.calls == ["updateTaskDefinition_1"]
+
+
+def test_subprocess_version_update_rejects_missing_target_version_before_write(ds):
+    parent(ds)
+    ds.docs["22"]["processDefinition"].update(version=3, releaseState="ONLINE")
+    ds.docs["44"]["taskDefinitionList"][0]["taskParams"] = {"processDefinitionCode": 22}
+    with pytest.raises(ToolError, match="目标版本不在完整版本历史"):
+        call("update_workflow_offline", definition_code="44", workflow_version="1",
+             task_updates=[dict(task_code="101", task_type="SUB_PROCESS",
+                                patch={"processDefinitionVersion": 3})])
+    assert ds.calls == []
+
+
 def test_shell_update_uses_workflow_tasks_when_task_detail_returns_50043(ds):
     call("create_workflow_offline", steps=[dict(id="s", name="parse", dependencies=[], command="old-script")])
     ds.task_detail_50043 = True

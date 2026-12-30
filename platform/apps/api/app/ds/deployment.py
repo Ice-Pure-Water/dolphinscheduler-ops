@@ -615,6 +615,23 @@ class Deployment:
         self.finish(True)
         return {**self.result(root), 'created': True}
 
+    async def _check_subprocess_target_version(self, target_code: Any, target_version: Any) -> None:
+        if (isinstance(target_code, bool) or not str(target_code).isdecimal()
+                or isinstance(target_version, bool) or not isinstance(target_version, int) or target_version < 1):
+            raise ToolError('SUB_PROCESS 目标工作流版本无效')
+        response = await self.client.get_workflow_definition(self.project, str(target_code))
+        target = response.get('data', response).get('processDefinition') or {}
+        if (str(target.get('code')) != str(target_code)
+                or str(target.get('projectCode')) != self.project
+                or target.get('releaseState') != 'ONLINE'
+                or int(target.get('version', 0)) != target_version):
+            raise ToolError('SUB_PROCESS 只能绑定同项目当前 ONLINE 版本')
+        versions = await pages(
+            lambda page_no: self.client.list_workflow_versions(self.project, str(target_code), page_no, 100),
+            'version')
+        if not any(int(row.get('version', 0)) == target_version for row in versions):
+            raise ToolError('SUB_PROCESS 目标版本不在完整版本历史中，拒绝更新引用')
+
     async def _check_subprocess_target(self, target_code: Any) -> None:
         pending = [str(target_code)]
         seen = set()
@@ -953,6 +970,9 @@ class Deployment:
             validated = validate_task_params(update.task_type, next_params)
             if update.task_type == 'SUB_PROCESS':
                 await self._check_subprocess_target(validated['processDefinitionCode'])
+                if 'processDefinitionVersion' in update.patch:
+                    await self._check_subprocess_target_version(
+                        validated['processDefinitionCode'], validated['processDefinitionVersion'])
             changed[update.task_code] = validated
 
         task_keys = ('id', 'code', 'name', 'version', 'description', 'projectCode', 'userId', 'taskType',
@@ -1017,8 +1037,9 @@ class Deployment:
             target = updates[0].task_code
             if not any(str(edge.get("postTaskCode")) == target for edge in source_relations):
                 raise ToolError("单任务缺少入边")
-            if updates[0].task_type == 'SUB_PROCESS' and set(updates[0].patch) != {'processDefinitionCode'}:
-                raise ToolError('子流程单节点更新仅支持切换 processDefinitionCode')
+            if (updates[0].task_type == 'SUB_PROCESS'
+                    and not set(updates[0].patch) <= {'processDefinitionCode', 'processDefinitionVersion'}):
+                raise ToolError('子流程单节点更新仅支持 processDefinitionCode/processDefinitionVersion')
             if updates[0].task_type == 'SHELL' and 'resourceList' in updates[0].patch:
                 raise ToolError('SHELL 单节点更新暂不支持资源绑定，请使用完整定义更新')
             operation = 'updateTaskDefinition_1'

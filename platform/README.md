@@ -95,6 +95,8 @@ DS_MCP_SOURCE_REPAIR_ENABLED=true
 
 资源写入可额外受 `DS_ALLOWED_RESOURCE_PREFIXES` 路径前缀限制；配置非空时必须命中任一前缀，留空时由 DS Token 用户 ACL 决定资源中心可操作范围。删除还要求 `DS_RESOURCE_DELETE_GLOBAL_SCAN_CONFIRMED=true` 并完成可见项目的工作流引用全量扫描。失败或回读不确定时停止后续动作并将派发结果置为 `reconcile_required`。未注册业务验证器时结果为 `unverified`。
 
+更新 OFFLINE 工作流中的 `SUB_PROCESS` 节点时，可显式修改 `processDefinitionVersion`。MCP 只允许绑定同项目当前 ONLINE 版本，并分页确认该版本存在于完整历史；写后回读流程版本、任务版本、目标版本和调度基线。
+
 ## MCP 升级验收
 
 部署新提交并重启常驻 MCP 服务后，从实际客户端重新连接并查询工具清单。确认 `dolphinscheduler_offline_workflow` 和 `dolphinscheduler_get_workflow_instance` 可见，再使用已知项目、工作流及实例 ID 做一次只读查询，核对实例状态和定义版本。工作流下线前先停用关联调度，工具会在写入后回读发布状态。接续启动先用 `preview_only` 核对上游输出和摘要，再携带 `expected_replay_digest` 提交。
