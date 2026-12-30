@@ -51,8 +51,8 @@ def test_ds_capabilities_stays_local_when_unconfigured(client, monkeypatch):
     assert response.json() == {"status": "not_configured", "version": None, "operationCount": 0, "operations": []}
     status = client.get("/api/v1/ds/workbench-status")
     assert status.status_code == 200 and status.json()["status"] == "not_configured"
-    assert len(status.json()["tools"]) == 34
-    assert len({tool["name"] for tool in status.json()["tools"]}) == 34
+    assert len(status.json()["tools"]) == 35
+    assert len({tool["name"] for tool in status.json()["tools"]}) == 35
     assert {tool["name"] for tool in status.json()["tools"]} >= {"dolphinscheduler_list_projects", "dolphinscheduler_list_workflow_definitions"}
     assert status.json()["policy"]["dsAclAuthoritative"] is True
     assert status.json()["policy"]["resourcePathWhitelistConfigured"] is False

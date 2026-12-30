@@ -1217,6 +1217,7 @@ class Deployment:
 
     async def start_workflow(self, *, start_params: dict[str, str] | None = None,
                              start_task_code: str = "", replay_outputs: dict[str, str] | None = None,
+                             task_only_code: str = "", execution_mode: str = "", run_date: str | None = None,
                              preview_only: bool = False, expected_replay_digest: str = "",
                              worker_group: str = 'default', tenant_code: str = 'default',
                              backfill_start: str | None = None, backfill_end: str | None = None) -> dict[str, Any]:
@@ -1242,7 +1243,33 @@ class Deployment:
             if (not isinstance(key, str) or key not in allowed_params or not isinstance(value, str)
                     or re.search(r'pass|token|secret|credential|private.?key', key, re.I)):
                 raise ToolError('启动参数必须匹配非敏感的工作流 IN 参数名和值')
-        if self.paused_id or start_task_code or replay_outputs:
+        if task_only_code:
+            if (self.paused_id or start_task_code or replay_outputs or backfill_start or backfill_end
+                    or start_params or execution_mode not in {'INCREMENTAL', 'FULL'}):
+                raise ToolError('单任务启动不能混用接续执行、补数或通用启动参数')
+            if not task_only_code.isdecimal() or 'run_date' not in allowed_params:
+                raise ToolError('单任务运行要求有效 task_code 和工作流 IN 参数 run_date')
+            if execution_mode == 'FULL':
+                if run_date not in (None, ''):
+                    raise ToolError('FULL 模式不接受 run_date；全量以空值运行')
+                params = {'run_date': ''}
+            elif run_date is not None:
+                if not re.fullmatch(r'\d{8}', run_date):
+                    raise ToolError('INCREMENTAL run_date 必须是 yyyyMMdd')
+                params = {'run_date': run_date}
+            else:
+                params = {}
+            data = await self.definition()
+            target = next((row for row in data.get('taskDefinitionList', [])
+                           if str(row.get('code')) == task_only_code), None)
+            if target is None or target.get('taskType') not in {'SQL', 'SHELL'}:
+                raise ToolError('单任务启动只允许已有 SQL/SHELL 节点')
+            if any(str(rel.get('preTaskCode')) == task_only_code
+                   for rel in data.get('processTaskRelationList', [])):
+                raise ToolError('单任务启动只允许叶子节点，避免联带启动下游任务')
+        elif execution_mode or run_date is not None:
+            raise ToolError('execution_mode/run_date 仅用于单任务增量/全量启动')
+        elif self.paused_id or start_task_code or replay_outputs:
             if params or backfill_start or backfill_end:
                 raise ToolError("不能混用接续执行、手工参数和补数")
             params = await self._upstream_outputs(start_task_code, replay_outputs or {})
@@ -1273,7 +1300,7 @@ class Deployment:
         operation = 'startProcessInstance'
         await self.client.check_deployment_contract(operation, {'processDefinitionCode', 'scheduleTime',
             'failureStrategy', 'warningType', 'processInstancePriority', 'execType', 'workerGroup', 'tenantCode', 'version'})
-        if start_task_code:
+        if start_task_code or task_only_code:
             await self.client.check_deployment_contract(operation, {'processDefinitionCode', 'scheduleTime',
                 'failureStrategy', 'warningType', 'processInstancePriority', 'execType', 'workerGroup', 'tenantCode',
                 'version', 'startParams', 'startNodeList', 'taskDependType'})
@@ -1285,6 +1312,8 @@ class Deployment:
         if start_task_code:
             request.update(start_task_code=start_task_code, paused_instance_id=self.paused_id,
                            replay_outputs=replay_outputs)
+        if task_only_code:
+            request.update(task_only_code=task_only_code, execution_mode=execution_mode, run_date=run_date)
         if preview_only:
             if not start_task_code:
                 raise ToolError("接续预检需要任务起点")
@@ -1305,6 +1334,8 @@ class Deployment:
             if params != await self._upstream_outputs(start_task_code, replay_outputs or {}):
                 raise ToolError("上游输出发生变化，取消提交")
             fields.update(startNodeList=start_task_code, taskDependType="TASK_POST")
+        if task_only_code:
+            fields.update(startNodeList=task_only_code, taskDependType="TASK_POST")
         if run_mode:
             fields['runMode'] = run_mode
         if start_params_text:
@@ -1340,7 +1371,8 @@ class Deployment:
         self.finish(True)
         return {'accepted': True, 'triggerCode': str(trigger), 'instances': instances,
                 'instanceIds': [item['id'] for item in instances],
-                'backfill': backfill, 'version': str(root['version']), 'verified': True}
+                'backfill': backfill, 'version': str(root['version']), 'verified': True,
+                'executionMode': execution_mode or None, 'startTaskCode': task_only_code or start_task_code or None}
 
     async def instance_action(self, instance_id: str, action: str) -> dict[str, Any]:
         actions = {

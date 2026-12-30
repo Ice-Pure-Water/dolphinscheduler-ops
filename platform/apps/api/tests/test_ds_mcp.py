@@ -46,8 +46,8 @@ def test_mcp_registers_named_reads_and_ds_acl_governed_write_tools():
         "dolphinscheduler_diagnose_instance",
         "dolphinscheduler_validate_business_result",
     }
-    write_tools.update({"dolphinscheduler_start_workflow", "dolphinscheduler_backfill_workflow",
-                        "dolphinscheduler_instance_action"})
+    write_tools.update({"dolphinscheduler_start_workflow", "dolphinscheduler_start_workflow_task",
+                        "dolphinscheduler_backfill_workflow", "dolphinscheduler_instance_action"})
     assert names == read_tools | write_tools
     tools = {tool.name: tool for tool in asyncio.run(mcp_module.server.list_tools())}
     for name in read_tools:

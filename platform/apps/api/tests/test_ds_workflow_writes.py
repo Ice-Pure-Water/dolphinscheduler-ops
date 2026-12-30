@@ -22,6 +22,7 @@ class FakeDS:
         self.schedule = {}
         self.instances = {}
         self.task_detail_50043 = False
+        self.start_fields = []
 
     async def check_deployment_contract(self, operation, fields):
         assert operation in {"updateTaskDefinition_1", "genTaskCodeList", "createProcessDefinition", "updateProcessDefinition",
@@ -92,6 +93,7 @@ class FakeDS:
                 start += 1
             return {"data": codes}
         if operation == "startProcessInstance":
+            self.start_fields.append(deepcopy(fields))
             assert fields["execType"] in {"START_PROCESS", "COMPLEMENT_DATA"}
             assert fields["version"] == self.docs[str(fields["processDefinitionCode"])]["processDefinition"]["version"]
             self.instances["9001"] = {"id": 9001, "processDefinitionCode": int(target) if target else fields["processDefinitionCode"],
@@ -627,6 +629,58 @@ def test_start_and_backfill_require_offline_gate_and_trigger_readback(ds):
     backfill = call("backfill_workflow", definition_code="44", start_time="2026-01-01 00:00:00",
                     end_time="2026-01-02 00:00:00")
     assert backfill.backfill and backfill.instanceIds == ["9001"]
+
+
+def task_only_workflow(ds):
+    parent(ds)
+    doc = ds.docs["44"]
+    doc["processDefinition"]["releaseState"] = "ONLINE"
+    doc["processDefinition"]["globalParams"] = json.dumps([
+        {"prop": "run_date", "value": "$[yyyyMMdd]", "direct": "IN", "type": "VARCHAR"}
+    ])
+    task = doc["taskDefinitionList"][0]
+    task.update(taskType="SQL", taskParams={"type": "STARROCKS", "datasource": 34,
+               "sqlType": "1", "sql": "INSERT INTO dws SELECT 1", "localParams": [],
+               "preStatements": [], "postStatements": [], "resourceList": [], "displayRows": 10})
+
+
+def test_task_only_full_start_uses_empty_run_date_and_does_not_start_upstream(ds):
+    task_only_workflow(ds)
+    result = call("start_workflow_task", definition_code="44", task_code="101", execution_mode="FULL")
+    fields = ds.start_fields[-1]
+    assert result.accepted and result.verified and result.executionMode == "FULL"
+    assert result.startTaskCode == "101" and result.instanceIds == ["9001"]
+    assert fields["startNodeList"] == "101" and fields["taskDependType"] == "TASK_POST"
+    assert json.loads(fields["startParams"]) == {"run_date": ""}
+    assert "24146480790784" not in str(fields)
+
+
+def test_task_only_incremental_start_uses_default_or_explicit_run_date(ds):
+    task_only_workflow(ds)
+    implicit = call("start_workflow_task", definition_code="44", task_code="101")
+    assert implicit.executionMode == "INCREMENTAL"
+    assert "startParams" not in ds.start_fields[-1]
+    ds.instances.clear()
+    explicit = asyncio.run(server.dolphinscheduler_start_workflow_task(
+        project_code="12", definition_code="44", workflow_name="demo", task_code="101",
+        idempotency_key="task-only-incremental-20261229", run_date="20261229"))
+    assert explicit.executionMode == "INCREMENTAL"
+    assert json.loads(ds.start_fields[-1]["startParams"]) == {"run_date": "20261229"}
+
+
+def test_task_only_full_rejects_non_empty_date_and_non_leaf_nodes(ds):
+    task_only_workflow(ds)
+    with pytest.raises(ToolError, match="FULL 模式不接受 run_date"):
+        call("start_workflow_task", definition_code="44", task_code="101", execution_mode="FULL",
+             run_date="20261230")
+    assert not ds.calls
+    doc = ds.docs["44"]
+    doc["taskDefinitionList"].append(dict(doc["taskDefinitionList"][0], code=102, name="downstream"))
+    doc["processTaskRelationList"].append(dict(preTaskCode=101, preTaskVersion=1, postTaskCode=102,
+                                                postTaskVersion=1, conditionType="NONE", conditionParams={}))
+    with pytest.raises(ToolError, match="叶子节点"):
+        call("start_workflow_task", definition_code="44", task_code="101", execution_mode="FULL")
+    assert not ds.calls
 
 
 @pytest.mark.parametrize("state", ["SUCCESS", "RUNNING_EXECUTION"])

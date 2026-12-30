@@ -84,6 +84,7 @@ async def ds_workbench_status():
         {"name": "dolphinscheduler_release_workflow", "access": "write_ds_acl"},
         {"name": "dolphinscheduler_set_schedule_state", "access": "write_ds_acl"},
         {"name": "dolphinscheduler_start_workflow", "access": "write_ds_acl"},
+        {"name": "dolphinscheduler_start_workflow_task", "access": "write_ds_acl"},
         {"name": "dolphinscheduler_backfill_workflow", "access": "write_ds_acl"},
         {"name": "dolphinscheduler_instance_action", "access": "write_ds_acl"},
         {"name": "dolphinscheduler_clone_workflow_offline", "access": "write_ds_acl"},

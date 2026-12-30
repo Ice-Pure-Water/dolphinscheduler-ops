@@ -7,9 +7,10 @@
 from __future__ import annotations
 
 import json
+import re
 from hashlib import sha256
 from graphlib import CycleError, TopologicalSorter
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -216,6 +217,8 @@ class WorkflowExecutionResponse(BaseModel):
     replayDigest: str | None = None
     parameterBytes: int | None = None
     arraySizes: dict[str, int] | None = None
+    executionMode: str | None = None
+    startTaskCode: str | None = None
 
 
 class InstanceActionResponse(BaseModel):
@@ -1480,6 +1483,54 @@ async def dolphinscheduler_start_workflow(
                                      workflowName=workflow_name, workflowVersion=str(result["version"]),
                                      accepted=True, triggerCode=result["triggerCode"],
                                      instanceIds=result["instanceIds"], backfill=False, verified=True)
+
+
+@server.tool(annotations=ToolAnnotations(destructive_hint=True, open_world_hint=False))
+async def dolphinscheduler_start_workflow_task(
+    project_code: str,
+    definition_code: str,
+    workflow_name: str,
+    task_code: str,
+    idempotency_key: str,
+    execution_mode: Literal["INCREMENTAL", "FULL"] = "INCREMENTAL",
+    run_date: str | None = None,
+    workflow_version: str = "",
+    worker_group: str = "default",
+    tenant_code: str = "default",
+) -> WorkflowExecutionResponse:
+    """从指定叶子 SQL/SHELL 节点开始，只运行该节点。INCREMENTAL 默认使用工作流 run_date；FULL 显式传空 run_date。"""
+    project_code, definition_code, workflow_name, task_code = (
+        project_code.strip(), definition_code.strip(), workflow_name.strip(), task_code.strip())
+    if not project_code.isdecimal() or not definition_code.isdecimal() or not workflow_name:
+        raise ToolError("project_code、definition_code 与 workflow_name 必填")
+    if not task_code.isdecimal():
+        raise ToolError("task_code 必须为数字")
+    if len(idempotency_key) < 16 or len(idempotency_key) > 128:
+        raise ToolError("idempotency_key 长度必须在 16–128 字符之间")
+    if execution_mode == "INCREMENTAL" and run_date is not None and not re.fullmatch(r"[0-9]{8}", run_date):
+        raise ToolError("INCREMENTAL run_date 必须是 yyyyMMdd")
+    if execution_mode == "FULL" and run_date not in (None, ""):
+        raise ToolError("FULL 模式不接受 run_date；全量以空值运行")
+    deployment = _deployment_for("start_workflow_task", project_code, definition_code, workflow_name,
+                                 workflow_version, idempotency_key)
+    try:
+        result = await deployment.start_workflow(task_only_code=task_code, execution_mode=execution_mode,
+                                                 run_date=run_date, worker_group=worker_group.strip(),
+                                                 tenant_code=tenant_code.strip())
+    except DSClientError as exc:
+        deployment.finish(False)
+        _record_tool_audit("dolphinscheduler_start_workflow_task", f"error:{exc.code}")
+        raise ToolError(f"DS 任务级工作流启动失败（{exc.code}），请按 trigger 回读后核对") from exc
+    except (ToolError, ValueError, KeyError, TypeError):
+        deployment.finish(False)
+        _record_tool_audit("dolphinscheduler_start_workflow_task", "error:dispatch_or_readback")
+        raise
+    _record_tool_audit("dolphinscheduler_start_workflow_task", "accepted_verified")
+    return WorkflowExecutionResponse(
+        projectCode=project_code, definitionCode=definition_code, workflowName=workflow_name,
+        workflowVersion=str(result["version"]), accepted=True, triggerCode=result["triggerCode"],
+        instanceIds=result["instanceIds"], backfill=False, verified=True,
+        executionMode=result.get("executionMode"), startTaskCode=result.get("startTaskCode"))
 
 
 @server.tool(annotations=ToolAnnotations(destructive_hint=True, open_world_hint=False))
