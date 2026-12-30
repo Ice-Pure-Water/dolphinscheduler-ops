@@ -62,11 +62,8 @@ def resource(monkeypatch):
     monkeypatch.setattr(server, "_record_tool_audit", lambda *_: None)
     fake = FakeClient()
     monkeypatch.setattr(server, "_client", lambda: fake)
-    policy = PolicySettings(write_enabled=True, allowed_projects=frozenset({"12"}),
-                            allowed_workflows=frozenset(), production_projects=frozenset(),
-                            allowed_actions=frozenset({"resource.write", "resource.delete"}),
-                            allowed_resource_prefixes=frozenset({"/root/project"}),
-                            resource_delete_global_scan_confirmed=True, approval_required=False)
+    policy = PolicySettings(allowed_resource_prefixes=frozenset({"/root/project"}),
+                            resource_delete_global_scan_confirmed=True)
     monkeypatch.setattr(PolicySettings, "from_environment", classmethod(lambda cls: policy))
     return fake, engine
 
@@ -96,7 +93,7 @@ def test_resource_text_create_update_delete_are_verified_with_readback(resource)
     engine.dispose()
 
 
-def test_resource_write_checks_scope_and_uses_call_as_confirmation(resource, monkeypatch):
+def test_resource_write_checks_path_prefix_when_configured(resource, monkeypatch):
     fake, engine = resource
     with pytest.raises(ToolError, match="PREFIX"):
         asyncio.run(server.dolphinscheduler_write_resource_text(
@@ -111,16 +108,18 @@ def test_resource_write_checks_scope_and_uses_call_as_confirmation(resource, mon
         asyncio.run(server.dolphinscheduler_write_resource_text(
             project_code="12", full_name="/root/project/a.sql", tenant_code="default",
             content="new", idempotency_key="resource-exists-01"))
-    required = PolicySettings(write_enabled=True, allowed_projects=frozenset({"12"}),
-                              allowed_workflows=frozenset(), production_projects=frozenset(),
-                              allowed_actions=frozenset({"resource.write"}),
-                              allowed_resource_prefixes=frozenset({"/root/project"}),
-                              approval_required=True)
-    monkeypatch.setattr(PolicySettings, "from_environment", classmethod(lambda cls: required))
+    restricted = PolicySettings(allowed_resource_prefixes=frozenset({"/root/project"}))
+    monkeypatch.setattr(PolicySettings, "from_environment", classmethod(lambda cls: restricted))
     result = asyncio.run(server.dolphinscheduler_write_resource_text(
         project_code="12", full_name="/root/project/b.sql", tenant_code="default",
-        content="new", idempotency_key="resource-confirmed-by-call"))
+        content="new", idempotency_key="resource-prefix-write-001"))
     assert result.verified and "/root/project/b.sql" in fake.files
+    global_scope = PolicySettings()
+    monkeypatch.setattr(PolicySettings, "from_environment", classmethod(lambda cls: global_scope))
+    unrestricted = asyncio.run(server.dolphinscheduler_write_resource_text(
+        project_code="12", full_name="/other/resource/c.sql", tenant_code="default",
+        content="new", idempotency_key="resource-global-write-01"))
+    assert unrestricted.verified and "/other/resource/c.sql" in fake.files
     with server.SessionLocal() as session:
         assert all(job.status != "approval_required" for job in session.scalars(select(AgentJob)).all())
     engine.dispose()
@@ -129,11 +128,7 @@ def test_resource_write_checks_scope_and_uses_call_as_confirmation(resource, mon
 def test_resource_hdfs_uri_targets_are_scoped_to_prefix(resource, monkeypatch):
     fake, engine = resource
     root = "hdfs://zgg-prod/dolphinscheduler/root/resources"
-    policy = PolicySettings(write_enabled=True, allowed_projects=frozenset({"12"}),
-                            allowed_workflows=frozenset(), production_projects=frozenset(),
-                            allowed_actions=frozenset({"resource.write"}),
-                            allowed_resource_prefixes=frozenset({root + "/Legal/"}),
-                            approval_required=False)
+    policy = PolicySettings(allowed_resource_prefixes=frozenset({root + "/Legal/"}))
     monkeypatch.setattr(PolicySettings, "from_environment", classmethod(lambda cls: policy))
     updated = asyncio.run(server.dolphinscheduler_write_resource_text(
         project_code="12", full_name=root + "/Legal/a.sql", tenant_code="root",
@@ -158,11 +153,8 @@ def test_resource_hdfs_uri_targets_are_scoped_to_prefix(resource, monkeypatch):
 def test_resource_delete_requires_explicit_global_reference_scan_confirmation(resource, monkeypatch):
     fake, engine = resource
     fake.files["/root/project/a.sql"] = "SELECT 1"
-    unsafe = PolicySettings(write_enabled=True, allowed_projects=frozenset({"12"}),
-                            allowed_workflows=frozenset(), production_projects=frozenset(),
-                            allowed_actions=frozenset({"resource.delete"}),
-                            allowed_resource_prefixes=frozenset({"/root/project"}),
-                            resource_delete_global_scan_confirmed=False, approval_required=False)
+    unsafe = PolicySettings(allowed_resource_prefixes=frozenset({"/root/project"}),
+                            resource_delete_global_scan_confirmed=False)
     monkeypatch.setattr(PolicySettings, "from_environment", classmethod(lambda cls: unsafe))
     with pytest.raises(ToolError, match="默认拒绝"):
         asyncio.run(server.dolphinscheduler_delete_resource(

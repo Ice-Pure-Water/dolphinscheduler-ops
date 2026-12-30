@@ -10,15 +10,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from app.ds.client import DSClientError
 from app.ds.definition_diff import validate_definition_structure
-from app.ds.jobs import (approved_for_change, create_change_set, create_job, record_tool_call,
-                         request_approval, request_digest, transition_job)
-from app.ds.policy import PolicyService
+from app.ds.jobs import create_change_set, create_job, record_tool_call, request_digest, transition_job
 from app.ds.task_types import TaskTypeContract, TaskTypeError, TaskTypeRegistry
-from app.models import AgentJob, Approval, ChangeSet, ToolCall, now
+from app.models import AgentJob, ToolCall, now
 
 
 class Step(BaseModel):
@@ -312,8 +310,8 @@ def verify_definition(data, fields):
 
 
 class Deployment:
-    def __init__(self, client, sessions, policy, tool, project, code, name, version, key):
-        self.client, self.sessions, self.policy = client, sessions, policy
+    def __init__(self, client, sessions, tool, project, code, name, version, key):
+        self.client, self.sessions = client, sessions
         self.tool, self.project, self.code, self.name, self.version, self.key = tool, project, code, name, version, key
         self.job_id = None
         self.scope = None
@@ -420,41 +418,15 @@ class Deployment:
                     raise ToolError('已验收的 DS 状态发生变化，请复核后重新提交变更')
                 return False
             digest = request_digest([request, baseline, actions])
-            approval = None
             if created:
                 transition_job(session, job, status='planning', stage='preflight', expected_revision=job.revision)
-                change = create_change_set(session, job, baseline_digest=request_digest(baseline), proposed_digest=digest,
-                                           diff_summary=[{'actions': actions, 'before': baseline}], structural_issues=[], task_types_verified=True)
+                create_change_set(session, job, baseline_digest=request_digest(baseline), proposed_digest=digest,
+                                  diff_summary=[{'actions': actions, 'before': baseline}],
+                                  structural_issues=[], task_types_verified=True)
             elif job.status == 'approval_required':
-                change = session.scalar(select(ChangeSet).where(ChangeSet.job_id == job.id))
-                record = session.scalar(select(Approval).where(Approval.job_id == job.id))
-                if not change or change.proposed_digest != digest or not record:
-                    raise ToolError('变更基线已变化，审批失效')
-                approval = approved_for_change(session, record.id, change)
-                if approval is None:
-                    raise ToolError(f'审批尚未通过、已拒绝或过期，作业 {job.id}')
+                raise ToolError(f'历史待审批作业不会自动执行；请人工核对作业 {job.id}')
             else:
                 raise ToolError('已有未决作业，请先核对 DS 状态，禁止重发')
-            count = session.scalar(select(func.count()).select_from(ToolCall).join(AgentJob).where(
-                AgentJob.project_code == self.project, ToolCall.started_at >= now() - timedelta(hours=1),
-                ToolCall.outcome.in_(['dispatched', 'verified', 'reconcile_required'])))
-            needs_approval = False
-            for i, (action, op) in enumerate(actions):
-                decision = PolicyService(self.policy).evaluate(
-                    action=action, operation_id=op, operation_reviewed=True, project_code=self.project,
-                    workflow_code=self.code or '', created_name=self.scope, baseline_present=True,
-                    no_active_instances=True, idempotency_key=self.key, recent_action_count=count + i,
-                    approval_id=approval.id if approval else None, proposed_change_digest=digest,
-                    approval_change_digest=approval.change_digest if approval else None)
-                if decision.outcome == 'approval_required':
-                    needs_approval = True
-                elif decision.outcome != 'allowed':
-                    raise ToolError(decision.reason)
-            if needs_approval:
-                if created:
-                    request_approval(session, job, change, requested_by='mcp-agent')
-                    session.commit()
-                raise ToolError(f'需要审批，作业 {job.id}')
             transition_job(session, job, status='executing', stage='deploy', expected_revision=job.revision)
             self.job_id = job.id
             self.operations = [op for _, op in actions]
@@ -1498,15 +1470,13 @@ class Deployment:
         return {'result': result, 'definitionCode': self.code, 'deleted': True, 'verified': True}
 
     def check_scope(self, creation_key):
-        if self.code in self.policy.allowed_workflows:
+        if self.tool != 'release_workflow' or not creation_key:
             return
         with self.sessions() as session:
             job = session.scalar(select(AgentJob).where(AgentJob.idempotency_key == creation_key))
-            if (self.tool != 'release_workflow' or not job or job.kind != 'create_workflow_offline' or job.status != 'succeeded' or
-                    job.project_code != self.project or job.workflow_code != self.code or
-                    self.name not in self.policy.allowed_workflow_create_names):
-                raise ToolError('工作流不在服务端授权范围')
-            self.scope = self.name
+            if (not job or job.kind != 'create_workflow_offline' or job.status != 'succeeded' or
+                    job.project_code != self.project or job.workflow_code != self.code):
+                raise ToolError('发布必须绑定本 MCP 已验收的同项目工作流创建作业')
 
     async def apply(self, schedule, worker, tenant, creation_key):
         self.check_scope(creation_key)

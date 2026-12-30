@@ -174,14 +174,7 @@ def ds(monkeypatch):
     monkeypatch.setattr(server, "_record_tool_audit", lambda *_: None)
     fake = FakeDS()
     monkeypatch.setattr(server, "_client", lambda: fake)
-    policy = PolicySettings(write_enabled=True, allowed_projects=frozenset({"12"}),
-                            allowed_workflows=frozenset({"44"}), production_projects=frozenset(),
-                            allowed_actions=frozenset({"definition.create", "definition.update",
-                                                       "definition.release", "definition.offline", "definition.delete",
-                                                       "workflow.start", "workflow.backfill",
-                                                       "instance.pause", "instance.stop", "instance.resume",
-                                                       "instance.rerun", "definition.rollback"}),
-                            allowed_workflow_create_names=frozenset({"demo", "demo-copy"}), approval_required=False)
+    policy = PolicySettings()
     monkeypatch.setattr(PolicySettings, "from_environment", classmethod(lambda cls: policy))
     yield fake
     engine.dispose()
@@ -218,17 +211,7 @@ def test_offline_preserves_schedule_and_blocks_unsafe_states(ds):
     assert ds.schedule["44"]["releaseState"] == "OFFLINE"
 
 
-@pytest.mark.parametrize("approval_required,production", [
-    (False, False),
-    (True, False),
-    (False, True),
-    (True, True),
-])
-def test_offline_pinned_pause_respects_policy(ds, monkeypatch, approval_required, production):
-    from dataclasses import replace
-
-    from app.models import Approval
-
+def test_offline_pinned_pause_checks_instance_tasks_without_local_allowlists(ds, monkeypatch):
     call("create_workflow_offline", steps=[dict(id="a", name="task", dependencies=[], command="true")])
     call("release_workflow", definition_code="44")
     ds.calls.clear()
@@ -241,16 +224,11 @@ def test_offline_pinned_pause_respects_policy(ds, monkeypatch, approval_required
         return {"data": {"taskList": tasks}}
 
     monkeypatch.setattr(ds, "list_instance_tasks", list_tasks, raising=False)
-    policy = replace(PolicySettings.from_environment(), approval_required=approval_required,
-                     production_projects=frozenset({"12"}) if production else frozenset())
-    monkeypatch.setattr(PolicySettings, "from_environment", classmethod(lambda cls: policy))
     with pytest.raises(ToolError, match="任务"):
         call("offline_workflow", **args)
     tasks[0]["state"] = "PAUSE"
     assert call("offline_workflow", **args).releaseState == "OFFLINE"
     assert ds.calls == ["releaseProcessDefinition"]
-    with server.SessionLocal() as session:
-        assert session.scalar(select(Approval)) is None
 
 
 def test_create_and_replay(ds):
@@ -272,13 +250,9 @@ def test_create_and_replay(ds):
     assert ds.calls == ["genTaskCodeList", "createProcessDefinition"]
 
 
-def test_release_new_workflow_requires_verified_creation(ds, monkeypatch):
-    policy = server.PolicySettings.from_environment()
-    from dataclasses import replace
-    monkeypatch.setattr(PolicySettings, "from_environment", classmethod(
-        lambda cls: replace(policy, allowed_workflows=frozenset())))
+def test_release_new_workflow_requires_verified_creation(ds):
     call("create_workflow_offline", steps=[dict(id="a", name="task", dependencies=[], command="true")])
-    with pytest.raises(ToolError, match="授权范围"):
+    with pytest.raises(ToolError, match="验收的同项目工作流创建作业"):
         call("release_workflow", definition_code="44", creation_key="unrelated")
     assert call("release_workflow", definition_code="44",
                 creation_key="deployment-test-create_workflow_offline").releaseState == "ONLINE"
@@ -495,11 +469,7 @@ def test_delete_rechecks_references_immediately_before_write(ds):
 
 @pytest.mark.parametrize("failure", [False, True])
 def test_schedule_disable_has_terminal_audit(ds, monkeypatch, failure):
-    from dataclasses import replace
     from app.models import ToolCall
-    policy = PolicySettings.from_environment()
-    monkeypatch.setattr(PolicySettings, "from_environment", classmethod(
-        lambda cls: replace(policy, allowed_actions=frozenset({"schedule.offline"}))))
     parent(ds)
     ds.docs["44"]["processDefinition"]["releaseState"] = "ONLINE"
     ds.schedule["44"] = dict(id=9, processDefinitionCode=44, releaseState="ONLINE")
@@ -525,63 +495,6 @@ def test_schedule_disable_has_terminal_audit(ds, monkeypatch, failure):
         assert audit.outcome == ("reconcile_required" if failure else "verified")
         assert audit.finished_at is not None
         assert audit.error_code == ("outcome_unknown" if failure else None)
-
-
-def legacy_approval_policy(monkeypatch):
-    """仅用于构造升级前已有的待审批作业。"""
-    from dataclasses import replace
-
-    policy = replace(PolicySettings.from_environment(), approval_required=True)
-    monkeypatch.setattr(server, "_mcp_policy", lambda: policy)
-
-
-def test_batch_denied_before_requesting_approval_when_quota_insufficient(ds, monkeypatch):
-    from dataclasses import replace
-    from app.models import Approval
-
-    policy = replace(PolicySettings.from_environment(), approval_required=True, hourly_action_limit=1)
-    monkeypatch.setattr(PolicySettings, "from_environment", classmethod(lambda cls: policy))
-    with pytest.raises(ToolError, match="额度"):
-        call("create_workflow_offline", steps=[dict(id="a", name="task", dependencies=[], command="true")])
-    assert not ds.calls
-    with server.SessionLocal() as session:
-        assert session.scalar(select(Approval)) is None
-
-
-def test_pending_approval_keeps_same_job_after_policy_change(ds, monkeypatch):
-    from app.models import Approval
-
-    parent(ds)
-    original = server._mcp_policy
-    legacy_approval_policy(monkeypatch)
-    with pytest.raises(ToolError, match="需要审批") as first:
-        call("release_workflow", definition_code="44")
-    monkeypatch.setattr(server, "_mcp_policy", original)
-    with pytest.raises(ToolError, match="审批尚未通过") as retry:
-        call("release_workflow", definition_code="44")
-    with server.SessionLocal() as session:
-        approval = session.scalars(select(Approval)).one()
-        assert approval.job_id in str(first.value) and approval.job_id in str(retry.value)
-        assert approval.status == "pending"
-    assert not ds.calls
-
-
-def test_approval_is_bound_to_live_definition(ds, monkeypatch):
-    from app.ds.jobs import decide_approval
-    from app.models import Approval
-    parent(ds)
-    original = server._mcp_policy
-    legacy_approval_policy(monkeypatch)
-    with pytest.raises(ToolError, match="审批"):
-        call("release_workflow", definition_code="44")
-    monkeypatch.setattr(server, "_mcp_policy", original)
-    with server.SessionLocal() as session:
-        decide_approval(session, session.scalar(select(Approval)), decision="approved", decided_by="reviewer")
-        session.commit()
-    ds.docs["44"]["taskDefinitionList"][0]["taskParams"]["processDefinitionCode"] = 23
-    with pytest.raises(ToolError, match="基线"):
-        call("release_workflow", definition_code="44")
-    assert not ds.calls
 
 
 def test_no_replay_after_unknown_create(ds):
@@ -617,26 +530,6 @@ def test_step_error_does_not_include_supplied_content(ds):
         call("create_workflow_offline", steps=[dict(id="x", name="n", dependencies=[], command="true",
                                                    custom="SENSITIVE_SENTINEL")])
     assert "SENSITIVE_SENTINEL" not in str(exc.value)
-
-def test_rejected_approval_is_terminal_and_does_not_dispatch(ds, monkeypatch):
-    from app.ds.jobs import decide_approval
-    from app.models import Approval
-    parent(ds)
-    original = server._mcp_policy
-    legacy_approval_policy(monkeypatch)
-    with pytest.raises(ToolError, match="审批"):
-        call("release_workflow", definition_code="44")
-    monkeypatch.setattr(server, "_mcp_policy", original)
-    with server.SessionLocal() as session:
-        decide_approval(session, session.scalar(select(Approval)), decision="rejected",
-                        decided_by="reviewer", note="not approved")
-        session.commit()
-    with pytest.raises(ToolError, match="未决作业"):
-        call("release_workflow", definition_code="44")
-    with server.SessionLocal() as session:
-        assert session.scalar(select(AgentJob)).status == "failed"
-    assert ds.calls == []
-
 
 def test_reconcile_required_job_blocks_same_key_and_different_request(ds):
     parent(ds)

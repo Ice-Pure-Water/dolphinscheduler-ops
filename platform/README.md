@@ -34,19 +34,9 @@ URL: http://<MCP_HOST>:8790/mcp
 Header: Authorization: Bearer <DS_MCP_HTTP_API_KEY>
 ```
 
-MCP HTTP 入口可按请求接收以下可选 DS 配置头。请求头存在时覆盖对应进程环境值；未提供的策略头沿用服务端环境配置。`x-ds-api-url` 与 `x-ds-access-token` 必须成对提供。白名单头使用逗号分隔；每个条目会先做 URL 解码，便于传递含中文或逗号编码的名称。
+MCP HTTP 入口可按请求接收可选 DS 连接头 `x-ds-api-url`、`x-ds-access-token`；两者必须成对提供。资源写入还可通过 `x-ds-allowed-resource-prefixes` 指定本请求允许的资源路径前缀。资源前缀为逗号分隔值，各条目先 URL 解码；未提供时使用进程环境中的 `DS_ALLOWED_RESOURCE_PREFIXES`。资源前缀为空时，MCP 不收窄路径范围，由 DS Token 用户 ACL 决定资源中心权限。
 
-| 请求头 | 用途 |
-|---|---|
-| `x-ds-api-url` | 本请求使用的 DS API 地址 |
-| `x-ds-access-token` | 本请求使用的 DS Access Token |
-| `x-ds-write-enabled` | 本请求写入总开关，值为 `true` 或 `false` |
-| `x-ds-allowed-write-actions` | 本请求允许的写动作 |
-| `x-ds-allowed-project-codes` | 本请求允许的项目编码 |
-| `x-ds-allowed-workflow-codes` | 本请求允许的工作流编码 |
-| `x-ds-allowed-workflow-create-names` | 本请求允许新建的工作流名称 |
-| `x-ds-allowed-project-create-names` | 本请求允许新建的项目名称 |
-| `x-ds-allowed-resource-prefixes` | 本请求允许的资源路径前缀 |
+项目、工作流和动作不接受 MCP 请求级白名单或写入总开关。DS 项目与工作流授权由当前 DS Access Token 用户 ACL 决定。
 
 这些是 MCP 服务端接受的协议字段。各 MCP 客户端或上游编排产品是否支持收集用户配置并注入这些请求头，由对应产品自行适配；本仓库不假设特定产品已经支持。
 
@@ -101,7 +91,9 @@ DS_MCP_SOURCE_REPAIR_ENABLED=true
 
 ## DS 写入边界
 
-项目创建、工作流创建/任务参数更新/删除、发布、调度、实例生命周期、历史版本切换和资源写入由服务端策略和具名工具控制。工作流写入首批支持 SQL、SHELL、SUB_PROCESS；未知类型只读。新增版本历史、资源只读、实例诊断和业务验证器工具；无注册业务验证器时结果为 `unverified`。启动/补数/实例动作、克隆、回滚和资源写入均默认拒绝，仍受 DS_WRITE_ENABLED、项目/工作流/动作 allowlist 与额度限制。具名 MCP 调用即确认当前操作，按服务端 DS Token 的账号权限执行，不再为生产项目或全局审批配置生成独立审批。历史待审批作业不会自动执行。独立审批 API 使用 `DS_APPROVAL_API_KEY`/`DS_APPROVER_IDS`，与 DS Token 分离；过期作业仅转入 reconcile，不自动重试未知写入。资源删除前核对工作流引用及完整分页，回读不确定时停止并保留核对记录。
+项目、工作流和动作不经过 MCP 自定义 allowlist 或全局写开关；DS Access Token 用户 ACL 是这些操作的授权边界。MCP 继续校验目标 DS API operation 与版本契约、输入结构、项目/工作流/实例身份、版本和状态基线、幂等键、并发变化、审计及写后回读。具名写调用即确认当前请求。历史待审批作业不会自动执行；独立审批 API 保留给其他流程，仍使用独立 `DS_APPROVAL_API_KEY`/`DS_APPROVER_IDS`。
+
+资源写入可额外受 `DS_ALLOWED_RESOURCE_PREFIXES` 路径前缀限制；配置非空时必须命中任一前缀，留空时由 DS Token 用户 ACL 决定资源中心可操作范围。删除还要求 `DS_RESOURCE_DELETE_GLOBAL_SCAN_CONFIRMED=true` 并完成可见项目的工作流引用全量扫描。失败或回读不确定时停止后续动作并将派发结果置为 `reconcile_required`。未注册业务验证器时结果为 `unverified`。
 
 ## MCP 升级验收
 

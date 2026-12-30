@@ -2,6 +2,8 @@
 
 **规格**：[spec.md](spec.md) · **计划**：[plan.md](plan.md)
 
+> 当前授权边界（T060）：DS 项目、工作流及动作授权由当前 DS Access Token 用户 ACL 决定，不使用 MCP 本地 allowlist 或通用写入开关。资源路径前缀非空时按白名单约束，留空时使用 DS ACL 可见的全局资源范围。历史阶段任务中“default-deny / allowlist”表述记录的是旧设计，按 T060 与当前 `spec.md`、`plan.md` 为准。
+
 ## 阶段 0：API 连接与能力发现
 
 - [x] T001 按“DS 原生任务 Web + Agent API/MCP”重定向规格，移除自建任务运行监控面板和 endpoint；任务管理路由改由 DS 原生 Web 承接。
@@ -37,13 +39,13 @@
 - [x] T033 将 `create_workflow_offline` 步骤契约扩展为 SQL、SHELL、SUB_PROCESS；按 DS 3.2.0 类型 schema 校验 taskParams，保留并回读 workflow-level globalParams/description/timeout/executionType，未知字段/任务类型 fail closed。
 - [x] T034 新增离线工作流任务参数更新工具；支持已验证类型的白名单字段更新、定义/DAG/调度基线检查和写后回读。
 - [x] T035 新增 OFFLINE 工作流删除工具；完整扫描项目引用并拒绝删除仍被 SUB_PROCESS 引用的流程。
-- [x] T036 为 SQL/SHELL/SUB_PROCESS 创建、SUB_PROCESS 引用切换、无引用删除和更新失败回读补齐 fake DS 回归用例；在验证前不启用生产写 allowlist。
+- [x] T036 为 SQL/SHELL/SUB_PROCESS 创建、SUB_PROCESS 引用切换、无引用删除和更新失败回读补齐 fake DS 回归用例。
 
 **验收门槛**：每种能写的 task type 有目标版本 schema 与回归用例；未验证类型 fail closed。当前类型结构与安全门禁已实现，MCP fake DS 回归待完成，生产写入仍默认拒绝。
 
 ## 阶段 3：受控写操作和可恢复 AgentJob
 
-- [ ] T020 定义操作风险矩阵与 PolicyService，覆盖环境/项目/workflow allowlist、角色、审批、状态前置条件、额度和冷却。
+- [x] T020 原操作风险矩阵与 PolicyService 项目/工作流/动作门禁由 T060 替代；DS ACL 授权，MCP 保留操作正确性校验。
 - [x] T021 增加 AgentJob、ChangeSet、Approval、ToolCall、AuditEvent 与幂等检查点模型及迁移。
 - [ ] T022 分别实现定义修改、发布、调度变更、运行、暂停/恢复/停止、重跑/补数的 MCP write tools；不开放 force-success、skip 和任意 REST。
 - [ ] T023 写操作执行前读取并保存基线、展示 diff、审批/策略判定；执行后按 DS 返回 ID 回读对象与实例终态。
@@ -81,14 +83,14 @@
 ## 阶段 7：实例生命周期（US5）
 
 - [x] T044 在 `app/ds/client.py` 加入 start、trigger-readback 与 execute action 客户端方法；逐项验证 `startProcessInstance`/`execute_1` OpenAPI enum/required fields。
-- [x] T045 在 `app/ds/policy.py` 和 deployment service 为 start/backfill/instance actions 增加独立 allowlist、活动状态、目标版本、幂等、审批和回读校验。
+- [x] T045 在 deployment service 为 start/backfill/instance actions 校验活动状态、目标版本、幂等和回读；动作授权由 DS ACL 决定。
 - [x] T046 在 `app/mcp/server.py` 注册 start/backfill/instance-action tools；backfill 限 30 天，返回 trigger/instance correlation，未知结果进入 reconcile。
 - [x] T047 在 fake DS 测试覆盖状态矩阵、无效 enum、权限拒绝、重复幂等键、超时/未知响应和回读失败。
 
 ## 阶段 8：Clone、资源写入和诊断（US6）
 
 - [x] T048 实现 `clone_workflow_offline`：只允许已适配 task types，复制全局参数/节点配置/DAG/坐标，生成新 task code，OFFLINE 且不复制调度。
-- [x] T049 为资源写入/删除添加独立路径/tenant allowlist、完整路径校验、文件大小/字符集上限、引用核对和回读；未验证 operation fail closed。
+- [x] T049 为资源写入/删除添加可选路径前缀限制、tenant 校验、完整路径校验、文件大小/字符集上限、引用核对和回读；未验证 operation fail closed。
 - [x] T050 实现只读 instance diagnostic 工具，聚合工作流/实例/任务/脱敏日志证据；输出带时间与来源，不自动改写定义。
 - [x] T051 为业务验证器建立无 SQL 执行权限的注册接口与结果模型；无注册器时显式未验证，使用 fake validator 测试。
 - [x] T052 更新 `platform/apps/api/app/ds/router.py` workbench-status 与 `AgentChatPanel` 能力列表/审批入口；补真实作业状态和工具访问测试。
@@ -97,11 +99,11 @@
 
 - [ ] T053 更新 DS 3.2.0 contract fixture，标记每个新增 operation 的 read/write risk、required fields、enum 和响应结构。阻塞：已只读确认目标 DS 为 3.2.0 且 operation inventory 有 327 项，但当前 MCP 能力发现只返回 operationId/method/path，不含新增写 operation 的 required fields、enum 和 response schema；仓库 fixture 仍是 2026-12-08 的只读摘录。不能从客户端代码反向伪造完整合同。新工具仍按运行时 3.2.0 operationId/path/字段 fail closed，fake contract 覆盖主要读写路径。
 - [x] T054 在 Skill / README / OpenAPI 契约文档更新新增具名工具、审批、资源删除、实例动作和未验证边界。
-- [x] T055 运行全量 API/Web/Skill fake 回归；只读验证目标 DS 与 Magpie schema，不运行实例或开启生产写 allowlist。
+- [x] T055 运行全量 API/Web/Skill fake 回归；只读验证目标 DS 与 Magpie schema，不连接真实 DS 或运行实例。
 
 **依赖顺序**：T037–T039 → T040–T043 → T044–T047 → T048–T052 → T053–T055。
 **并行机会**：T040 与 T037 可并行；T050 与 T048 可并行；跨阶段接口先冻结 OpenAPI 模型再并行测试。
-**验收门槛**：所有具名动作 default-deny；不完整分页、未知 enum、共享任务、未验收 operation、审批身份不明、超时和回读不一致均 fail closed。生产操作未得到独立授权时保持未验证。
+**验收门槛**：具名动作须由 DS ACL 授权；不完整分页、未知 enum、共享任务、未验收 operation、审批身份不明、超时和回读不一致均 fail closed。生产操作未得到 DS ACL 授权时保持未验证。
 
 ## 阶段 5：版本、类型和资源只读能力
 
@@ -143,6 +145,12 @@
 
 **顺序**：T037–T039 → T040–T044 → T045–T048 → T049–T053 → T054–T056。版本/类型读取和审批模型可并行。每个写动作须独立默认拒绝、以精确 scope/operation/幂等键绑定基线、完成写后回读。
 
+## 阶段 10：DS ACL 授权边界与资源全局路径（T060）
+
+- [x] T060 移除 MCP 全局写入开关及项目/工作流/动作 allowlist 和请求头；工作流授权委托 DS Token ACL。保留 API operation 契约、目标身份、状态、幂等、审计与写后回读校验。资源路径前缀配置非空时限制路径，留空时按 DS ACL 使用全局可见资源范围；同步 API 测试、环境示例、workbench 状态和中文文档。
+
+**验证**：全量 API fake 测试 149 项通过；`pnpm build:web` 成功；未连接真实 DS、未改动或重启部署中的 MCP 服务。
+
 ## 规格覆盖映射
 
 | 规格范围 | 对应任务 |
@@ -154,3 +162,4 @@
 | FR-012–FR-013 原生 DS Web 和 Agent 页面 | T001、T005、T014、T025 |
 | FR-014–FR-015 Skill/权限分层及 fake/真实隔离 | T002–T014、T020–T031 |
 | FR-023 GitHub main 自动更新部署 | T057–T059 |
+| FR-024 DS ACL 授权与可选资源路径边界 | T060 |

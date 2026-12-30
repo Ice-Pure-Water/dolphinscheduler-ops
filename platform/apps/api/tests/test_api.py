@@ -46,16 +46,16 @@ def test_project_task_dag_and_simulated_runs(client):
 def test_ds_capabilities_stays_local_when_unconfigured(client, monkeypatch):
     monkeypatch.delenv("DS_API_URL", raising=False)
     monkeypatch.delenv("DS_ACCESS_TOKEN", raising=False)
-    monkeypatch.delenv("DS_WRITE_ENABLED", raising=False)
     response = client.get("/api/v1/ds/capabilities")
     assert response.status_code == 200
     assert response.json() == {"status": "not_configured", "version": None, "operationCount": 0, "operations": []}
     status = client.get("/api/v1/ds/workbench-status")
     assert status.status_code == 200 and status.json()["status"] == "not_configured"
-    assert len(status.json()["tools"]) == 33
-    assert len({tool["name"] for tool in status.json()["tools"]}) == 33
+    assert len(status.json()["tools"]) == 34
+    assert len({tool["name"] for tool in status.json()["tools"]}) == 34
     assert {tool["name"] for tool in status.json()["tools"]} >= {"dolphinscheduler_list_projects", "dolphinscheduler_list_workflow_definitions"}
-    assert status.json()["policy"]["writeEnabled"] is False
+    assert status.json()["policy"]["dsAclAuthoritative"] is True
+    assert status.json()["policy"]["resourcePathWhitelistConfigured"] is False
 
 def test_ds_audit_endpoint_returns_only_bounded_tool_metadata(client, monkeypatch):
     from app.ds import router as ds_router_module

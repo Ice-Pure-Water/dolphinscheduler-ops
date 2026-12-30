@@ -76,7 +76,7 @@ HTTP MCP 的普通管理端点需 `x-api-key` 或 `Authorization: Bearer`；GitH
 
 ## 实例、资源与业务验证
 
-实例生命周期、历史版本切换、OFFLINE 克隆及资源写入均默认拒绝，必须使用具名 MCP 工具并通过服务端写策略。启动/补数结果按 trigger 回读；不确定回执进入 `reconcile_required`。资源删除要求完整工作流引用扫描。只读实例诊断不修改 DS；业务验证器只调用服务端注册的 Python adapter，未注册时返回 `unverified`。审批和 reconcile 使用独立 operator key/allowlist，不能把该密钥放入浏览器或 Agent 配置。
+项目、工作流及实例操作的授权由 DS Token 用户 ACL 决定；MCP 不叠加项目、工作流、动作 allowlist 或通用写入开关，仍执行 operation 契约、身份/状态、幂等、审计及写后回读校验。资源路径前缀白名单可选：配置后限制路径，留空时由 DS ACL 决定资源中心权限。启动/补数结果按 trigger 回读；不确定回执进入 `reconcile_required`。资源删除要求完整工作流引用扫描。只读实例诊断不修改 DS；业务验证器只调用服务端注册的 Python adapter，未注册时返回 `unverified`。审批和 reconcile 使用独立 operator key/allowlist，不能把该密钥放入浏览器或 Agent 配置。
 
 ## Skill 只读预检
 

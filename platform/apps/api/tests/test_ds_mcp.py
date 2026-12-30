@@ -9,7 +9,7 @@ from app.ds.policy import PolicySettings
 from app.mcp import server as mcp_module
 
 
-def test_mcp_registers_named_reads_and_default_deny_project_create():
+def test_mcp_registers_named_reads_and_ds_acl_governed_write_tools():
     names = {tool.name for tool in asyncio.run(mcp_module.server.list_tools())}
     write_tools = {
         "dolphinscheduler_create_project",
@@ -37,7 +37,7 @@ def test_mcp_registers_named_reads_and_default_deny_project_create():
         "dolphinscheduler_list_schedules",
         "dolphinscheduler_get_task_log",
         "dolphinscheduler_preview_workflow_change",
-        "dolphinscheduler_get_write_policy_status",
+        "dolphinscheduler_get_write_boundary",
         "dolphinscheduler_list_workflow_versions",
         "dolphinscheduler_list_task_versions",
         "dolphinscheduler_discover_task_types",
@@ -106,34 +106,31 @@ def test_diagnose_instance_is_read_only_and_reports_failed_task(monkeypatch):
     assert result["failedTasks"][0]["retryTimes"] == 2
 
 
-def test_create_project_write_tool_is_default_deny_and_does_not_connect_without_policy(monkeypatch):
-    monkeypatch.delenv("DS_WRITE_ENABLED", raising=False)
-    monkeypatch.delenv("DS_ALLOWED_WRITE_ACTIONS", raising=False)
-    monkeypatch.delenv("DS_ALLOWED_PROJECT_CREATE_NAMES", raising=False)
-    monkeypatch.setattr(mcp_module, "_client", lambda: pytest.fail("default-deny must run before DS connection"))
+def test_create_project_write_tool_reaches_ds_contract_without_local_allowlists(monkeypatch):
+    class FakeClient:
+        async def discover_capabilities(self):
+            return {"operations": []}
+
+    monkeypatch.setattr(mcp_module, "_client", lambda: FakeClient())
     monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda *_: None)
-    with pytest.raises(ToolError, match="写操作总开关关闭"):
+    with pytest.raises(ToolError, match="契约核验"):
         asyncio.run(mcp_module.server.call_tool("dolphinscheduler_create_project", {
-            "name": "Local project",
-            "confirmation": "CREATE PROJECT: Local project",
-            "idempotency_key": "0123456789abcdef",
+            "name": "Local project", "idempotency_key": "0123456789abcdef",
         }))
 
 
-def test_project_create_policy_status_is_local_and_default_denied(monkeypatch):
-    monkeypatch.delenv("DS_WRITE_ENABLED", raising=False)
-    monkeypatch.delenv("DS_ALLOWED_WRITE_ACTIONS", raising=False)
-    monkeypatch.delenv("DS_ALLOWED_PROJECT_CREATE_NAMES", raising=False)
+def test_write_boundary_reports_ds_acl_and_resource_path_limit(monkeypatch):
+    monkeypatch.setenv("DS_ALLOWED_RESOURCE_PREFIXES", "/root/resources")
     monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda *_: None)
-    result = asyncio.run(mcp_module.server.call_tool("dolphinscheduler_get_write_policy_status", {}))
+    result = asyncio.run(mcp_module.server.call_tool("dolphinscheduler_get_write_boundary", {}))
     payload = json.loads(result.content[0].text)
-    assert payload["projectCreateEnabled"] is False
-    assert payload["writeEnabled"] is False
-    assert payload["approvalRequired"] is False
-    assert "默认关闭" in payload["reason"]
+    assert payload["dsAclAuthoritative"] is True
+    assert payload["resourcePathMode"] == "prefix_allowlist"
+    assert payload["resourcePathWhitelistConfigured"] is True
+    assert payload["resourceDeleteGlobalScanConfirmed"] is False
 
 
-def test_create_project_is_idempotent_with_fake_ds_and_exact_confirmation(monkeypatch):
+def test_create_project_is_idempotent_with_fake_ds_without_local_gate(monkeypatch):
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
     from app.ds.policy import PolicySettings
@@ -143,11 +140,6 @@ def test_create_project_is_idempotent_with_fake_ds_and_exact_confirmation(monkey
     monkeypatch.setattr(mcp_module, "engine", fake_engine)
     monkeypatch.setattr(mcp_module, "SessionLocal", sessionmaker(bind=fake_engine, expire_on_commit=False))
     monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda *_: None)
-    monkeypatch.setattr(mcp_module.PolicySettings, "from_environment", classmethod(lambda cls: PolicySettings(
-        write_enabled=True, allowed_projects=frozenset(), allowed_workflows=frozenset(),
-        allowed_actions=frozenset({"project.create"}), production_projects=frozenset(),
-        allowed_project_create_names=frozenset({"Local Project"}), project_create_contract_reviewed=True, approval_required=True,
-    )))
 
     class FakeClient:
         created = False
@@ -167,7 +159,7 @@ def test_create_project_is_idempotent_with_fake_ds_and_exact_confirmation(monkey
 
     fake_client = FakeClient()
     monkeypatch.setattr(mcp_module, "_client", lambda: fake_client)
-    args = {"name": "Local Project", "description": "local fake", "confirmation": "CREATE PROJECT: Local Project", "idempotency_key": "0123456789abcdef"}
+    args = {"name": "Local Project", "description": "local fake", "idempotency_key": "0123456789abcdef"}
     first = asyncio.run(mcp_module.server.call_tool("dolphinscheduler_create_project", args))
     first_payload = json.loads(first.content[0].text)
     assert first.is_error is False
@@ -455,8 +447,7 @@ def test_workflow_definition_catalog_whitelists_fields_checks_identity_and_pagin
         asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_workflow_definitions", {"project_code": "abc"}))
 
 
-def test_task_log_and_project_reads_do_not_require_local_project_allowlist(monkeypatch):
-    monkeypatch.delenv("DS_ALLOWED_PROJECT_CODES", raising=False)
+def test_task_log_and_project_reads_use_ds_acl_without_local_allowlist(monkeypatch):
     calls = []
 
     class FakeClient:
@@ -587,37 +578,23 @@ def test_cross_workflow_instances_are_rejected(monkeypatch):
         }))
 
 
-def test_deployment_write_tools_are_default_deny_and_do_not_connect_without_policy(monkeypatch):
-    monkeypatch.delenv("DS_WRITE_ENABLED", raising=False)
-    monkeypatch.delenv("DS_ALLOWED_WRITE_ACTIONS", raising=False)
-    monkeypatch.delenv("DS_ALLOWED_WORKFLOW_CREATE_NAMES", raising=False)
-    monkeypatch.delenv("DS_ALLOWED_PROJECT_CODES", raising=False)
-    monkeypatch.delenv("DS_ALLOWED_WORKFLOW_CODES", raising=False)
-    monkeypatch.setattr(mcp_module, "_client", lambda: pytest.fail("default-deny must run before DS connection"))
+def test_workflow_write_tool_delegates_authorization_to_ds_acl(monkeypatch):
+    calls = []
+
+    class FakeClient:
+        async def check_deployment_contract(self, operation, fields):
+            calls.append(operation)
+            raise DSClientError("permission_denied", "DS ACL denied")
+
+    monkeypatch.setattr(mcp_module, "_client", lambda: FakeClient())
     monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda *_: None)
-    steps = [{"id": "s1", "name": "抽取", "command": "python extract.py", "dependencies": []}]
-    with pytest.raises(ToolError, match="总开关关闭"):
+    with pytest.raises(ToolError, match="permission_denied"):
         asyncio.run(mcp_module.server.call_tool("dolphinscheduler_create_workflow_offline", {
-            "project_code": "12", "workflow_name": "Test ETL", "steps": steps,
+            "project_code": "12", "workflow_name": "Test ETL",
+            "steps": [{"id": "s1", "name": "抽取", "command": "python extract.py", "dependencies": []}],
             "idempotency_key": "0123456789abcdef",
         }))
-    with pytest.raises(ToolError, match="总开关关闭"):
-        asyncio.run(mcp_module.server.call_tool("dolphinscheduler_release_workflow", {
-            "project_code": "12", "definition_code": "44", "workflow_name": "Test ETL",
-            "idempotency_key": "0123456789abcdef",
-        }))
-    with pytest.raises(ToolError, match="总开关关闭"):
-        asyncio.run(mcp_module.server.call_tool("dolphinscheduler_update_workflow_offline", {
-            "project_code": "12", "definition_code": "44", "workflow_name": "Test ETL",
-            "task_updates": [{"task_code": "101", "task_type": "SUB_PROCESS",
-                              "patch": {"processDefinitionCode": 202}}],
-            "idempotency_key": "0123456789abcdef",
-        }))
-    with pytest.raises(ToolError, match="总开关关闭"):
-        asyncio.run(mcp_module.server.call_tool("dolphinscheduler_delete_workflow_offline", {
-            "project_code": "12", "definition_code": "44", "workflow_name": "Test ETL",
-            "idempotency_key": "0123456789abcdef",
-        }))
+    assert calls == ["genTaskCodeList"]
 
 
 def test_workflow_definition_fields_support_sql_and_subprocess_steps():
@@ -658,14 +635,14 @@ def test_workflow_definition_fields_reject_unknown_task_params():
         definition_fields("Test SQL", [step], [101], "default")
 
 
-def test_schedule_state_default_deny_blocks_without_policy(monkeypatch):
-    monkeypatch.delenv("DS_WRITE_ENABLED", raising=False)
-    monkeypatch.delenv("DS_ALLOWED_WRITE_ACTIONS", raising=False)
-    monkeypatch.delenv("DS_ALLOWED_WORKFLOW_CODES", raising=False)
-    monkeypatch.delenv("DS_ALLOWED_PROJECT_CODES", raising=False)
-    monkeypatch.setattr(mcp_module, "_client", lambda: pytest.fail("default-deny must run before DS connection"))
+def test_schedule_write_reaches_ds_read_path_without_local_allowlist(monkeypatch):
+    class FakeClient:
+        async def get_workflow_definition(self, project, code):
+            raise DSClientError("permission_denied", "DS ACL denied")
+
+    monkeypatch.setattr(mcp_module, "_client", lambda: FakeClient())
     monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda *_: None)
-    with pytest.raises(ToolError, match="总开关关闭"):
+    with pytest.raises(ToolError, match="permission_denied"):
         asyncio.run(mcp_module.server.call_tool("dolphinscheduler_set_schedule_state", {
             "project_code": "12", "definition_code": "44", "workflow_name": "Test ETL",
             "enabled": True, "crontab": "0 2 * * *", "idempotency_key": "0123456789abcdef",
@@ -681,12 +658,6 @@ def test_create_workflow_offline_idempotent_with_fake_ds(monkeypatch):
     monkeypatch.setattr(mcp_module, "engine", fake_engine)
     monkeypatch.setattr(mcp_module, "SessionLocal", sessionmaker(bind=fake_engine, expire_on_commit=False))
     monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda *_: None)
-    monkeypatch.setattr(mcp_module.PolicySettings, "from_environment", classmethod(lambda cls: PolicySettings(
-        write_enabled=True, allowed_projects=frozenset({"12"}), allowed_workflows=frozenset(),
-        allowed_actions=frozenset({"definition.create"}), production_projects=frozenset(),
-        allowed_project_create_names=frozenset(), allowed_workflow_create_names=frozenset({"Test ETL"}),
-        project_create_contract_reviewed=True, approval_required=False,
-    )))
     created = False
 
     class FakeClient:
@@ -753,14 +724,6 @@ def test_release_workflow_and_schedule_state_with_fake_ds(monkeypatch):
     monkeypatch.setattr(mcp_module, "engine", fake_engine)
     monkeypatch.setattr(mcp_module, "SessionLocal", sessionmaker(bind=fake_engine, expire_on_commit=False))
     monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda *_: None)
-    monkeypatch.setattr(mcp_module.PolicySettings, "from_environment", classmethod(lambda cls: PolicySettings(
-        write_enabled=True, allowed_projects=frozenset({"12"}), allowed_workflows=frozenset({"44"}),
-        allowed_actions=frozenset({"definition.create", "definition.release", "schedule.create",
-                                   "schedule.update", "schedule.online", "schedule.offline"}),
-        production_projects=frozenset(), allowed_project_create_names=frozenset(),
-        allowed_workflow_create_names=frozenset({"Test ETL"}), project_create_contract_reviewed=True,
-        approval_required=False,
-    )))
     schedule = {"id": 7, "processDefinitionCode": 44, "processDefinitionId": 5, "releaseState": "OFFLINE",
                 "crontab": "0 0 2 * * ? *", "timezoneId": "Asia/Shanghai", "startTime": "2026-01-01 00:00:00",
                 "endTime": "2099-12-31 23:59:59", "warningType": "NONE", "warningGroupId": 0,
@@ -961,23 +924,16 @@ def test_runtime_auto_reload_can_be_disabled(monkeypatch, tmp_path):
     assert controller.config.api_key == "second-key"
 
 
-def test_project_create_denied_or_incomplete_does_not_leave_planning_job(monkeypatch):
+def test_project_create_outcomes_do_not_leave_planning_jobs(monkeypatch):
     from sqlalchemy import create_engine, select
     from sqlalchemy.orm import sessionmaker
     from app.models import AgentJob
-    from app.ds.policy import PolicySettings
 
     engine = create_engine("sqlite:///:memory:")
     mcp_module.Base.metadata.create_all(engine)
     monkeypatch.setattr(mcp_module, "engine", engine)
     monkeypatch.setattr(mcp_module, "SessionLocal", sessionmaker(bind=engine, expire_on_commit=False))
     monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda *_: None)
-    monkeypatch.setattr(mcp_module.PolicySettings, "from_environment", classmethod(lambda cls: PolicySettings(
-        write_enabled=True, allowed_projects=frozenset(), allowed_workflows=frozenset(),
-        allowed_actions=frozenset({"project.create"}), production_projects=frozenset(),
-        allowed_project_create_names=frozenset({"Local Project"}), project_create_contract_reviewed=True,
-        approval_required=False,
-    )))
 
     class FakeClient:
         def __init__(self, complete=True, reject=False, create_returns=False):
@@ -1002,8 +958,7 @@ def test_project_create_denied_or_incomplete_does_not_leave_planning_job(monkeyp
 
     def run(suffix, client):
         monkeypatch.setattr(mcp_module, "_client", lambda: client)
-        args = {"name": "Local Project", "confirmation": "CREATE PROJECT: Local Project",
-                "idempotency_key": "project-status-key-" + suffix}
+        args = {"name": "Local Project", "idempotency_key": "project-status-key-" + suffix}
         try:
             asyncio.run(mcp_module.server.call_tool("dolphinscheduler_create_project", args))
         except ToolError:
@@ -1118,19 +1073,12 @@ def test_project_create_unexpected_exception_marks_job_for_reconcile(monkeypatch
     from sqlalchemy import create_engine, select
     from sqlalchemy.orm import sessionmaker
     from app.models import AgentJob
-    from app.ds.policy import PolicySettings
 
     engine = create_engine("sqlite:///:memory:")
     mcp_module.Base.metadata.create_all(engine)
     monkeypatch.setattr(mcp_module, "engine", engine)
     monkeypatch.setattr(mcp_module, "SessionLocal", sessionmaker(bind=engine, expire_on_commit=False))
     monkeypatch.setattr(mcp_module, "_record_tool_audit", lambda *_: None)
-    monkeypatch.setattr(mcp_module.PolicySettings, "from_environment", classmethod(lambda cls: PolicySettings(
-        write_enabled=True, allowed_projects=frozenset(), allowed_workflows=frozenset(),
-        allowed_actions=frozenset({"project.create"}), production_projects=frozenset(),
-        allowed_project_create_names=frozenset({"Local Project"}), project_create_contract_reviewed=True,
-        approval_required=False,
-    )))
 
     class FakeClient:
         async def discover_capabilities(self):
@@ -1141,8 +1089,7 @@ def test_project_create_unexpected_exception_marks_job_for_reconcile(monkeypatch
             raise RuntimeError("unexpected transport bug")
 
     monkeypatch.setattr(mcp_module, "_client", lambda: FakeClient())
-    args = {"name": "Local Project", "confirmation": "CREATE PROJECT: Local Project",
-            "idempotency_key": "project-unexpected-key"}
+    args = {"name": "Local Project", "idempotency_key": "project-unexpected-key"}
     with pytest.raises(ToolError):
         asyncio.run(mcp_module.server.call_tool("dolphinscheduler_create_project", args))
     with mcp_module.SessionLocal() as session:

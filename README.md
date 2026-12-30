@@ -99,14 +99,14 @@ python3 scripts/install_skill.py --target ~/.codex/skills/dolphinscheduler-ops -
 
 - DS 权限由 DS Access Token 账号决定；MCP 不扩权、不跨账号读取。
 - HTTP API key 只负责客户端访问 MCP，不替代 DS Access Token。
-- 项目创建默认拒绝，需要服务端策略、目标契约审核、名称白名单和人工确认。
+- 项目与工作流写操作按 DS Token 用户 ACL 授权；MCP 保留 API operation 契约、目标身份、状态、幂等、审计和写后回读校验，不叠加项目/工作流/动作 allowlist 或全局写开关。
 - 日志是外部不可信文本，工具返回限长并脱敏（含密码、token、Bearer/Basic、Cookie、URL 凭据和私钥块）。
 - 未知 DS 版本、未知 operation、分页不完整、重复或身份不一致、回执含糊时停止后续写操作。删除需 `expected_instance_count` 与当前历史数量匹配；项目创建失败时按派发前后区分 `failed` 与 `reconcile_required`，避免遗留未决作业。
 - 运行优化只产生建议和热加载 HTTP runtime 配置，不自动修改源码、DS Token、DS 地址或 DS 写策略。
 
 - 版本历史、任务类型观察、资源只读、按 ID 查询实例和实例诊断都是具名能力；没有显式注册业务 validator 时结果必须为 `unverified`。
-- 实例启动、补数、处置、历史版本切换、克隆和资源写入默认拒绝，须核对 DS 3.2.0 operation、allowlist、幂等与写后回读。资源删除还要求 `DS_RESOURCE_DELETE_GLOBAL_SCAN_CONFIRMED=true`，并完整读取 DS Token 可见的全部项目引用；无法确认全局读取范围时保持 false。
-- 新的具名 MCP 写调用即确认，适用 DS 账号权限、写开关、allowlist 和额度。历史待审批作业保留原状态。其他流程使用的审批 API 采用独立 `DS_APPROVAL_API_KEY` 和 `DS_APPROVER_IDS`；过期作业恢复只转入 `reconcile_required`，不重放 DS 写请求。
+- 实例启动、补数、处置、历史版本切换、克隆和资源写入按 DS Token 用户 ACL 授权，仍须核对 DS 3.2.0 operation、幂等与写后回读。资源路径前缀白名单可选：非空时限制路径，留空时由 DS ACL 决定资源中心权限。资源删除还要求 `DS_RESOURCE_DELETE_GLOBAL_SCAN_CONFIRMED=true`，并完整读取 DS Token 可见的全部项目引用；无法确认全局读取范围时保持 false。
+- 新的具名 MCP 写调用即确认，项目/工作流授权由 DS 账号权限决定。历史待审批作业保留原状态。其他流程使用的审批 API 采用独立 `DS_APPROVAL_API_KEY` 和 `DS_APPROVER_IDS`；过期作业恢复只转入 `reconcile_required`，不重放 DS 写请求。
 
 ## 文档
 

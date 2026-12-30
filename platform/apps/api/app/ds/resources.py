@@ -3,19 +3,17 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import timedelta
 import re
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
-from app.ds.jobs import (JobConflict, approved_for_change, create_change_set, create_job, record_tool_call,
-                         request_approval, request_digest, transition_job)
-from app.ds.policy import PolicyService, PolicySettings
-from app.models import AgentJob, Approval, ChangeSet, ToolCall, now
+from app.ds.jobs import JobConflict, create_change_set, create_job, record_tool_call, request_digest, transition_job
+from app.ds.policy import PolicySettings
+from app.models import AgentJob, ToolCall, now
 
 _MAX_TEXT_RESOURCE_BYTES = 1024 * 1024
 
@@ -43,8 +41,9 @@ class ResourceDeployment:
                     or any(part in {"", ".", ".."} for part in parsed.path.split("/")[1:])
                     or parsed.query or parsed.fragment):
                 raise ValueError("资源目标必须是规范的 DS FILE 全路径")
-        if not any(self.path.startswith(prefix.rstrip("/") + "/")
-                   for prefix in self.policy.allowed_resource_prefixes):
+        if (self.policy.allowed_resource_prefixes and
+                not any(self.path.startswith(prefix.rstrip("/") + "/")
+                        for prefix in self.policy.allowed_resource_prefixes)):
             raise ValueError("资源目标不在 DS_ALLOWED_RESOURCE_PREFIXES")
         parent, filename = self.path.rsplit("/", 1)
         if (not filename or len(filename) > 255
@@ -129,7 +128,7 @@ class ResourceDeployment:
         self.job_id = None
 
     def _begin(self, request: dict[str, Any], baseline: dict[str, Any], proposed: dict[str, Any],
-               action: str, operation: str, approval_id: str | None) -> bool:
+               action: str, operation: str) -> bool:
         with self.sessions() as session:
             job, created = create_job(session, kind="resource_write", idempotency_key=self.key,
                                       request=request, provider_id="mcp", project_code=self.project)
@@ -138,52 +137,24 @@ class ResourceDeployment:
                     if job.request_digest != request_digest(request):
                         raise JobConflict("同一幂等键不能用于不同资源内容")
                     return False
-                if job.status != "approval_required":
-                    raise JobConflict("资源作业已有未决或待核对状态，拒绝重发")
-            change = session.scalar(select(ChangeSet).where(ChangeSet.job_id == job.id)) if not created else None
-            approval = session.scalar(select(Approval).where(Approval.job_id == job.id)) if not created else None
+                raise JobConflict("资源作业已有未决或待核对状态，拒绝重发")
             digest = request_digest([request, baseline, proposed, operation])
             if created:
                 transition_job(session, job, status="planning", stage="resource_preflight",
                                expected_revision=job.revision)
-                change = create_change_set(session, job, baseline_digest=request_digest(baseline),
-                                           proposed_digest=digest,
-                                           diff_summary=[{"path": self.path, "operation": action,
-                                                          "before": baseline.get("sha256"),
-                                                          "after": proposed.get("sha256")}],
-                                           structural_issues=[], task_types_verified=True)
-            elif change is None or change.proposed_digest != digest or approval is None:
-                raise JobConflict("资源审批或基线摘要不匹配")
-            elif approved_for_change(session, approval.id, change) is None:
-                raise JobConflict("历史资源审批尚未通过、已拒绝或过期")
-            count = session.scalar(select(func.count()).select_from(ToolCall).join(AgentJob).where(
-                AgentJob.project_code == self.project,
-                ToolCall.started_at >= now() - timedelta(hours=1),
-                ToolCall.outcome.in_(["dispatched", "verified", "reconcile_required"]))) or 0
-            decision = PolicyService(self.policy).evaluate_resource(
-                action=action, project_code=self.project, full_name=self.path, operation_id=operation,
-                baseline_present=True, idempotency_key=self.key, recent_action_count=count,
-                approval_id=approval_id, proposed_change_digest=digest,
-                approval_change_digest=approval.change_digest if approval else None)
-            if decision.outcome == "approval_required":
-                if created:
-                    request_approval(session, job, change, requested_by="mcp-agent")
-                    session.commit()
-                raise PermissionError(f"资源变更需要人工审批，jobId={job.id}")
-            if decision.outcome != "allowed":
-                if created:
-                    transition_job(session, job, status="failed", stage="resource_policy_denied",
-                                   expected_revision=job.revision)
-                    session.commit()
-                raise PermissionError(decision.reason)
+                create_change_set(session, job, baseline_digest=request_digest(baseline),
+                                  proposed_digest=digest,
+                                  diff_summary=[{"path": self.path, "operation": action,
+                                                 "before": baseline.get("sha256"),
+                                                 "after": proposed.get("sha256")}],
+                                  structural_issues=[], task_types_verified=True)
             transition_job(session, job, status="executing", stage="resource_write",
                            expected_revision=job.revision)
             self.job_id = job.id
             session.commit()
         return True
 
-    async def write_text(self, content: str, *, update: bool = False,
-                         approval_id: str | None = None) -> dict[str, Any]:
+    async def write_text(self, content: str, *, update: bool = False) -> dict[str, Any]:
         if not isinstance(content, str) or not content or len(content.encode("utf-8")) > _MAX_TEXT_RESOURCE_BYTES:
             raise ValueError("资源文本不能为空且不得超过 1 MiB")
         parent, suffix = self.validate_target()
@@ -205,7 +176,7 @@ class ResourceDeployment:
         operation = "updateResourceContent" if update else "onlineCreateResource"
         request = {"action": action, "path": self.path, "tenant": self.tenant,
                    "sha256": proposed["sha256"]}
-        if not self._begin(request, baseline, proposed, action, operation, approval_id):
+        if not self._begin(request, baseline, proposed, action, operation):
             observed = await self._content()
             if hashlib.sha256(observed.encode()).hexdigest() != proposed["sha256"]:
                 raise ValueError("同一幂等键的资源内容与当前内容不一致")
@@ -236,7 +207,7 @@ class ResourceDeployment:
             self._finish(ok=False, error_code=type(exc).__name__)
             raise
 
-    async def delete(self, *, approval_id: str | None = None) -> dict[str, Any]:
+    async def delete(self) -> dict[str, Any]:
         if not self.policy.resource_delete_global_scan_confirmed:
             raise PermissionError("资源删除默认拒绝；需确认 DS 账号可完整扫描所有项目引用")
         parent, _ = self.validate_target()
@@ -311,7 +282,7 @@ class ResourceDeployment:
         baseline = {"resourceId": resource_id, "sha256": before_hash}
         request = {"action": "resource.delete", "path": self.path, "tenant": self.tenant, "resourceId": resource_id}
         proposed = {"deleted": True}
-        if not self._begin(request, baseline, proposed, "resource.delete", "deleteResource", approval_id):
+        if not self._begin(request, baseline, proposed, "resource.delete", "deleteResource"):
             if await self._find(parent) is not None:
                 raise ValueError("删除幂等回放确认失败")
             return {"path": self.path, "deleted": True, "verified": True, "idempotentReplay": True}

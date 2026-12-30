@@ -45,7 +45,7 @@ const loading = ref(false)
 const error = ref('')
 const dsLoading = ref(false)
 const dsError = ref('')
-const dsStatus = ref<{ status: string; version: string | null; message: string | null; policy?: { writeEnabled: boolean; allowedActionCount: number; approvalRequired: boolean }; tools: { name: string; access: string }[] } | null>(null)
+const dsStatus = ref<{ status: string; version: string | null; message: string | null; policy?: { dsAclAuthoritative: boolean; resourcePathMode: 'prefix_allowlist' | 'ds_acl_global'; resourceDeleteGlobalScanConfirmed: boolean }; tools: { name: string; access: string }[] } | null>(null)
 const jobs = ref<AgentJob[]>([])
 const jobsLoading = ref(false)
 const jobsError = ref('')
@@ -63,6 +63,13 @@ const selected = computed(() => providers.value.find(provider => provider.id ===
 
 function statusText(provider: Provider) {
   return provider.installed ? '已安装 · 未验证登录' : '未安装'
+}
+
+function toolAccessText(access: string) {
+  if (access === 'preview_only') return '仅预览'
+  if (access === 'write_ds_acl') return '写入 · DS ACL 授权'
+  if (access === 'write_ds_acl_resource_path_bounded') return '资源写入 · DS ACL + 路径范围'
+  return '只读'
 }
 
 async function loadProviders() {
@@ -224,9 +231,9 @@ onMounted(() => { void loadProviders(); void loadDsStatus(); void loadJobs() })
       </div>
       <p v-if="dsError" class="ds-status-error" role="alert">{{ dsError }}</p>
       <p v-else-if="dsStatus?.message" class="ds-status-message">{{ dsStatus.message }}</p>
-      <p v-if="dsStatus?.policy" class="ds-policy-state">写操作：{{ dsStatus.policy.writeEnabled ? `已开启 · ${dsStatus.policy.allowedActionCount} 个动作 allowlist` : '关闭' }}<span v-if="dsStatus.policy.approvalRequired"> · 需要审批</span></p>
+      <p v-if="dsStatus?.policy" class="ds-policy-state">工作流授权：{{ dsStatus.policy.dsAclAuthoritative ? 'DS Token 用户 ACL' : '未确认' }} · 资源路径：{{ dsStatus.policy.resourcePathMode === 'prefix_allowlist' ? '按前缀限制' : 'DS ACL 全局范围' }}<span v-if="!dsStatus.policy.resourceDeleteGlobalScanConfirmed"> · 资源删除全局引用扫描未确认</span></p>
       <ul v-if="dsStatus?.tools?.length" class="ds-tool-list">
-        <li v-for="tool in dsStatus.tools" :key="tool.name"><code>{{ tool.name }}</code><span>{{ tool.access === 'preview_only' ? '仅预览' : '只读' }}</span></li>
+        <li v-for="tool in dsStatus.tools" :key="tool.name"><code>{{ tool.name }}</code><span>{{ toolAccessText(tool.access) }}</span></li>
       </ul>
       <a class="audit-link" href="/api/v1/ds/audit" target="_blank" rel="noopener noreferrer">查看 MCP 工具调用审计 ↗</a>
     </section>

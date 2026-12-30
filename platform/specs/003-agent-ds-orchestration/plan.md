@@ -16,7 +16,7 @@
 | `CapabilityRegistry` | 按实例版本登记 API operation 的契约与风险状态 | 把 OpenAPI 全量自动变 MCP 工具 |
 | `TaskTypeRegistry` | 任务类型 schema、校验器、序列化与测试适配器 | 将所有类型强行规范成损失信息的公共对象 |
 | `DolphinMCPServer` | 暴露经验证的具名 read/write tools | 暴露 Token 或 raw HTTP 工具 |
-| `PolicyService` | 环境/项目/对象 allowlist、动作授权、审批、幂等和回读门槛 | 仅靠 Skill 提示词控制权限 |
+| `PolicySettings` | 资源路径前缀与资源删除全局扫描确认 | 项目/工作流/动作授权；这些权限由 DS Token 用户 ACL 决定 |
 | `AgentJobService` | 长作业阶段、审批、DS ID、检查点、审计和恢复 | 复制 DS 实例状态机 |
 | Web | Agent 操作、审批/审计和 DS 原生 Web 跳转 | DS 任务和运行管理页面 |
 
@@ -42,11 +42,11 @@
 
 ### 阶段 1：只读 MCP 和 Skill 复用
 
-接入官方 MCP SDK，提供本机 stdio 和受 API key 保护的 Streamable HTTP 两种传输；提供版本能力、工作流安全摘要、分页实例和任务实例状态、schedule 查询、脱敏日志摘要及变更预览工具。按目标 OpenAPI 校验 operationId；不回传任务参数/脚本。只读项目/工作流查询直接由 DolphinScheduler 按当前 Access Token 用户权限授权，保留并清楚返回 DS 的认证、ACL 和业务拒绝；`DS_ALLOWED_PROJECT_CODES` 仅属于未来写策略门禁。日志内容视为不可信文本。HTTP 入口使用独立 API key，DS Access Token 仍只由服务端持有；跨机运行指标、配置热加载和受控源码修复上传已实现，独立审计服务和其他 DS 写入仍需后续阶段。
+接入官方 MCP SDK，提供本机 stdio 和受 API key 保护的 Streamable HTTP 两种传输；提供版本能力、工作流安全摘要、分页实例和任务实例状态、schedule 查询、脱敏日志摘要及变更预览工具。按目标 OpenAPI 校验 operationId；不回传任务参数/脚本。项目和工作流读写均由 DolphinScheduler 按当前 Access Token 用户 ACL 授权，保留并清楚返回 DS 的认证、ACL 和业务拒绝；MCP 不叠加项目、工作流、动作 allowlist 或通用写入开关。资源路径前缀仍单独受限。日志内容视为不可信文本。HTTP 入口使用独立 API key，DS Access Token 仍只由服务端持有；跨机运行指标、配置热加载和受控源码修复上传已实现，独立审计服务和其他 DS 写入仍需后续阶段。
 
 ### 阶段 2：任务类型适配和变更预览
 
-按目标 DS 3.2.0 代表定义实现 SQL、SHELL、SUB_PROCESS 的 taskParams contract；新增 create/update 离线工作流具名写工具，完整定义无损回读；未知类型拒写。删除工具要求无活动、无调度、无 SUB_PROCESS 引用，并保持默认拒绝策略。
+按目标 DS 3.2.0 代表定义实现 SQL、SHELL、SUB_PROCESS 的 taskParams contract；新增 create/update 离线工作流具名写工具，完整定义无损回读；未知类型拒写。删除工具要求无活动、无调度、无 SUB_PROCESS 引用，DS ACL 负责操作授权，MCP 校验身份、状态和回读。
 
 ### 阶段 3：受控写入和 Agent 作业
 
@@ -78,7 +78,7 @@
 - 实例 `pause/stop/resume/rerun/retry-failed` 通过 `execute_1` 和状态 allowlist，回读 instance/task。DS 返回未知时不重复派发。
 - Clone 使用本平台已审阅的 OFFLINE create payload builder，不直接把 `copyProcessDefinition` 的推测语义暴露给 Agent。未适配节点拒绝克隆。
 - Workflow/task history 只读；版本切换是写操作，不复用 history GET，也不作为自动回滚兜底。
-- 资源只读以根目录 + tenant + DS identity 定界。写/删需要单独的 `DS_ALLOWED_RESOURCE_PREFIXES` 和 operation 白名单；最终目标路径必须仍在 DS 返回的可配根目录内。
+- 资源只读以 DS identity 定界。资源写/删可配置 `DS_ALLOWED_RESOURCE_PREFIXES`：非空时限制到列出的路径前缀，空值时使用 DS Token ACL 可见的资源范围。写入仍按目标 DS operation 契约执行；删除必须完成可见项目的引用扫描。
 - Approval API 使用独立 `DS_APPROVAL_API_KEY` 和 `DS_APPROVER_IDS`；空配置即拒绝。approval decision 与 AgentJob 终态在单一 DB transaction 更新，调用者通过 DS MCP 不能自批。
 - Recovery worker 只把 TTL 过期的 `executing` 作业标为 `reconcile_required`，并终结遗留 `dispatched` ToolCall；不对 DS 发送重试请求。人工通过 DS 读回后才能清结。
 - 诊断输出只包含错误类别、状态和有限脱敏日志。业务验证 adapter 默认空注册；不支持任意 SQL 或把 DS SUCCESS 等同于业务正确。
@@ -104,7 +104,7 @@
 - 版本读取：`queryProcessDefinitionVersions`、`queryTaskDefinitionVersions` 只返回分页元数据。`switchProcessDefinitionVersion` 虽然是 GET，但会写入定义；由单独 `definition.rollback` 动作调用，目标必须存在且工作流 OFFLINE、无活动实例、调度 OFFLINE 或不存在，写后回读版本/状态/调度。
 - Clone：不使用未验证 `copyProcessDefinition`。从完整 source definition 构建 createProcessDefinition payload，适配节点只允许 SQL/SHELL/SUB_PROCESS，保留全局参数、任务配置、DAG、坐标；含未知/条件/资源/异构 worker group 时拒绝。新流程 OFFLINE，不复制调度。
 - 资源读取：`queryResourceListPaging`、`queryResourceList`、`viewResource`，显式核验 target OpenAPI 和响应身份，文本受上限与日志脱敏约束。
-- 资源写入：只允许 exact FILE 路径前缀和 tenant，write/update/delete 分动作白名单。在线创建/更新把文本放表单 body，先核验资源不存在/存在和 DS FILE 根目录，后回查路径与内容哈希。删除必须核验项目全量定义里无资源引用；不能证明时拒绝。
+- 资源写入：只允许 exact FILE 路径前缀和 tenant，所有资源操作都受精确路径前缀限制。在线创建/更新把文本放表单 body，先核验资源不存在/存在和 DS FILE 根目录，后回查路径与内容哈希。删除必须核验项目全量定义里无资源引用；不能证明时拒绝。
 
 ### 审批、作业和诊断
 
@@ -118,7 +118,7 @@
 1. 先加入审批/作业恢复、版本与类型发现、resource read tools 和完整回归。
 2. 再实现 start/backfill/instance-action、clone、resource text write/delete、rollback。
 3. 最后补诊断与 validator adapter、workbench approval state、Skill/API/operation contract 文档。
-4. 所有 write tools 默认拒绝；只在 fake DS 回归通过和目标 operation contract 明确后，逐动作配置 allowlist。生产实例运行及业务数据写入不属于本地验收。
+4. MCP 不再通过本地项目、工作流、动作 allowlist 或全局写开关授权；所有写工具仍须通过 fake DS 回归、目标 operation contract、身份/状态/幂等/审计与写后回读校验。真实生产运行及业务数据写入不属于本地验收。
 
 ## GitHub main 自动更新部署
 

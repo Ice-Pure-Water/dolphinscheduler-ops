@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from app.ds.client import DSClientError, DSSettings, DolphinSchedulerClient
 from app.ds.definition_diff import preview_definition_change, validate_definition_structure
 from app.ds.deployment import Deployment, Schedule, Step, TaskParamsUpdate
-from app.ds.policy import PolicyService, PolicySettings
+from app.ds.policy import PolicySettings
 from app.database import Base, SessionLocal, engine
 from app.ds.jobs import JobConflict, create_change_set, create_job, record_tool_call, transition_job
 from app.models import AgentJob, AuditEvent
@@ -28,7 +28,7 @@ from app.models import AgentJob, AuditEvent
 server = MCPServer(
     "DolphinScheduler 运维",
     title="DolphinScheduler 运维工具",
-    instructions="只查询用户明确指定的 DS 对象。结果是 DS API 返回的摘要；未知或不完整的数据必须如实标记为未知，不得推断补全。写操作必须满足服务端策略并回读验收。",
+    instructions="只查询用户明确指定的 DS 对象。结果是 DS API 返回的摘要；未知或不完整的数据必须如实标记为未知，不得推断补全。项目和工作流写入由 DS ACL 授权，并须通过 MCP 的契约、身份、状态、幂等和写后回读校验。资源路径按可选前缀限制。",
     version="0.1.0",
 )
 _cached_client: DolphinSchedulerClient | None = None
@@ -240,12 +240,12 @@ class ProjectCreateResponse(BaseModel):
     status: str
 
 
-class ProjectCreatePolicyStatus(BaseModel):
-    projectCreateEnabled: bool
-    writeEnabled: bool
-    approvalRequired: bool
-    projectCreateContractReviewed: bool
-    reason: str
+class McpWriteBoundaryStatus(BaseModel):
+    dsAclAuthoritative: bool
+    resourcePathMode: str
+    resourcePathWhitelistConfigured: bool
+    resourceDeleteGlobalScanConfirmed: bool
+    message: str
 
 
 class WorkflowDefinitionListItem(BaseModel):
@@ -1217,23 +1217,16 @@ def _mcp_policy() -> PolicySettings:
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
-async def dolphinscheduler_get_write_policy_status() -> ProjectCreatePolicyStatus:
-    """读取本机默认拒绝的写入策略状态；本工具不会连接 DS。"""
+async def dolphinscheduler_get_write_boundary() -> McpWriteBoundaryStatus:
+    """读取 MCP 执行边界；DS 项目和工作流授权由当前 DS Token 用户 ACL 决定。"""
     settings = _mcp_policy()
-    enabled = (
-        settings.write_enabled
-        and "project.create" in settings.allowed_actions
-        and bool(settings.allowed_project_create_names)
-        and settings.project_create_contract_reviewed
-    )
-    reason = "项目创建策略已配置；每次请求仍要求名称白名单匹配和人工确认短语。" if enabled else "项目创建默认关闭；需配置写总开关、project.create 动作和项目名称白名单。"
-    _record_tool_audit("dolphinscheduler_get_write_policy_status", "success")
-    return ProjectCreatePolicyStatus(
-        projectCreateEnabled=enabled,
-        writeEnabled=settings.write_enabled,
-        approvalRequired=settings.approval_required,
-        projectCreateContractReviewed=settings.project_create_contract_reviewed,
-        reason=reason,
+    _record_tool_audit("dolphinscheduler_get_write_boundary", "success")
+    return McpWriteBoundaryStatus(
+        dsAclAuthoritative=True,
+        resourcePathMode="prefix_allowlist" if settings.allowed_resource_prefixes else "ds_acl_global",
+        resourcePathWhitelistConfigured=bool(settings.allowed_resource_prefixes),
+        resourceDeleteGlobalScanConfirmed=settings.resource_delete_global_scan_confirmed,
+        message="项目、工作流和动作不使用 MCP allowlist；写操作仍执行 DS API 契约、目标身份、状态、幂等、审计和写后回读校验。",
     )
 
 
@@ -1607,23 +1600,20 @@ async def dolphinscheduler_write_resource_text(
     content: str,
     idempotency_key: str,
     update: bool = False,
-    approval_id: str | None = None,
 ) -> ResourceWriteResponse:
-    """仅在 DS_ALLOWED_RESOURCE_PREFIXES 允许范围内创建或更新文本资源；调用即确认本次变更。"""
+    """在可选资源路径前缀范围内创建或更新文本资源；未配置前缀时由 DS ACL 决定范围。"""
     from app.ds.resources import ResourceDeployment
     project_code, full_name, tenant_code = project_code.strip(), full_name.strip(), tenant_code.strip()
     _require_numeric_id(project_code, "project_code")
     if len(idempotency_key) < 16 or len(idempotency_key) > 128:
         raise ToolError("idempotency_key 长度必须在 16–128 字符之间")
     policy = _mcp_policy()
-    if not policy.write_enabled:
-        raise ToolError("DS 写操作总开关关闭")
     try:
         client = _client()
         resource = ResourceDeployment(client, SessionLocal, policy, project_code, tenant_code,
                                       full_name, idempotency_key)
         resource.validate_target()
-        result = await resource.write_text(content, update=update, approval_id=approval_id)
+        result = await resource.write_text(content, update=update)
         _record_tool_audit("dolphinscheduler_write_resource_text", "success_verified")
         return ResourceWriteResponse(projectCode=project_code, fullName=full_name, tenantCode=tenant_code,
                                      verified=True, sha256=result.get("sha256"),
@@ -1646,23 +1636,20 @@ async def dolphinscheduler_delete_resource(
     full_name: str,
     tenant_code: str,
     idempotency_key: str,
-    approval_id: str | None = None,
 ) -> ResourceWriteResponse:
-    """仅在 DS_ALLOWED_RESOURCE_PREFIXES 允许范围内删除已核实无引用的文本资源。"""
+    """删除已核实无引用的文本资源；路径受可选前缀和 DS ACL 共同约束。"""
     from app.ds.resources import ResourceDeployment
     project_code, full_name, tenant_code = project_code.strip(), full_name.strip(), tenant_code.strip()
     _require_numeric_id(project_code, "project_code")
     if len(idempotency_key) < 16 or len(idempotency_key) > 128:
         raise ToolError("idempotency_key 长度必须在 16–128 字符之间")
     policy = _mcp_policy()
-    if not policy.write_enabled:
-        raise ToolError("DS 写操作总开关关闭")
     try:
         client = _client()
         resource = ResourceDeployment(client, SessionLocal, policy, project_code, tenant_code,
                                       full_name, idempotency_key)
         resource.validate_target()
-        result = await resource.delete(approval_id=approval_id)
+        result = await resource.delete()
         _record_tool_audit("dolphinscheduler_delete_resource", "success_verified")
         return ResourceWriteResponse(projectCode=project_code, fullName=full_name, tenantCode=tenant_code,
                                      verified=True, deleted=True,
@@ -1683,24 +1670,14 @@ async def dolphinscheduler_create_project(
     name: str,
     idempotency_key: str,
     description: str = "",
-    confirmation: str | None = None,
 ) -> ProjectCreateResponse:
-    """创建一个名称命中白名单的 DS 项目；调用即确认创建该名称的项目。"""
+    """按 DS Token 用户权限创建项目，并通过 DS 项目列表回读确认结果。"""
     clean_name = name.strip()
     clean_description = description.strip()
     if not clean_name or len(clean_name) > 120:
         raise ToolError("项目名称必须为 1–120 个字符。")
     if len(idempotency_key) < 16 or len(idempotency_key) > 128:
         raise ToolError("idempotency_key 长度必须在 16–128 字符之间。")
-    policy = PolicyService(_mcp_policy()).evaluate_project_create(
-        name=clean_name,
-        operation_id="createProject",
-        confirmation=confirmation if confirmation is not None else f"CREATE PROJECT: {clean_name}",
-    )
-    if policy.outcome != "allowed":
-        _record_tool_audit("dolphinscheduler_create_project", f"blocked:{policy.outcome}")
-        raise ToolError(policy.reason)
-
     try:
         client = _client()
         capabilities = await client.discover_capabilities()
@@ -1822,6 +1799,8 @@ async def dolphinscheduler_create_project(
             session.commit()
         _record_tool_audit("dolphinscheduler_create_project", "success_verified")
         return ProjectCreateResponse(projectCode=project.projectCode, name=clean_name, created=True, verified=True, status="created")
+    except ToolError:
+        raise
     except (DSClientError, JobConflict) as exc:
         code = exc.code if isinstance(exc, DSClientError) else "job_conflict"
         message = exc.message if isinstance(exc, DSClientError) else str(exc)
@@ -1861,14 +1840,11 @@ def _parse_steps(steps: list[dict[str, Any]]) -> list[Step]:
 
 
 def _deployment_for(tool_name: str, project: str, code: str, name: str, version: str, key: str) -> Deployment:
-    policy = _mcp_policy()
-    if not policy.write_enabled:
-        raise ToolError("DS 写操作总开关关闭")
     try:
         client = _client()
     except DSClientError as exc:
         raise ToolError(f"DS 配置无效：{exc.message}") from exc
-    return Deployment(client, SessionLocal, policy, tool_name, project, code, name, version, key)
+    return Deployment(client, SessionLocal, tool_name, project, code, name, version, key)
 
 
 @server.tool(annotations=ToolAnnotations(destructive_hint=True, open_world_hint=False))
