@@ -48,6 +48,7 @@ from app.mcp.projections import (
 from app.mcp import dependency_tools, diagnostics_tools, inventory_tools, migration_tools, statistics_tools
 from app.mcp import health_tools, calendar_tools, operation_tools, preflight_tools
 from app.mcp import workflow_tools, catalog_tools, instance_tools, resource_tools, graph_tools, monitoring, preflight, resource_sync, version_info
+from app.mcp import project_parameter_tools
 
 
 server = OperationsServer(
@@ -1692,7 +1693,7 @@ async def dolphinscheduler_check_schedule_conflicts(
 
 for tools in (graph_tools, resource_sync, resource_tools, instance_tools, catalog_tools, workflow_tools,
               operation_tools, health_tools, calendar_tools, dependency_tools, diagnostics_tools,
-              inventory_tools, statistics_tools):
+              inventory_tools, statistics_tools, project_parameter_tools):
     tools.register(server, lambda: _client(), lambda name, outcome: _record_tool_audit(name, outcome))
 
 
