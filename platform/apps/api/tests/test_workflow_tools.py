@@ -102,12 +102,182 @@ def fixture(monkeypatch):
 def test_annotations(fixture):
     _, _, server = fixture
     tools_list = asyncio.run(server.list_tools())
-    assert len(tools_list) == 9
+    assert len(tools_list) == 11
+    assert {'dolphinscheduler_get_schedule_history', 'dolphinscheduler_verify_deployment_result'} <= {
+        tool.name for tool in tools_list}
     for tool in tools_list:
         if tool.name.endswith('import_workflow_definition'):
             assert tool.annotations.destructive_hint
         else:
             assert tool.annotations.read_only_hint
+
+
+@pytest.fixture
+def observed(fixture):
+    ds, call, _ = fixture
+    ds.defs['41']['processDefinition']['id'] = 9
+    for row in ds.defs['41']['taskDefinitionList']:
+        row.update(environmentCode=-1, workerGroup=PRIVATE)
+    ds.schedule_rows = [dict(id=7, processDefinitionId=9, processDefinitionCode=41, projectCode=12,
+                             releaseState='ONLINE', crontab=PRIVATE, timezoneId='Asia/Shanghai', tenantCode=PRIVATE)]
+
+    async def schedules(project, identity, number, size, code):
+        assert (project, identity, number, size, code) == ('12', '9', 1, 20, '41')
+        return page(ds.schedule_rows)
+
+    ds.list_schedules = schedules
+    return ds, call
+
+
+def test_observation_scope_and_sampling(observed):
+    ds, call = observed
+    assert not call('get_schedule_history', **NODE, refresh=False)['items']
+    first = call('snapshot_workflow', **NODE)
+    ds.schedule_rows[0].update(releaseState='OFFLINE', crontab='0 0 0 * * ?')
+    diff = call('get_deployment_diff', **NODE, snapshot_id=first['snapshotId'])
+    assert not diff['definitionChanged'] and diff['schedule']['states'] == {'7': 'OFFLINE'}
+    history = call('get_schedule_history', **NODE)
+    assert not history['complete'] and history['source'] == 'local_observations'
+    assert [item['source'] for item in history['items']] == ['query', 'diff', 'snapshot']
+    assert history['items'][1]['comparison']['changed'] == [{'key': '7', 'fields': ['crontab', 'releaseState']}]
+    assert history['items'][2]['comparison'] is None and '0 0 0 * * ?' not in str(history)
+    assert call('get_schedule_history', **NODE, refresh=False, limit=1)['hasMore']
+    for args in (dict(NODE, project_code='13'), dict(NODE, definition_code='42')):
+        assert not call('get_schedule_history', **args, refresh=False)['items']
+    ds._token = 'other'
+    assert not call('get_schedule_history', **NODE, refresh=False)['items']
+    ds._token = PRIVATE
+    ds.base_url = 'https://another.invalid'
+    assert not call('get_schedule_history', **NODE, refresh=False)['items'] and not ds.writes
+
+
+@pytest.mark.parametrize('fault', ['denied', 'wrong_code', 'wrong_id', 'duplicate', 'partial', 'missing_cron'])
+def test_unverified_schedule_is_not_a_deletion(observed, fault):
+    ds, call = observed
+    first = call('snapshot_workflow', **NODE)
+    row = ds.schedule_rows[0]
+    if fault == 'denied':
+        async def denied(*args):
+            raise DSClientError('denied', PRIVATE)
+        ds.list_schedules = denied
+    elif fault == 'wrong_code':
+        row['processDefinitionCode'] = 42
+    elif fault == 'wrong_id':
+        row['processDefinitionId'] = 10
+    elif fault == 'duplicate':
+        ds.schedule_rows.append(row)
+    elif fault == 'partial':
+        async def partial(*args):
+            return {'data': {'total': 1, 'totalList': []}}
+        ds.list_schedules = partial
+    else:
+        del row['crontab']
+    args = dict(**NODE, snapshot_id=first['snapshotId'])
+    assert not call('get_deployment_diff', **args)['schedule']['available']
+    result = call('verify_deployment_result', **args, expected_version=2)
+    assert result['verified'] is None and result['unverifiedChecks'] == ['schedule']
+    assert result['evidence']['schedule']['changed'] is None and not result['failedChecks']
+    assert not call('snapshot_workflow', **NODE)['snapshot']['schedule']['available']
+    history = call('get_schedule_history', **NODE)
+    assert not history['current']['available'] and len(history['items']) == 1 and not ds.writes
+
+
+def test_verify_paths_and_digests(observed):
+    ds, call = observed
+    first = call('snapshot_workflow', **NODE)
+    data = ds.defs['41']
+    data['processDefinition'].update(version=3, timeout=6)
+    data['taskDefinitionList'][1]['taskParams']['rawScript'] = 'updated private script'
+    data['processTaskRelationList'][1]['preTaskCode'] = 0
+    paths = ['metadata.timeout', 'tasks.31.taskParams', 'relations.31.32.removed', 'relations.0.32.added']
+    args = dict(**NODE, snapshot_id=first['snapshotId'], expected_version=3, expected_changes=paths)
+    result = call('verify_deployment_result', **args)
+    assert result['verified'] and result['complete'] and result['actualChanges'] == sorted(paths)
+    assert 'updated private script' not in str(result)
+    assert call('get_schedule_history', **NODE, refresh=False)['items'][0]['source'] == 'verify'
+    args.update(expected_version=2, expected_changes=['metadata.description'], expected_digest='0'*64)
+    failed = call('verify_deployment_result', **args)
+    assert failed['verified'] is False and failed['missingChanges'] == ['metadata.description']
+    assert failed['unexpectedChanges'] == sorted(paths)
+    assert set(failed['failedChecks']) == {'version', 'changes', 'definitionDigest'}
+    for invalid in (dict(expected_changes=[PRIVATE]), dict(expected_digest=PRIVATE), dict(expected_version=True)):
+        with pytest.raises(ToolError) as ex:
+            call('verify_deployment_result', **dict(args, **invalid))
+        assert PRIVATE not in str(ex.value)
+    ds._token = 'other'
+    with pytest.raises(ToolError):
+        call('verify_deployment_result', **args)
+    assert not ds.writes
+
+
+def test_unexpected_extension_is_redacted(observed):
+    ds, call = observed
+    first = call('snapshot_workflow', **NODE)
+    ds.defs['41']['processDefinition']['updateTime'] = PRIVATE
+    ds.defs['41']['taskDefinitionList'][1][PRIVATE] = PRIVATE
+    ds.defs['41'][PRIVATE] = True
+    result = call('verify_deployment_result', **NODE, snapshot_id=first['snapshotId'], expected_version=2)
+    assert result['verified'] is False
+    assert result['unexpectedChanges'] == ['metadata.otherSections', 'tasks.31.otherFields']
+
+
+def test_failed_definition_does_not_refresh_cached_observation(observed):
+    ds, call = observed
+    first = call('snapshot_workflow', **NODE)
+
+    async def invalid_read(*args):
+        return {'success': False, 'data': ds.defs['41'], 'message': PRIVATE}
+
+    ds.get_workflow_definition = invalid_read
+    history = call('get_schedule_history', **NODE)
+    assert history['current']['reason'] == 'workflow_unverified'
+    assert history['items'] == [first['snapshot']['schedule']]
+    with pytest.raises(ToolError) as ex:
+        call('verify_deployment_result', **NODE, snapshot_id=first['snapshotId'], expected_version=2)
+    assert PRIVATE not in str(ex.value) and not ds.writes
+
+
+def test_no_baseline_schedule_and_bounded_history(observed):
+    ds, call = observed
+    root = ds.defs['41']['processDefinition']
+    del root['id']
+    first = call('snapshot_workflow', **NODE)
+    root['id'] = 9
+    result = call('verify_deployment_result', **NODE, snapshot_id=first['snapshotId'], expected_version=2)
+    assert result['verified'] is None and result['unverifiedChecks'] == ['schedule']
+    assert result['evidence']['schedule']['after']['comparison'] is None
+    for _ in range(32):
+        call('get_schedule_history', **NODE, limit=1)
+    history = call('get_schedule_history', **NODE, refresh=False, limit=32)
+    assert len(history['items']) == 32 and all(item['source'] == 'query' for item in history['items'])
+    with pytest.raises(ToolError):
+        call('get_schedule_history', **NODE, limit=33)
+    assert not ds.writes
+
+
+def test_verify_schedule_environment_and_resources(observed):
+    ds, call = observed
+    task = ds.defs['41']['taskDefinitionList'][1]
+    refs = task['taskParams']['resourceList'] = [dict(id=1, fullName='/'+PRIVATE), dict(id=2, fullName='/demo')]
+    first = call('snapshot_workflow', **NODE)
+    task['environmentCode'] = 45
+    refs[0]['id'], refs[1]['id'] = 2, 1
+    ds.schedule_rows.clear()
+    args = dict(**NODE, snapshot_id=first['snapshotId'], expected_version=2,
+                expected_changes=['tasks.31.environmentCode', 'tasks.31.taskParams'])
+    result = call('verify_deployment_result', **args)
+    assert result['verified'] is False and set(result['failedChecks']) == {'environment', 'resources', 'schedule'}
+    evidence = result['evidence']
+    assert evidence['schedule']['after']['comparison']['removed'] == ['7']
+    assert not evidence['schedule']['after']['states']
+    assert call('verify_deployment_result', **args, expected_digest=result['afterDigest'],
+                expected_environment_digest=evidence['environment']['after']['digest'],
+                expected_resource_digest=evidence['resources']['after']['digest'],
+                expected_schedule_digest=evidence['schedule']['after']['digest'])['verified']
+    del task['environmentCode']
+    del refs[0]['fullName']
+    result = call('verify_deployment_result', **args)
+    assert set(result['unverifiedChecks']) == {'environment', 'resources'} and not ds.writes
 
 
 def test_snapshot_and_compare(fixture):

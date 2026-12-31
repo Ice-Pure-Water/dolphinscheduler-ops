@@ -36,7 +36,7 @@ def ds(monkeypatch):
     ds.list_resources.return_value = page(FILE)
     ds.view_resource.return_value = {'data': 'private text'}
     ds.get_workflow_definition.return_value = {'data': {'processDefinition': {
-        'projectCode': 12, 'code': 42, 'releaseState': 'ONLINE', 'version': 2}, 'taskDefinitionList': []}}
+        'projectCode': 12, 'code': 42, 'releaseState': 'ONLINE', 'version': 2}, 'taskDefinitionList': [dict(code=501, taskType='SQL')]}}
     ds.list_workflow_versions.return_value = page({'projectCode': 12, 'code': 42, 'version': 2})
     monkeypatch.setattr(server, '_client', lambda: ds)
     monkeypatch.setattr(server, '_record_tool_audit', lambda *_: None)

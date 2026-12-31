@@ -54,7 +54,45 @@
 
 ## 核对部署前后差异
 
-先调用 `dolphinscheduler_snapshot_workflow`。部署后将原 `snapshotId` 作为 `snapshot_id` 传入 `dolphinscheduler_get_deployment_diff`，使用相同的 `project_code` 和 `definition_code`。可传 `expected_version` 及 `expected_digest` 核对预期的当前版本与完整定义摘要。未给预期时 `expectationMatched` 为空。返回定义状态、任务和依赖边增删及变化字段名，不输出原文。`definitionChanged` 覆盖完整定义，时间等非比对字段变化也会影响完整摘要。缓存有效期、账号与对象隔离和快照工具一致。调度、资源实际内容和业务产出需另查。
+先调用 `dolphinscheduler_snapshot_workflow`。部署后将原 `snapshotId` 作为 `snapshot_id` 传入 `dolphinscheduler_get_deployment_diff`，使用相同的 `project_code` 和 `definition_code`。可传 `expected_version` 及 `expected_digest` 核对预期的当前版本与完整定义摘要。未给预期时 `expectationMatched` 为空。返回定义状态、任务和依赖边增删及变化字段名，不输出原文。`definitionChanged` 覆盖完整定义，时间等非比对字段变化也会影响完整摘要。缓存有效期、账号与对象隔离和快照工具一致。`schedule` 附带当次调度观测，不参与 `expectationMatched`。资源实际内容和业务产出需另查。
+
+### 调度观测历史
+
+`dolphinscheduler_get_schedule_history` 返回本进程采集的调度配置，**不代表 DS 完整历史**。按服务地址、Token、项目和工作流隔离，保留最近使用的 64 组，每组至多 32 次成功观测。重启、切换进程或凭据、缓存淘汰都会导致历史不可见。时间 `observedAt` 为本地读取完成的 UTC 时间，不能据此推断 DS 的实际修改时间、修改人或两次观测间发生过哪些操作。
+
+```json
+{"project_code":"12","definition_code":"41","limit":10,"refresh":true}
+```
+
+- `refresh` 默认开启。传 `false` 只查缓存，`current=null`。`limit` 范围为 1–32，默认 10。`items` 按采集时间倒序，`hasMore` 仅指缓存内还有更早记录，`complete` 始终为 `false`。
+- `snapshot_workflow`、`get_deployment_diff`、`verify_deployment_result` 和本工具分别产生 `snapshot`、`diff`、`verify`、`query` 观测。读取定义 ID 后按工作流查询调度，每页 20 条，最多 5 页。结果包括工作流版本、定义 ID、调度 ID 与发布状态、配置摘要。`comparison` 对照同一定义 ID 的上一次成功观测，首次观测为空。只返回变动字段名，不返回表达式、时区、租户、工作组或参数原文。
+- 定义 ID 缺失、权限不足、身份冲突、分页不完整、缺少调度状态、表达式或时区等情况会标记 `available=false`，不写入历史。历史为空无法证明从未配置调度。只有完整成功的空列表才表示本次未观察到调度。快照及差异工具仍可返回已核实的定义结果。
+
+### 部署结果验收
+
+部署前保存 `dolphinscheduler_snapshot_workflow` 的 `snapshotId`。检查 `snapshot.schedule` 和 `snapshot.bindings` 各项的 `available`。部署后用同一连接与账号调用 `dolphinscheduler_verify_deployment_result`。以下示例要求版本为 3，仅超时和任务 31 的参数发生变化，调度、环境和资源绑定保持原样。
+
+```json
+{
+  "project_code":"12",
+  "definition_code":"41",
+  "snapshot_id":"部署前返回的 snapshotId",
+  "expected_version":3,
+  "expected_changes":["metadata.timeout","tasks.31.taskParams"]
+}
+```
+
+`expected_version` 必填。`expected_changes` 是精确字段路径集合，省略表示不允许所比对的字段变化。可填 `metadata.releaseState`、`tasks.31.workerGroup`、`relations.0.31.conditionParams` 等。任务或边整体增删使用 `tasks.31.added`、`relations.31.32.removed` 等。`taskParams` 作为一个字段比较。生成的版本引用、操作时间等字段不计入路径。未知扩展字段变化以固定名称 `otherFields` 或 `otherSections` 提示，不回显实际键名，不能直接放行。`actualChanges`、`unexpectedChanges`、`missingChanges` 分别列出实际、额外和未发生的预期变化。
+
+仅校验字段名不能证明修改后的具体值符合预期。需要确认目标值时，请传入独立可信的目标完整定义摘要 `expected_digest`。三个可选目标摘要默认取部署前快照，对应关系如下。摘要均为 64 位小写十六进制。添加或移除任务也会改变按任务编码汇总的绑定摘要。
+
+| 预期参数 | 快照字段 | 核对内容 |
+| --- | --- | --- |
+| `expected_schedule_digest` | `snapshot.schedule.digest` | 定义 ID、各调度 ID、状态、表达式、时区、起止时间和返回的策略、执行环境等配置 |
+| `expected_environment_digest` | `snapshot.bindings.environment.digest` | 工作流 tenantId 与任务工作组、环境编码，支持默认环境 -1 |
+| `expected_resource_digest` | `snapshot.bindings.resources.digest` | 任务及参数中的 resourceIds、resourceList、mainJar，保留引用位置及 ID 与路径的配对 |
+
+`checks` 按项返回匹配结果，`evidence` 提供三组前后观测及目标摘要。调度中的 `comparison` 始终指相邻成功观测，验收的 `changed` 和 `matched` 分别依据指定基线与目标摘要。若任一项明确不符，`verified=false`。缺证且无明确不符时 `verified=null`。只有全部检查通过时 `verified=true`。任一侧无法核实调度、环境或资源绑定（如资源只有 ID 无路径）时 `complete=false`，请查看 `unverifiedChecks`。定义与调度分次读取，不保证原子性。验收仅反映回读的静态配置，不能证明环境可用、文件内容一致、部署动作归属或业务执行成功。
 
 ## 大目录续查
 

@@ -70,7 +70,7 @@ Skill 以 Git checkout 部署时，每项任务开始运行 `python3 scripts/upd
 | `dolphinscheduler_create_workflow_offline` | 按步骤创建 OFFLINE 工作流；支持 SQL、SHELL、SUB_PROCESS、PYTHON、文件型 SPARK、DEPENDENT 及 SWITCH | DS Token 用户 ACL 授权；严格检查任务类型/API 契约、幂等键和完整定义回读；幂等，不覆盖 |
 | `dolphinscheduler_save_workflow_offline` | 核对既有 OFFLINE 工作流与步骤一致 | 目标不存在或定义不一致时拒绝，不覆盖其他工作流 |
 | `dolphinscheduler_update_workflow_offline` | 更新 OFFLINE 工作流中 SQL/SHELL/SUB_PROCESS 的类型参数 | DS Token 用户 ACL 授权；保留其他任务和 DAG；要求无活动实例、版本基线一致和写后回读 |
-| `dolphinscheduler_delete_workflow_offline` | 删除 OFFLINE 工作流 | DS Token 用户 ACL 授权；要求无活动实例、无调度、无共享任务、且项目内无 SUB_PROCESS 引用；`expected_instance_count` 必须等于当前可见历史实例数，写前再次扫描引用；定义读取不完整时拒绝 |
+| `dolphinscheduler_delete_workflow_offline` | 删除 OFFLINE 工作流 | DS Token 用户 ACL 授权；要求无活动实例、无调度、无共享任务、且可见项目中无 SUB_PROCESS 或 DEPENDENT 引用；`expected_instance_count` 必须等于当前可见历史实例数，写前再次扫描引用；定义读取不完整时拒绝 |
 | `dolphinscheduler_offline_workflow` | 下线已有工作流 | DS Token 用户 ACL 授权；要求精确版本及已停用的定时，回读版本和调度 |
 | `dolphinscheduler_release_workflow` | 发布工作流为 ONLINE | DS Token 用户 ACL 授权；创建后发布必须绑定已验收的同项目创建作业；幂等 |
 | `dolphinscheduler_set_schedule_state` | 启用或停用工作流定时 | DS Token 用户 ACL 授权；按现有告警/失败策略基线更新并写后回读验收，多条调度时拒绝自动变更 |

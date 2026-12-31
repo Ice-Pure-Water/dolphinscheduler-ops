@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from graphlib import TopologicalSorter
 from typing import Any
 
 from app.ds.deployment import Step, definition_fields
 from app.ds.jobs import request_digest
+from app.ds.plugin_contracts import dependent_params, switch_params
+from app.ds.resource_refs import numeric_code, parse_references
 from app.mcp import graph_tools as graph
 
 
@@ -73,6 +76,21 @@ def inspect_definition(data: dict, node: graph.Node) -> tuple[dict, dict, list[s
     return root, tasks, order, parents
 
 
+def plugin_params(row: dict, parents: dict) -> dict:
+    """Decode nested JSON without losing duplicate keys or guessing branch targets."""
+    params = unpack(row['taskParams'])
+    field = {'DEPENDENT': 'dependence', 'SWITCH': 'switchResult'}.get(row['taskType'])
+    if field is None:
+        return params
+    nested = unpack(params.get(field))
+    if not isinstance(nested, dict):
+        raise Unsupported
+    if field == 'dependence':
+        return {**params, field: dependent_params(nested)}
+    direct = {code: int(code) for code, sources in parents.items() if str(row['code']) in sources}
+    return {**params, field: switch_params(nested, direct)}
+
+
 def portable(data: dict, inspected: tuple, name: str) -> tuple[list[Step], str, dict]:
     """Rebuild using the real create serializer. Fail on every unrepresented field."""
     root, tasks, order, parents = inspected
@@ -95,8 +113,8 @@ def portable(data: dict, inspected: tuple, name: str) -> tuple[list[Step], str, 
     steps = []
     for code in order:
         row = tasks[code]
-        params = unpack(row['taskParams'])
-        if row['taskType'] not in ('SHELL', 'SQL', 'SUB_PROCESS', 'PYTHON', 'SPARK'):
+        params = plugin_params(row, parents)
+        if row['taskType'] not in ('SHELL', 'SQL', 'SUB_PROCESS', 'PYTHON', 'SPARK', 'DEPENDENT', 'SWITCH'):
             raise Unsupported
         shell = row['taskType'] == 'SHELL'
         steps.append(Step(id=code, dependencies=parents[code], name=row['name'], task_type=row['taskType'],
@@ -111,7 +129,7 @@ def portable(data: dict, inspected: tuple, name: str) -> tuple[list[Step], str, 
     for code, generated in zip(order, json.loads(fields['taskDefinitionJson']), strict=True):
         row = tasks[code]
         _check_fields(row, generated, identity | {'taskParams'})
-        if not _equal(unpack(row['taskParams']), unpack(generated['taskParams'])):
+        if not _equal(plugin_params(row, parents), plugin_params(generated, parents)):
             raise Unsupported
     for edge in data['processTaskRelationList']:
         _check_fields(edge, {'name': '', 'conditionType': 'NONE'},
@@ -121,6 +139,97 @@ def portable(data: dict, inspected: tuple, name: str) -> tuple[list[Step], str, 
         if not _equal(unpack(edge.get('conditionParams', {})), {}):
             raise Unsupported
     return steps, worker, options
+
+
+def _require_mapping(condition: bool) -> None:
+    if not condition:
+        raise ValueError('invalid_mapping')
+
+
+def remap(data: dict, mappings: dict, project: str, require_all: bool) -> dict:
+    """Only change explicit, structured links. Never rewrite SQL or scripts."""
+    doc = deepcopy(data)
+    root = doc['processDefinition']
+    _, _, _, parents = inspect_definition(doc, (numeric_code(root['projectCode']), numeric_code(root['code'])))
+    project = numeric_code(project)
+    _require_mapping(isinstance(mappings, dict) and all(isinstance(m, dict) for m in mappings.values()))
+    _require_mapping(set(mappings) <= {'sources', 'children', 'resources', 'environments', 'workers', 'queues', 'dependents'})
+    used = set()
+    definitions, targets = {}, {}
+    source_project = str(root['projectCode'])
+
+    def bind(source: tuple, dest: tuple) -> None:
+        _require_mapping(definitions.setdefault(source[:2], dest[:2]) == dest[:2])
+        _require_mapping(targets.setdefault(dest, source) == source)
+
+    def mapped(kind, value):
+        k = str(value)
+        if k not in mappings.get(kind, {}):
+            _require_mapping(not require_all)
+            return value
+        used.add((kind, k))
+        return mappings[kind][k]
+
+    root['projectCode'] = int(project)
+    for edge in doc['processTaskRelationList']:
+        if 'projectCode' in edge:
+            edge['projectCode'] = int(project)
+    for task in doc['taskDefinitionList']:
+        task['projectCode'] = int(project)
+        params = plugin_params(task, parents)
+        task['taskParams'] = params
+        if task['taskType'] == 'DEPENDENT':
+            for group in params['dependence']['dependTaskList']:
+                for item in group['dependItemList']:
+                    fields = ('projectCode', 'definitionCode', 'depTaskCode')
+                    source = tuple(str(item[k]) for k in fields)
+                    key = ':'.join(source)
+                    if key in mappings.get('dependents', {}):
+                        target = mapped('dependents', key)
+                        _require_mapping(isinstance(target, dict) and set(target) == set(fields))
+                        _require_mapping((source[2] == '0') == (str(target['depTaskCode']) == '0'))
+                        item.update(target)
+                    else:
+                        _require_mapping(not require_all)
+                    bind(source, tuple(str(item[k]) for k in fields))
+            params['dependence'] = dependent_params(params['dependence'])
+        if task['taskType'] == 'SQL':
+            params['datasource'] = int(numeric_code(mapped('sources', params['datasource'])))
+        if task['taskType'] == 'SUB_PROCESS':
+            code = params['processDefinitionCode']
+            if str(code) in mappings.get('children', {}):
+                target = mapped('children', code)
+                _require_mapping(set(target) == {'code', 'version'})
+                params.update(processDefinitionCode=int(numeric_code(target['code'])),
+                              processDefinitionVersion=int(numeric_code(target['version'])))
+            else:
+                _require_mapping(not require_all)
+            bind((source_project, numeric_code(code)), (project, numeric_code(params['processDefinitionCode'])))
+        if task.get('environmentCode', -1) != -1:
+            task['environmentCode'] = int(numeric_code(mapped('environments', task['environmentCode'])))
+        task['workerGroup'] = mapped('workers', task.get('workerGroup', 'default'))
+        if params.get('yarnQueue'):
+            params['yarnQueue'] = mapped('queues', params['yarnQueue'])
+        _require_mapping(not parse_references(task).id_only)
+        refs = params.get('resourceList', [])
+        if params.get('mainJar'):
+            refs = [*refs, params['mainJar']]
+        for ref in refs:
+            _require_mapping(isinstance(ref, dict))
+            keys = [k for k in ('resourceName', 'fullName') if ref.get(k)]
+            _require_mapping(keys and len({ref[k] for k in keys}) == 1)
+            old = ref[keys[0]]
+            if old in mappings.get('resources', {}):
+                target = mapped('resources', old)
+                _require_mapping(set(target) == {'path', 'id'})
+                for k in keys:
+                    ref[k] = target['path']
+                ref['id'] = int(numeric_code(target['id']))
+            else:
+                _require_mapping(not require_all)
+        _require_mapping(not parse_references(task).id_only)
+    _require_mapping(used == {(k, old) for k, section in mappings.items() for old in section})
+    return doc
 
 
 def snapshot(data: dict, node: graph.Node) -> dict:

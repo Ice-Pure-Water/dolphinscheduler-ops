@@ -11,12 +11,10 @@ import hashlib
 import hmac
 import json
 import os
-import shutil
 import sys
 import time
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
-from pathlib import Path
 from typing import Any
 
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -29,6 +27,7 @@ from starlette.types import Receive, Scope, Send
 from app.mcp.ds_context import parse_request_ds_config, reset_request_ds_config, set_request_ds_config
 from app.mcp.runtime import MAX_REQUEST_BODY_SIZE, RuntimeController
 from app.mcp.server import server
+from app.mcp.version_info import LOADED_COMMIT
 from app.mcp.source_repair import repair_and_upload
 
 
@@ -57,16 +56,17 @@ def _busy() -> JSONResponse:
 async def _restart_after_response(controller: RuntimeController) -> None:
     # Both paths drain under the gate before updating. Once restart_pending
     # is set no more protected operations can enter the active set.
-    uv = shutil.which("uv")
-    api_project = Path(__file__).resolve().parents[2]
-    if uv and os.getenv("DS_MCP_DEPLOY_MODE") == "http":
+    command = [sys.executable, *sys.orig_argv[1:]]
+    if os.getenv("DS_MCP_DEPLOY_MODE") == "http":
         command = [
-            uv, "run", "--project", str(api_project), "uvicorn", "app.mcp.http_server:app",
+            sys.executable, "-m", "uvicorn", "app.mcp.http_server:app",
             "--host", os.getenv("DS_MCP_HTTP_HOST", "0.0.0.0"),
             "--port", os.getenv("DS_MCP_HTTP_PORT", "8790"),
         ]
-        os.execvpe(uv, command, os.environ.copy())
-    os.execvpe(sys.executable, [sys.executable, *sys.argv], os.environ.copy())
+    try:
+        os.execvpe(sys.executable, command, os.environ.copy())
+    except OSError:
+        controller.restart_failed()
 
 
 class ApiKeyAndMetricsMiddleware(BaseHTTPMiddleware):
@@ -168,6 +168,8 @@ class ApiKeyAndMetricsMiddleware(BaseHTTPMiddleware):
 def build_app() -> Any:
     path = os.getenv("DS_MCP_HTTP_PATH", "/mcp").strip() or "/mcp"
     controller = RuntimeController()
+    controller.loaded_tools = {tool.name for tool in server._tool_manager.list_tools()}
+    controller.loaded_commit = LOADED_COMMIT
     if not controller.config.api_key:
         raise RuntimeError("必须配置 DS_MCP_HTTP_API_KEY 或 DS_MCP_RUNTIME_CONFIG_FILE.apiKey。")
 
@@ -221,7 +223,7 @@ def build_app() -> Any:
         if status["status"] == "deferred":
             return JSONResponse({"accepted": True, "updated": False, "reason": "deferred",
                                  "githubUpdate": status}, status_code=202)
-        if status.get("status") == "check_failed":
+        if status.get("status") in {"check_failed", "restart_failed"}:
             return JSONResponse({"accepted": False, "githubUpdate": status}, status_code=503)
         response = JSONResponse({"accepted": True, "updated": changed, "githubUpdate": status}, status_code=202)
         if controller.claim_restart():

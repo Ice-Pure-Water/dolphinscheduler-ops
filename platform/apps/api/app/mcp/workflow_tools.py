@@ -13,13 +13,15 @@ from typing import Any, Callable
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import StrictBool
+from pydantic import StrictBool, StrictInt
 
 from app.database import ensure_schema, SessionLocal, engine
 from app.ds.client import DSClientError, DolphinSchedulerClient
 from app.ds.deployment import Deployment, pages
 from app.ds.jobs import request_digest
+from app.ds.resource_refs import parse_references
 from app.mcp import graph_tools as graph
+from app.mcp.schedule_history import ScheduleHistory
 from app.mcp.search_cursor import SearchCursors, scan_pages
 from app.mcp.workflow_definition import inspect_definition, portable, snapshot, unpack
 
@@ -68,12 +70,115 @@ class _Snapshots:
 
 
 def _fingerprints(data, node):
-    root, _, _, _ = inspect_definition(data, node)
+    root, raw_tasks, _, _ = inspect_definition(data, node)
     tasks, edges = graph._structure(graph._definition(data, node), node)
-    def hashed(row):
-        return {k: request_digest(v) for k, v in row.items()}
-    return (hashed({k: root[k] for k in graph._META if k in root}),
-            {k: hashed(v) for k, v in tasks.items()}, {k: hashed(v) for k, v in edges.items()})
+    raw_edges = {(str(row['preTaskCode']), str(row['postTaskCode'])): row
+                 for row in data.get('processTaskRelationList', data.get('relations'))}
+    # Account for extensions without publishing DS-controlled keys. Ignore generated revision metadata.
+    generated = {'id', 'code', 'projectCode', 'version', 'createTime', 'updateTime', 'userId', 'operator', 'operateTime'}
+    containers = {'taskDefinitionList', 'tasks', 'processTaskRelationList', 'relations'}
+    edge_refs = {'preTaskCode', 'postTaskCode', 'preTaskVersion', 'postTaskVersion',
+                 'processDefinitionCode', 'processDefinitionVersion'}
+
+    def hashed(row, raw, ignore):
+        result = {k: request_digest(v) for k, v in row.items()}
+        extra = raw.keys() - row.keys() - generated - ignore
+        if extra:
+            result['otherFields'] = request_digest({k: raw[k] for k in extra})
+        return result
+
+    meta = hashed({k: root[k] for k in graph._META if k in root}, root, containers if root is data else set())
+    if 'processDefinition' in data:
+        extra = data.keys() - containers - {'processDefinition'}
+        if extra:
+            meta['otherSections'] = request_digest({k: data[k] for k in extra})
+    return (meta, {k: hashed(v, raw_tasks[k], set()) for k, v in tasks.items()},
+            {k: hashed(v, raw_edges[k], edge_refs) for k, v in edges.items()})
+
+
+def _bindings(data: dict, node: graph.Node) -> dict:
+    root, _, tasks, _ = graph._definition(data, node)
+    environments, resources = {}, {}
+    for code, task in tasks.items():
+        try:
+            env = task['environmentCode']
+            if str(env) != '-1':
+                graph._code(env)
+            if not isinstance(task.get('workerGroup'), str) or not task['workerGroup'].strip():
+                raise ValueError
+            environments[code] = request_digest([root.get('tenantId'), task['workerGroup'], str(env)])
+        except (ValueError, KeyError):
+            environments[code] = None
+        try:
+            refs = parse_references(task)
+            params = unpack(task['taskParams'])
+            if (refs.id_only or (task['taskType'] == 'SPARK' and not params.get('mainJar'))
+                    or (task['taskType'] == 'SHELL' and 'resourceList' not in params and 'resourceList' not in task)):
+                raise ValueError
+            # Preserve roles, path/ID pairing and position even for the same set of resources.
+            resources[code] = request_digest([{k: row[k] for k in ('resourceIds', 'resourceList', 'mainJar')
+                                               if k in row} for row in (task, params)])
+        except ValueError:
+            resources[code] = None
+
+    def summary(values: dict) -> dict:
+        missing = sorted(k for k, v in values.items() if v is None)
+        return dict(available=not missing, digest=None if missing else request_digest(values),
+                    unverifiedTasks=missing, taskDigests=values)
+
+    return dict(environment=summary(environments), resources=summary(resources))
+
+
+def _paths(diff: dict) -> list[str]:
+    paths = ['metadata.' + field for field in diff['metadata']]
+    for section in ('tasks', 'relations'):
+        def prefix(key):
+            label = key if isinstance(key, str) else f"{key['preTaskCode']}.{key['postTaskCode']}"
+            return f'{section}.{label}.'
+        for change in ('added', 'removed'):
+            paths.extend(prefix(key) + change for key in diff[section][change])
+        for row in diff[section]['changed']:
+            paths.extend(prefix(row['key']) + field for field in row['fields'])
+    return sorted(paths)
+
+
+def _expected(paths: list[str]) -> set[str]:
+    # Never echo arbitrary user-supplied field names or paths in missing expectations.
+    if len(paths) > 4000 or len(set(paths)) != len(paths):
+        raise ValueError
+    for path in paths:
+        parts = path.split('.')
+        if len(parts) == 2 and parts[0] == 'metadata' and parts[1] in graph._META:
+            continue
+        if len(parts) == 3 and parts[0] == 'tasks' and parts[2] in (*graph._TASK, 'added', 'removed'):
+            graph._code(parts[1])
+            continue
+        if (len(parts) == 4 and parts[0] == 'relations'
+                and parts[3] in ('name', 'conditionType', 'conditionParams', 'added', 'removed')):
+            graph._code(parts[1], zero=True)
+            graph._code(parts[2])
+            continue
+        raise ValueError
+    return set(paths)
+
+
+def _compare(before: dict, fields: tuple, after: dict, current: tuple) -> dict:
+    old, tasks, edges = fields
+    new, now_tasks, now_edges = current
+    return dict(beforeVersion=before['version'], afterVersion=after['version'],
+                beforeState=before['releaseState'], afterState=after['releaseState'],
+                definitionChanged=before['definitionDigest'] != after['definitionDigest'],
+                afterDigest=after['definitionDigest'],
+                metadata=sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k)),
+                tasks=graph._diff(tasks, now_tasks), relations=graph._diff(edges, now_edges))
+
+
+def _check_evidence(before: dict, after: dict, expected: str | None) -> dict:
+    target = before['digest'] if expected is None else expected
+    known = before['available'] and after['available']
+    return dict(before=before, after=after, expectedDigest=target,
+                changed=before['digest'] != after['digest'] if known else None,
+                matched=target == after['digest'] if known else None)
 
 
 def _scope(ds):
@@ -88,7 +193,10 @@ def _node(project, code):
 
 
 async def _read(ds, node):
-    return graph._data(await ds.get_workflow_definition(*node))
+    payload = graph._object(await ds.get_workflow_definition(*node))
+    if payload.get('success') is False:
+        raise ValueError
+    return graph._data(payload)
 
 
 def _support(data, node):
@@ -222,6 +330,14 @@ async def _import(ds, project, name, data, confirm, expected, key):
 def register(server: MCPServer, client: Callable[[], DolphinSchedulerClient], audit: Callable[[str, str], None]) -> None:
     cache = _Snapshots()
     cursors = SearchCursors()
+    history = ScheduleHistory()
+
+    async def capture(ds, node, payload, source):
+        current = snapshot(payload, node)
+        root = graph._definition(payload, node)[0]
+        current['bindings'] = _bindings(payload, node)
+        current['schedule'] = await history.observe(ds, _scope(ds), node, root, source)
+        return current
 
     async def run(name, execute):
         tool = 'dolphinscheduler_' + name
@@ -232,7 +348,7 @@ def register(server: MCPServer, client: Callable[[], DolphinSchedulerClient], au
             if name == 'import_workflow_definition':
                 raise ToolError('导入未核实。请检查同名对象、字段支持、预览摘要和创建回执，禁止盲目重发。') from None
             raise ToolError('无法核实工作流身份、定义结构、快照范围或分页，未返回原始内容。') from None
-        if result.get('valid') is False:
+        if result.get('valid') is False or result.get('verified') is False:
             audit(tool, 'invalid')
         elif result.get('preview'):
             audit(tool, 'preview')
@@ -247,8 +363,8 @@ def register(server: MCPServer, client: Callable[[], DolphinSchedulerClient], au
         async def execute():
             ds, node = client(), _node(project_code, definition_code)
             data = await _read(ds, node)
-            return cache.access(_scope(ds), node, snapshot(data, node), previous_snapshot_id,
-                                _fingerprints(data, node))
+            current = await capture(ds, node, data, 'snapshot')
+            return cache.access(_scope(ds), node, current, previous_snapshot_id, _fingerprints(data, node))
         return await run('snapshot_workflow', execute)
 
     @server.tool(annotations=_READ)
@@ -259,25 +375,83 @@ def register(server: MCPServer, client: Callable[[], DolphinSchedulerClient], au
         """对照同一账号、项目和工作流的部署前快照，回读当前版本并列出变化字段，不返回原文或参数。"""
         async def execute():
             ds, node = client(), _node(project_code, definition_code)
-            before, (old, tasks, edges) = cache.baseline(_scope(ds), node, snapshot_id)
+            before, fields = cache.baseline(_scope(ds), node, snapshot_id)
             if expected_digest is not None and not re.fullmatch('[a-f0-9]{64}', expected_digest):
                 raise ValueError
             payload = await _read(ds, node)
-            after = snapshot(payload, node)
-            new, now_tasks, now_edges = _fingerprints(payload, node)
+            after = await capture(ds, node, payload, 'diff')
             matches = []
             if expected_version is not None:
                 matches.append(after['version'] == graph._version(expected_version))
             if expected_digest is not None:
                 matches.append(after['definitionDigest'] == expected_digest)
-            return dict(**graph._node(node), beforeVersion=before['version'], afterVersion=after['version'],
-                        beforeState=before['releaseState'], afterState=after['releaseState'],
-                        definitionChanged=before['definitionDigest'] != after['definitionDigest'],
-                        afterDigest=after['definitionDigest'], expectationMatched=all(matches) if matches else None,
-                        metadata=sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k)),
-                        tasks=graph._diff(tasks, now_tasks), relations=graph._diff(edges, now_edges),
-                        scope='只比较同一工作流的定义、任务及关系。调度、资源文件内容和业务产出需另行核验。')
+            return dict(**graph._node(node), **_compare(before, fields, after, _fingerprints(payload, node)),
+                        expectationMatched=all(matches) if matches else None, schedule=after['schedule'],
+                        scope='预期只核对定义版本与摘要。调度为本次观测，资源文件内容和业务产出需另行核验。')
         return await run('get_deployment_diff', execute)
+
+    @server.tool(annotations=_READ)
+    async def dolphinscheduler_get_schedule_history(
+        project_code: str, definition_code: str, limit: StrictInt = 10, refresh: StrictBool = True,
+    ) -> dict[str, Any]:
+        """查询本进程同连接、账号和工作流的调度观测，非 DS 完整历史。默认采集当前配置，可仅查缓存，最多 32 条。"""
+        async def execute():
+            if not 1 <= limit <= 32:
+                raise ValueError
+            ds, node = client(), _node(project_code, definition_code)
+            scope = _scope(ds)
+            current = None
+            if refresh:
+                try:
+                    data = await _read(ds, node)
+                    root = graph._object(data.get('processDefinition', data))
+                    if _node(root['projectCode'], root['code']) != node:
+                        raise ValueError
+                    current = await history.observe(ds, scope, node, root, 'query')
+                except (*_INVALID, DSClientError, TimeoutError):
+                    current = dict(available=False, digest=None, reason='workflow_unverified')
+            return dict(**history.query(scope, node, limit), current=current)
+        return await run('get_schedule_history', execute)
+
+    @server.tool(annotations=_READ)
+    async def dolphinscheduler_verify_deployment_result(
+        project_code: str, definition_code: str, snapshot_id: str, expected_version: StrictInt,
+        expected_changes: list[str] | None = None, expected_digest: str | None = None,
+        expected_schedule_digest: str | None = None, expected_environment_digest: str | None = None,
+        expected_resource_digest: str | None = None,
+    ) -> dict[str, Any]:
+        """对照部署前快照核对版本、字段集合及调度和绑定摘要。expected_changes 如 metadata.timeout、tasks.31.taskParams、relations.0.31.added，默认无变化。调度、环境、资源默认保持原摘要。缺失证据时无法通过，不核实文件内容或业务产出。"""
+        async def execute():
+            ds, node = client(), _node(project_code, definition_code)
+            before, fields = cache.baseline(_scope(ds), node, snapshot_id)
+            expected = _expected(expected_changes or [])
+            version = graph._version(expected_version)
+            targets = dict(schedule=expected_schedule_digest, environment=expected_environment_digest,
+                           resources=expected_resource_digest)
+            for digest in (expected_digest, *targets.values()):
+                if digest is not None and not re.fullmatch('[a-f0-9]{64}', digest):
+                    raise ValueError
+            payload = await _read(ds, node)
+            after = await capture(ds, node, payload, 'verify')
+            diff = _compare(before, fields, after, _fingerprints(payload, node))
+            actual = set(_paths(diff))
+            evidence = {key: _check_evidence(before['bindings'][key], after['bindings'][key], targets[key])
+                        for key in ('environment', 'resources')}
+            evidence['schedule'] = _check_evidence(before['schedule'], after['schedule'], targets['schedule'])
+            checks = dict(version=version == after['version'], changes=actual == expected,
+                          **{key: item['matched'] for key, item in evidence.items()})
+            if expected_digest is not None:
+                checks['definitionDigest'] = expected_digest == after['definitionDigest']
+            failed = [key for key, value in checks.items() if value is False]
+            unknown = [key for key, value in checks.items() if value is None]
+            return dict(**graph._node(node), **diff, beforeDigest=before['definitionDigest'],
+                        expectedVersion=version, expectedDigest=expected_digest, expectedChanges=sorted(expected),
+                        actualChanges=sorted(actual), unexpectedChanges=sorted(actual - expected),
+                        missingChanges=sorted(expected - actual), checks=checks, evidence=evidence,
+                        failedChecks=failed, unverifiedChecks=unknown, complete=not unknown,
+                        verified=False if failed else None if unknown else True,
+                        scope='只核对支持的字段路径和静态绑定。未提供完整摘要时不验证字段目标值。未检查运行环境可用性、资源文件内容或业务结果。')
+        return await run('verify_deployment_result', execute)
 
     @server.tool(annotations=_READ)
     async def dolphinscheduler_export_workflow_definition(project_code: str, definition_code: str) -> dict[str, Any]:

@@ -6,7 +6,6 @@ import re
 from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError
-from app.ds.client import DSClientError
 
 _DATES = {
     'hour': {'currentHour', 'last1Hour', 'last2Hours', 'last3Hours', 'last24Hours'},
@@ -85,46 +84,10 @@ def dependency_refs(value: Any):
 
 
 async def verify_dependents(client, project: str, owner: str, bindings: list[dict]) -> bool:
-    """Verify direct and transitive targets within explicitly requested projects only."""
-    targets = [pair for params in bindings for pair in dependency_refs(params.get('dependence'))]
-    projects = {project} | {target[0] for target, _ in targets}
-    visited: dict[tuple[str, str], set[str]] = {}
-    visiting = set()
+    from app.ds.dependencies import verify_tasks
 
-    async def visit(node: tuple[str, str], code: str) -> None:
-        _require(node not in visiting and node != (project, owner), 'DEPENDENT 引用存在闭环')
-        _require(node[0] in projects, 'DEPENDENT 间接引用超出指定项目范围')
-        if node not in visited:
-            _require(len(visited) + len(visiting) < 20, 'DEPENDENT 依赖图超过 20 个工作流，未完整验证')
-            visiting.add(node)
-            doc = (await client.get_workflow_definition(*node))['data']
-            root = doc['processDefinition']
-            _require((_code(root['projectCode']), _code(root['code'])) == node and root['releaseState'] == 'ONLINE',
-                     'DEPENDENT 目标工作流身份不符或未上线')
-            tasks = doc['taskDefinitionList']
-            _require(isinstance(tasks, list) and 1 <= len(tasks) <= 1000, 'DEPENDENT 目标任务列表不完整')
-            ids = set()
-            for task in tasks:
-                tid = _code(task['code'])
-                _require(tid not in ids and str(task.get('projectCode', node[0])) == node[0]
-                         and isinstance(task['taskType'], str) and task['taskType'].strip(), 'DEPENDENT 目标任务身份不明确')
-                ids.add(tid)
-                if task['taskType'] == 'DEPENDENT':
-                    for child, key in dependency_refs(_object(task['taskParams'])['dependence']):
-                        await visit(child, key)
-                elif task['taskType'] == 'SUB_PROCESS':
-                    params = _object(task['taskParams'])
-                    _require(str(params.get('projectCode', node[0])) == node[0], 'DEPENDENT 子流程项目不匹配')
-                    await visit((node[0], _code(params['processDefinitionCode'])), '0')
-            visiting.remove(node)
-            visited[node] = ids
-        _require(code == '0' or code in visited[node], 'DEPENDENT 目标任务不属于指定工作流')
-
-    try:
-        for node, code in targets:
-            await visit(node, code)
-    except (DSClientError, KeyError, TypeError, AttributeError, ValueError):
-        raise ToolError('DEPENDENT 目标依赖无法核实') from None
+    tasks = [dict(taskType='DEPENDENT', taskParams=params) for params in bindings]
+    await verify_tasks(client, (project, owner), tasks)
     return True
 
 

@@ -313,6 +313,37 @@ class DolphinSchedulerClient:
         return await self._get_read_operation("queryResourceList", "/resources/list", "/resources/list",
                                               {"type": resource_type, "fullName": full_name})
 
+    async def download_archive_resource(self, full_name: str, size: int) -> bytes:
+        """Local archive only, after an exact tenant/path lookup. Do not expose as an MCP tool."""
+        if type(size) is not int or not 0 < size <= 16 * 1024 * 1024:
+            raise DSClientError('invalid_size', '资源长度未核实或超过单文件限制')
+        doc = await self._get_openapi()
+        path = '/resources/download'
+        op = doc['paths'].get(path, {}).get('get', {})
+        params = op.get('parameters', [])
+        if (doc['info'].get('version') != '3.2.0' or op.get('operationId') != 'downloadResource'
+                or not any(p.get('name') == 'fullName' and p.get('in') == 'query' for p in params)
+                or any(p.get('required') and p.get('name') != 'fullName' for p in params)):
+            raise DSClientError('contract_mismatch', '下载契约不符')
+        self._claim_request()
+        content = bytearray()
+        async with outbound(self, transport=self._transport, follow_redirects=False, timeout=30,
+                            headers={'token': self._token, 'accept-encoding': 'identity'}) as client:
+            async with client.stream('GET', self.base_url + path, params={'fullName': full_name}) as response:
+                headers = response.headers
+                if (response.status_code != 200 or headers.get('content-disposition', '').split(';')[0].strip().lower() != 'attachment'
+                        or headers.get('content-encoding', 'identity').lower() != 'identity'
+                        or 'content-range' in headers or headers.get('content-length', str(size)) != str(size)
+                        or headers.get('content-type', '').lower().startswith(('text/', 'application/json'))):
+                    raise DSClientError('invalid_response', '下载回执无法核实')
+                async for chunk in response.aiter_bytes():
+                    if len(content) + len(chunk) > size:
+                        raise DSClientError('invalid_size', '下载内容超过声明大小')
+                    content.extend(chunk)
+        if len(content) != size:
+            raise DSClientError('invalid_size', '下载内容不完整')
+        return bytes(content)
+
     async def view_resource(self, full_name: str, tenant_code: str, skip_line_num: int, limit: int) -> dict:
         return await self._get_read_operation("viewResource", "/resources/view", "/resources/view",
                                               {"fullName": full_name, "tenantCode": tenant_code,

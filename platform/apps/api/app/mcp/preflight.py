@@ -9,7 +9,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from app.ds.client import DSClientError
 from app.ds.definition_diff import validate_definition_structure
-from app.ds.deployment import Step, _verify_children, definition_fields
+from app.ds.deployment import Step, definition_fields
+from app.ds.dependencies import verify_tasks
 from app.ds.pagination import metadata
 from app.ds.policy import PolicySettings
 from app.ds.resource_refs import ResourceBinding, numeric_code, parse_references
@@ -172,12 +173,9 @@ async def preflight(client, project: str, name: str, steps: list[dict[str, Any]]
         directory = await catalog(fetch, 'id')
         return all(code in directory and directory[code].type.upper() == kind.upper() for code, kind in sources)
 
-    async def child(code):
-        params = [s.task_params for s in parsed if s.task_type == 'SUB_PROCESS'
-                  and str(s.task_params['processDefinitionCode']) == code]
-        targets = await _verify_children(client, project, '', params, check_graph=True)
-        # Readiness also requires unpinned targets to be online.
-        return targets[code]['releaseState'] == 'ONLINE'
+    async def dependencies():
+        await verify_tasks(client, (project, ''), tasks)
+        return True
 
     async def resource(path, evidence):
         matches = [b for b in bindings if b.path == path]
@@ -213,18 +211,14 @@ async def preflight(client, project: str, name: str, steps: list[dict[str, Any]]
         await verify('queues', queue_check)
     if sources:
         await verify('dataSources', databases)
-    dependents = [step.task_params for step in parsed if step.task_type == 'DEPENDENT']
-    if dependents:
-        from app.ds.plugin_contracts import verify_dependents
-
-        async def dependent_bindings():
-            await verify_dependents(client, project, '', dependents)
-            return True
-
-        await verify('dependents', dependent_bindings)
+    labels = ['dependents'] if any(step.task_type == 'DEPENDENT' for step in parsed) else []
     for code in sorted({key for key, _ in children}):
         versions = sorted(str(pin or 'current') for key, pin in children if key == code)
-        await verify(f'subProcess:{code}@{",".join(versions)}', lambda: child(code))
+        labels.append(f'subProcess:{code}@{",".join(versions)}')
+    if labels:
+        await verify(labels[0], dependencies)
+        for label in labels[1:]:
+            add(label, checks[-1]['status'], checks[-1]['detail'])
     for i, path in enumerate(sorted(paths)):
         evidence = {}
         await verify(f'resource:{i+1}', lambda: resource(path, evidence))
