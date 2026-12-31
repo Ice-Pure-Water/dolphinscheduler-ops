@@ -1,6 +1,8 @@
 import asyncio
 import json
 from copy import deepcopy
+from hashlib import sha256
+from typing import Any
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
@@ -23,6 +25,7 @@ class FakeDS:
         self.instances = {}
         self.task_detail_50043 = False
         self.start_fields = []
+        self.submitted_sql = []
 
     async def check_deployment_contract(self, operation, fields):
         assert operation in {"updateTaskDefinition_1", "genTaskCodeList", "createProcessDefinition", "updateProcessDefinition",
@@ -84,6 +87,12 @@ class FakeDS:
 
     async def deploy_operation(self, operation, project, target, fields):
         self.calls.append(operation)
+        rows = json.loads(fields.get('taskDefinitionJson', '[]'))
+        if 'taskDefinitionJsonObj' in fields:
+            rows.append(json.loads(fields['taskDefinitionJsonObj']))
+        for row in rows:
+            if row.get('taskType') == 'SQL':
+                self.submitted_sql.append(json.loads(row['taskParams']))
         if operation == "genTaskCodeList":
             reserved = set()
             for doc in self.docs.values():
@@ -119,7 +128,8 @@ class FakeDS:
         if operation == "updateTaskDefinition_1":
             assert target.isdecimal() and set(fields) == {"taskDefinitionJsonObj"}
             task = json.loads(fields["taskDefinitionJsonObj"])
-            assert task["version"] == 1 and task["taskType"] in {"SUB_PROCESS", "SHELL", "SPARK", "SWITCH", "DEPENDENT"}
+            assert task["version"] == 1 and task["taskType"] in {
+                "SUB_PROCESS", "SHELL", "SPARK", "SWITCH", "DEPENDENT", "SQL"}
             task["version"] += 1
             task["resourceIds"] = self.updated_resources
             task["taskParams"] = json.loads(task["taskParams"])
@@ -1153,3 +1163,124 @@ def test_delete_checks_all_visible_projects(ds, issue):
         call('delete_workflow_offline', definition_code='44')
     assert not ds.calls
     assert scans == (2 if issue == 'drift' else 1)
+
+
+SQL_ARRAY_FIELDS = ('localParams', 'resourceList', 'preStatements', 'postStatements')
+
+
+def sql_step(**params: Any) -> dict[str, Any]:
+    values = {'sql': ' SELECT "不公开" ', 'type': 'STARROCKS', 'datasource': 34, 'sqlType': '1'}
+    return dict(id='sql', name='query', task_type='SQL', dependencies=[], task_params={**values, **params})
+
+
+def test_sql_create_save_and_summary(ds: FakeDS) -> None:
+    step = sql_step(localParams=None, resourceList=None)
+    assert call('create_workflow_offline', steps=[step]).verified
+    expected = {**step['task_params'], **{key: [] for key in SQL_ARRAY_FIELDS}}
+    assert ds.submitted_sql == [expected]
+    assert call('save_workflow_offline', definition_code='44', steps=[step]).verified
+    task = ds.docs['44']['taskDefinitionList'][0]
+    for as_text in (True, False):
+        task['taskParams'] = json.dumps(expected) if as_text else expected
+        result = asyncio.run(server.dolphinscheduler_get_workflow_summary('12', '44'))
+        row = result.model_dump()['tasks'][0]
+        assert row['missingSqlArrays'] == []
+        values = [expected['sql'], '1', '34', 'STARROCKS']
+        assert row['sqlInputSha256'] == sha256(json.dumps(values, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+        assert '不公开' not in result.model_dump_json()
+        assert 'taskParams' not in row and 'configSha256' in row
+    task['taskParams'] = dict(expected, localParams=None)
+    del task['taskParams']['postStatements']
+    summary = asyncio.run(server.dolphinscheduler_get_workflow_summary('12', '44'))
+    assert summary.tasks[0].missingSqlArrays == ['localParams', 'postStatements']
+    assert summary.tasks[0].sqlInputSha256 == row['sqlInputSha256']
+    with pytest.raises(ToolError, match='回读不一致'):
+        call('save_workflow_offline', definition_code='44', steps=[step])
+    assert ds.calls == ['genTaskCodeList', 'createProcessDefinition']
+    wire = asyncio.run(server.server.call_tool('dolphinscheduler_get_workflow_summary', {
+        'project_code': '12', 'definition_code': '44'}))
+    payload = json.loads(wire.content[0].text)
+    assert '不公开' not in str(payload)
+    assert payload['tasks'][0]['missingSqlArrays'] == ['localParams', 'postStatements']
+    assert payload['tasks'][0]['sqlInputSha256'] == row['sqlInputSha256']
+
+
+@pytest.mark.parametrize('bad', [*({field: {}} for field in SQL_ARRAY_FIELDS),
+                                 {'localParams': [None]}, {'resourceList': [False]},
+                                 {'preStatements': [1]}, {'postStatements': [None]}])
+def test_invalid_sql_arrays_never_reach_ds(ds: FakeDS, bad: dict[str, Any]) -> None:
+    with pytest.raises(ToolError):
+        call('create_workflow_offline', steps=[sql_step(**bad)])
+    assert not ds.calls
+
+
+def test_sql_update_preserves_existing_arrays_and_repairs_absent_values(ds: FakeDS) -> None:
+    step = sql_step(localParams=[{'prop': 'x', 'value': 'private_marker', 'direct': 'IN', 'type': 'VARCHAR'}],
+                    preStatements=['SET x = 1'], postStatements=['SET x = 2'], resourceList=[{'id': 3}])
+    call('create_workflow_offline', steps=[step])
+    assert ds.submitted_sql[0] == step['task_params']
+    task = ds.docs['44']['taskDefinitionList'][0]
+    del task['taskParams']['postStatements']
+    task['resourceIds'] = ds.updated_resources = '3'
+    summary = asyncio.run(server.dolphinscheduler_get_workflow_summary('12', '44'))
+    assert 'private_marker' not in summary.model_dump_json()
+    assert 'SET x' not in summary.model_dump_json()
+    patch = {key: [] for key in SQL_ARRAY_FIELDS}
+    result = call('update_workflow_offline', definition_code='44', workflow_version='1',
+                  task_updates=[dict(task_code='101', task_type='SQL', patch=patch)])
+    assert result.verified and result.version == '2' and result.updatedTaskCodes == ['101']
+    assert ds.calls[-1] == 'updateTaskDefinition_1'
+    assert ds.submitted_sql[-1] == {**step['task_params'], 'postStatements': []}
+
+
+def test_sql_batch_update_normalizes_legacy_tasks_after_patch_merge(ds: FakeDS) -> None:
+    two_node_workflow(ds)
+    doc = ds.docs['44']
+    doc['processDefinition']['releaseState'] = 'OFFLINE'
+    for task in doc['taskDefinitionList']:
+        task['taskParams'] = sql_step()['task_params']
+    result = call('update_workflow_offline', definition_code='44', workflow_version='1', task_updates=[
+        dict(task_code='100', task_type='SQL', patch={'sql': 'SELECT 2'}),
+        dict(task_code='101', task_type='SQL', patch={'sql': sql_step()['task_params']['sql']}),
+    ])
+    assert result.verified and result.updatedTaskCodes == ['100', '101']
+    assert ds.calls == ['updateProcessDefinition']
+    assert len(ds.submitted_sql) == 2
+    assert all(params[key] == [] for params in ds.submitted_sql for key in SQL_ARRAY_FIELDS)
+    assert ds.submitted_sql[0]['sql'] == 'SELECT 2'
+
+
+@pytest.mark.parametrize('operation', ['createProcessDefinition', 'updateTaskDefinition_1'])
+def test_sql_readback_cannot_invent_missing_defaults(ds: FakeDS, operation: str) -> None:
+    submit = ds.deploy_operation
+
+    async def drop_field(op: str, project: str, target: str, fields: dict[str, Any]) -> dict[str, Any]:
+        result = await submit(op, project, target, fields)
+        if op == operation:
+            del ds.docs['44']['taskDefinitionList'][0]['taskParams']['localParams']
+        return result
+
+    ds.deploy_operation = drop_field
+    if operation == 'createProcessDefinition':
+        with pytest.raises(ToolError, match='回读不一致'):
+            call('create_workflow_offline', steps=[sql_step()])
+    else:
+        call('create_workflow_offline', steps=[sql_step()])
+        with pytest.raises(ToolError, match='回读不一致'):
+            call('update_workflow_offline', definition_code='44', workflow_version='1',
+                 task_updates=[dict(task_code='101', task_type='SQL', patch={'sql': 'SELECT 2'})])
+
+
+def test_sql_invalid_patch_or_legacy_array_cannot_be_silently_erased(ds: FakeDS) -> None:
+    call('create_workflow_offline', steps=[sql_step()])
+    ds.calls.clear()
+    for patch in [{'localParams': False}, {'preStatements': ''}, {'resourceList': [None]}]:
+        with pytest.raises(ToolError):
+            call('update_workflow_offline', definition_code='44', workflow_version='1',
+                 task_updates=[dict(task_code='101', task_type='SQL', patch=patch)])
+    task = ds.docs['44']['taskDefinitionList'][0]
+    task['taskParams']['postStatements'] = 'invalid'
+    with pytest.raises(ToolError, match='postStatements'):
+        call('update_workflow_offline', definition_code='44', workflow_version='1',
+             task_updates=[dict(task_code='101', task_type='SQL', patch={'postStatements': []})])
+    assert not ds.calls

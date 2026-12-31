@@ -30,6 +30,8 @@ class TaskSummary(BaseModel):
     version: int | str | None = None
     taskType: str | None = None
     shellSha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    missingSqlArrays: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
+    sqlInputSha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
     switchTargets: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
     configSha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
