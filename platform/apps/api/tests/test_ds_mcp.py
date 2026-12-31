@@ -12,6 +12,8 @@ from app.mcp import server as mcp_module
 def test_mcp_registers_named_reads_and_ds_acl_governed_write_tools():
     names = {tool.name for tool in asyncio.run(mcp_module.server.list_tools())}
     write_tools = {
+        "dolphinscheduler_batch_upload_resources",
+        "dolphinscheduler_sync_resource_directory",
         "dolphinscheduler_create_project",
         "dolphinscheduler_create_workflow_offline",
         "dolphinscheduler_save_workflow_offline",
@@ -26,6 +28,13 @@ def test_mcp_registers_named_reads_and_ds_acl_governed_write_tools():
         "dolphinscheduler_delete_resource",
     }
     read_tools = {
+        "dolphinscheduler_get_mcp_version",
+        "dolphinscheduler_preflight_workflow",
+        "dolphinscheduler_batch_workflow_status",
+        "dolphinscheduler_analyze_task_failure",
+        "dolphinscheduler_check_schedule_conflicts",
+        "dolphinscheduler_get_workflow_impact",
+        "dolphinscheduler_compare_workflow_versions",
         "dolphinscheduler_discover_capabilities",
         "dolphinscheduler_list_projects",
         "dolphinscheduler_list_data_sources",

@@ -86,6 +86,12 @@ class DolphinSchedulerClient:
         self._request_times: deque[float] = deque()
         self._budget_lock = threading.Lock()
 
+    def remaining_requests(self) -> int:
+        """Snapshot only. The rolling cap remains enforced on each operation."""
+        with self._budget_lock:
+            cutoff = time.monotonic() - 60
+            return 60 - sum(stamp > cutoff for stamp in self._request_times)
+
     def _claim_request(self) -> None:
         """Apply a per-client cap of 60 outbound calls per rolling minute."""
         now = time.monotonic()
@@ -170,6 +176,12 @@ class DolphinSchedulerClient:
         return await self._get_read_operation(
             "queryDataSourceListPaging", "/datasources", "/datasources", query,
         )
+
+    async def list_tenants(self) -> dict:
+        return await self._get_read_operation("queryTenantlist", "/tenants/list", "/tenants/list", {})
+
+    async def list_worker_groups(self) -> dict:
+        return await self._get_read_operation("queryAllWorkerGroups", "/worker-groups/all", "/worker-groups/all", {})
 
     async def list_projects(self, page_no: int, page_size: int) -> dict:
         # DS 3.2.0 的 OpenAPI 将 GET /projects 标记为 operationId
@@ -507,6 +519,8 @@ _DEPLOYMENT_OPERATIONS = {
 }
 
 _READ_ONLY_OPERATIONS = {
+    ("GET", "/tenants/list", "queryTenantlist"),
+    ("GET", "/worker-groups/all", "queryAllWorkerGroups"),
     ("GET", "/datasources", "queryDataSourceListPaging"),
     ("GET", "/projects", "queryProjectListPaging_1"),
     ("GET", "/projects/{projectCode}/process-definition", "queryProcessDefinitionListPaging"),
