@@ -324,6 +324,23 @@ class DolphinSchedulerClient:
             "processDefineCode": definition_code, "pageNo": page_no, "pageSize": page_size,
         })
 
+    async def list_workflow_instances_in_range(self, project_code: str, definition_code: str,
+                                               page_no: int, page_size: int,
+                                               start_date: str, end_date: str) -> dict:
+        """DS 3.2 filters start_time inclusively. The caller checks the precise UTC interval."""
+        doc = await self._get_openapi()
+        template = "/projects/{projectCode}/process-instances"
+        operation = doc['paths'].get(template, {}).get('get', {})
+        declared = {p.get('name') for p in operation.get('parameters', [])
+                    if isinstance(p, dict) and p.get('in') == 'query'}
+        if doc['info'].get('version') != '3.2.0' or not {'startDate', 'endDate'} <= declared:
+            return await self.list_workflow_instances(project_code, definition_code, page_no, page_size)
+        return await self._get_read_operation('queryProcessInstanceList', template,
+            template.format(projectCode=quote(project_code, safe='')), {
+                'processDefineCode': definition_code, 'pageNo': page_no, 'pageSize': page_size,
+                'startDate': start_date, 'endDate': end_date,
+            })
+
     async def get_workflow_instance(self, project_code: str, definition_code: str, instance_id: str) -> dict:
         path = f"/projects/{quote(project_code, safe='')}/process-instances/{quote(instance_id, safe='')}"
         payload = await self._get_read_operation("queryProcessInstanceById", "/projects/{projectCode}/process-instances/{id}", path, {})

@@ -18,11 +18,12 @@ def ds(monkeypatch):
     client.discover_capabilities.return_value = {'version': '3.2.0'}
     client.list_projects.return_value = page({'code': 12, 'name': 'demo'})
     client.list_data_sources.return_value = page({'id': 4, 'name': 'warehouse', 'type': 'STARROCKS'})
-    client.list_resources.return_value = page({'fullName': '/demo/sql/example.sql'})
+    client.list_resources.return_value = page({'fullName': '/demo/sql/example.sql', 'tenantCode': 'demo', 'type': 'FILE', 'directory': False})
     client.list_tenants.return_value = {'data': [{'tenantCode': 'demo'}]}
     client.list_worker_groups.return_value = {'data': ['default']}
     client.get_workflow_definition.return_value = {'data': {'processDefinition': {
-        'id': 1, 'code': 42, 'projectCode': 12, 'releaseState': 'ONLINE', 'version': 2}}}
+        'id': 1, 'code': 42, 'projectCode': 12, 'releaseState': 'ONLINE', 'version': 2}, 'taskDefinitionList': []}}
+    client.list_workflow_versions.return_value = page({'code': 42, 'projectCode': 12, 'version': 2})
     client.list_workflow_instances.return_value = page(*[
         {'id': n, 'processDefinitionCode': 42, 'state': 'FAILURE', 'scheduleTime': '2026-01-01 02:00:00'}
         for n in (7, 8)])

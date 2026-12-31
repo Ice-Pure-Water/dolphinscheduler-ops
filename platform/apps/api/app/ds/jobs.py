@@ -11,7 +11,8 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import AgentJob, ChangeSet, ToolCall, now
+from app.ds.client import DSSettings
+from app.models import AgentJob, AuditEvent, ChangeSet, ToolCall, now
 
 
 class JobConflict(ValueError):
@@ -29,6 +30,36 @@ TRANSITIONS = {
 def request_digest(payload: Any) -> str:
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
     return sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def operation_scope(job_id: str, url: str, token: str) -> str:
+    # Bind only the new read APIs to the connection that created the job. Random
+    # per-job UUIDs prevent correlating credentials across stored markers.
+    return request_digest(['mcp-operation-v1', job_id, url.rstrip('/'), token])
+
+
+def _bind_operation(session: Session, job: AgentJob, request: Any) -> None:
+    settings = DSSettings.from_environment()
+    if not settings:
+        return
+    detail = {'scope': operation_scope(job.id, settings.api_url, settings.access_token)}
+    if isinstance(request, dict):
+        if job.kind == 'resource_write' and request.get('path') and request.get('tenant'):
+            detail['resource'] = request_digest([request['tenant'], request['path']])
+            if request.get('action') == 'resource.write':
+                detail['contentDigest'] = request.get('sha256')
+        if job.kind == 'resource_write' and request.get('action') == 'resource.mkdir':
+            fields = request['fields']
+            path = fields['currentDir'].rstrip('/') + '/' + fields['name']
+            detail['resource'] = request_digest([request['tenantCode'], path])
+            detail['directory'] = True
+        if job.kind == 'rollback_workflow_version':
+            detail['targetVersion'] = request.get('target_version')
+        if job.kind == 'set_schedule_state':
+            detail['scheduleState'] = 'ONLINE' if 'schedule' in request else 'OFFLINE'
+    # Reuse the job UUID as the event's primary key for a single exact lookup.
+    session.add(AuditEvent(id=job.id, object_type='agent_job', object_id=job.id,
+                           action='operation_scope_v1', detail=json.dumps(detail)))
 
 
 def create_job(
@@ -55,6 +86,8 @@ def create_job(
         idempotency_key=idempotency_key, revision=1,
     )
     session.add(job)
+    if provider_id == 'mcp':
+        _bind_operation(session, job, request)
     session.flush()
     return job, True
 

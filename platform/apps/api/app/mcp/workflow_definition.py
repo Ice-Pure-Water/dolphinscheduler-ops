@@ -96,7 +96,7 @@ def portable(data: dict, inspected: tuple, name: str) -> tuple[list[Step], str, 
     for code in order:
         row = tasks[code]
         params = unpack(row['taskParams'])
-        if row['taskType'] not in ('SHELL', 'SQL', 'SUB_PROCESS'):
+        if row['taskType'] not in ('SHELL', 'SQL', 'SUB_PROCESS', 'PYTHON', 'SPARK'):
             raise Unsupported
         shell = row['taskType'] == 'SHELL'
         steps.append(Step(id=code, dependencies=parents[code], name=row['name'], task_type=row['taskType'],

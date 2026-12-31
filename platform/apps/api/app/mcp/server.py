@@ -23,10 +23,12 @@ from pydantic import BaseModel, Field
 from app.ds.client import DSClientError, DSSettings, DolphinSchedulerClient
 from app.ds.definition_diff import preview_definition_change, validate_definition_structure
 from app.ds.deployment import Deployment, Schedule, Step, TaskParamsUpdate
+from app.ds.pagination import metadata as _page_metadata
 from app.ds.policy import PolicySettings
 from app.database import Base, SessionLocal, engine, ensure_schema
 from app.ds.jobs import JobConflict, create_change_set, create_job, record_tool_call, transition_job
 from app.models import AgentJob, AuditEvent
+from app.mcp import health_tools, calendar_tools, operation_tools, preflight_tools
 from app.mcp import workflow_tools, catalog_tools, instance_tools, resource_tools, graph_tools, monitoring, preflight, resource_sync, version_info
 
 
@@ -603,26 +605,6 @@ def _page_data(payload: Any, candidate_keys: tuple[str, ...], error_label: str) 
     if not isinstance(rows, list):
         raise ToolError(f"DS {error_label}响应结构无法识别。")
     return page, rows
-
-
-def _page_metadata(page: dict, page_no: int, page_size: int, row_count: int) -> tuple[int | None, bool, bool]:
-    raw_total = page.get("total", page.get("totalCount"))
-    total = raw_total if type(raw_total) is int and raw_total >= 0 else None
-    if row_count > page_size:
-        raise ToolError("DS 返回的记录数超过请求页大小。")
-    if total is None:
-        return None, False, True
-    if row_count > total:
-        raise ToolError("DS 分页响应记录数超过服务端 total，已拒绝返回。")
-    offset = (page_no - 1) * page_size
-    if row_count and offset + row_count > total:
-        raise ToolError("DS 分页偏移与 total 不一致。")
-    if (page.get("currentPage", page_no) != page_no or page.get("pageSize", page_size) != page_size
-            or page.get("start", offset) != offset):
-        raise ToolError("DS 分页位置与请求不符。")
-    has_more = offset + page_size < total
-    complete = not has_more and offset + row_count == total and (row_count > 0 or page_no == 1)
-    return total, complete, has_more
 
 
 def _catalog_code(value: Any, label: str) -> str:
@@ -1265,7 +1247,7 @@ async def _find_project_by_name(client: DolphinSchedulerClient, name: str) -> tu
     for page_no in range(1, 21):
         payload = await client.list_projects(page_no, 50)
         page = _project_page(payload, page_no, 50)
-        if page.total is None or (total is not None and page.total != total):
+        if not (page.complete or page.hasMore) or page.total is None or (total is not None and page.total != total):
             return matches, False
         total = page.total
         if len(page.items) != min(50, total - len(seen)):
@@ -2023,7 +2005,7 @@ def _parse_steps(steps: list[dict[str, Any]]) -> list[Step]:
     try:
         parsed = [Step.model_validate(item) for item in steps]
     except Exception as exc:
-        raise ToolError(f"steps 不符合支持的 SHELL/SQL/SUB_PROCESS/PYTHON/SPARK 步骤契约（{_validation_error_summary(exc)}）") from exc
+        raise ToolError(f"steps 不符合支持的 SHELL/SQL/SUB_PROCESS/PYTHON/SPARK/DEPENDENT/SWITCH 步骤契约（{_validation_error_summary(exc)}）") from exc
     if not parsed:
         raise ToolError("steps 不能为空")
     return parsed
@@ -2256,7 +2238,7 @@ async def dolphinscheduler_update_workflow_offline(
     workflow_version: str = "",
     paused_instance_id: str = "",
 ) -> WorkflowUpdateResponse:
-    """更新 OFFLINE 工作流中的已验证 SQL/SHELL/SUB_PROCESS/PYTHON taskParams 字段及 SPARK.mainArgs；SUB_PROCESS 可绑定同项目当前 ONLINE 且存在于完整版本历史中的版本。保留其他任务、DAG、全局参数及调度。"""
+    """按任务能力矩阵更新 OFFLINE 工作流，DEPENDENT 和 SWITCH 要求指定版本并单独更新。SUB_PROCESS 可绑定同项目当前 ONLINE 且存在于完整版本历史中的版本。保留其他任务、DAG、全局参数及调度。"""
     project_code = project_code.strip()
     definition_code = definition_code.strip()
     workflow_name = workflow_name.strip()
@@ -2550,8 +2532,13 @@ async def dolphinscheduler_check_schedule_conflicts(
                 history=[{k: v for k, v in item.items() if k != "items"} for item in history["workflows"]])
 
 
-for tools in (graph_tools, resource_sync, resource_tools, instance_tools, catalog_tools, workflow_tools):
+for tools in (graph_tools, resource_sync, resource_tools, instance_tools, catalog_tools, workflow_tools,
+              operation_tools, health_tools, calendar_tools):
     tools.register(server, lambda: _client(), lambda name, outcome: _record_tool_audit(name, outcome))
+
+
+preflight_tools.register(server, lambda: _client(), lambda name, outcome: _record_tool_audit(name, outcome),
+                         _data_source_page, _project_page)
 
 
 if __name__ == "__main__":

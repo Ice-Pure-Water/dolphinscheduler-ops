@@ -17,6 +17,15 @@ CLI 变更命令现在默认预览。旧自动化脚本需要核对输出中的 
 - [工作流快照、导入导出、搜索与血缘](docs/workflow-tools.md)
 - [触发追踪、时间线、关键路径与运行趋势](docs/instance-tools.md)
 
+## 部署与运行验收
+
+- [单项与批量预检、资源绑定核实](docs/preflight-tools.md)
+- [按幂等键查询和只读核对](docs/operation-tools.md)
+- [调度日历、疑似漏跑与补数日期覆盖](docs/calendar-tools.md)
+- [按时间查询实例、失败任务与健康报告](docs/health-tools.md)
+- [DEPENDENT、SWITCH 与 Spark 参数契约](docs/plugin-contracts.md)
+- [本地加密备份、映射和离线恢复](docs/archive.md)
+
 ## 目录与升级说明
 
 | 位置 | 用途 |
