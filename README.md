@@ -29,6 +29,7 @@ MCP 不绑定某一个 AI 客户端。默认由服务端注入 DS Access Token�
 - DS 3.2.0 OpenAPI 版本与 operationId 发现
 - 项目、工作流定义、实例、任务实例、调度和脱敏日志读取
 - 工作流变更预览与受策略约束的定义更新、发布、调度和实例生命周期操作
+- DS 3.2.0 SPARK 节点 `mainArgs` 更新；可将 `STARROCKS_PASSWORD` 安全绑定到任务 Shell 环境
 - 资源查询、受控资源写入与引用检查
 - 本机 stdio MCP 和受 API key 保护的 Streamable HTTP MCP
 - HTTP 健康检查、运行指标、runtime 配置热加载和受控源码修复上传

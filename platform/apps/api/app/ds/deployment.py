@@ -38,6 +38,7 @@ class TaskParamsUpdate(BaseModel):
     task_code: str = Field(pattern=r'^[1-9][0-9]*$')
     task_type: Literal['SHELL', 'SQL', 'SUB_PROCESS', 'SPARK', 'SWITCH']
     patch: dict[str, Any]
+    environment_secret: Literal['STARROCKS_PASSWORD'] | None = None
     recreate_task_code: bool = False
 
 
@@ -943,6 +944,7 @@ class Deployment:
             raise ToolError('当前 DAG 结构异常，拒绝更新')
         task_by_code = {str(task.get('code')): task for task in source_tasks}
         changed: dict[str, dict[str, Any]] = {}
+        environment_config_updates: dict[str, str] = {}
         patch_allowlists = {
             'SWITCH': {'remapTargets'},
             'SHELL': {'rawScript', 'localParams', 'resourceList'},
@@ -957,7 +959,12 @@ class Deployment:
             if target is None or str(target.get('taskType')) != update.task_type:
                 raise ToolError(f"任务 {update.task_code} 不存在或类型不匹配")
             allowed = patch_allowlists[update.task_type]
-            if not update.patch or not set(update.patch).issubset(allowed):
+            environment_secret = update.environment_secret
+            if environment_secret and update.task_type != 'SPARK':
+                raise ToolError('environment_secret 仅支持 SPARK 任务')
+            if environment_secret and update.recreate_task_code:
+                raise ToolError('environment_secret 不支持替换 task code')
+            if (not update.patch and not environment_secret) or not set(update.patch).issubset(allowed):
                 raise ToolError(f"{update.task_type} 参数 patch 为空或包含未允许字段")
             raw_params = target.get('taskParams', {})
             if isinstance(raw_params, str):
@@ -980,9 +987,21 @@ class Deployment:
                     raise ToolError("SWITCH 补丁未产生变化")
                 continue
             next_params = {**raw_params, **update.patch}
-            if next_params == raw_params and not update.recreate_task_code:
+            if next_params == raw_params and not environment_secret and not update.recreate_task_code:
                 raise ToolError('任务补丁未产生变化')
             validated = validate_task_params(update.task_type, next_params)
+            if environment_secret:
+                current_environment = target.get('environmentConfig') or ''
+                if not isinstance(current_environment, str):
+                    raise ToolError('SPARK environmentConfig 不是字符串')
+                marker = f'__DS_MCP_{environment_secret}_END__'
+                if marker in current_environment:
+                    raise ToolError('SPARK environment_secret 已配置，拒绝重复追加')
+                block = (f"IFS= read -r -d '' {environment_secret} <<'{marker}' || :\n"
+                         f"${{{environment_secret}}}\n{marker}\n"
+                         f"{environment_secret}=${{{environment_secret}%$'\\n'}}")
+                separator = '\n' if current_environment else ''
+                environment_config_updates[update.task_code] = current_environment.rstrip('\n') + separator + block
             if update.task_type == 'SUB_PROCESS':
                 await self._check_subprocess_target(validated['processDefinitionCode'])
                 if 'processDefinitionVersion' in update.patch:
@@ -994,7 +1013,7 @@ class Deployment:
                      'taskParams', 'flag', 'isCache', 'taskPriority', 'workerGroup', 'environmentCode',
                      'failRetryTimes', 'failRetryInterval', 'timeoutFlag', 'timeoutNotifyStrategy', 'timeout',
                      'delayTime', 'resourceIds', 'taskGroupId', 'taskGroupPriority', 'cpuQuota', 'memoryMax',
-                     'taskExecuteType', 'dependence')
+                     'taskExecuteType', 'dependence', 'environmentConfig')
         if any(item.recreate_task_code for item in updates):
             if not all(item.recreate_task_code for item in updates):
                 raise ToolError('同一批次不能混用原地更新与新 task code 替换')
@@ -1009,6 +1028,8 @@ class Deployment:
                 if not single_task:
                     payload.pop('id', None)
                 payload['taskParams'] = changed[code]
+                if code in environment_config_updates:
+                    payload['environmentConfig'] = environment_config_updates[code]
             if not isinstance(payload.get('taskParams'), str):
                 payload['taskParams'] = json.dumps(payload['taskParams'], ensure_ascii=False)
             task_payloads.append(payload)
@@ -1114,6 +1135,8 @@ class Deployment:
                     and original.get('resourceIds') in (None, '') and task.get('resourceIds') in (None, '')
                     and not changed[code].get('resourceList')):
                 ignored.add('resourceIds')
+            if code in environment_config_updates:
+                ignored.add('environmentConfig')
             if any(task.get(k) != original.get(k) for k in task_keys if k not in ignored):
                 raise ToolError('任务执行配置回读不一致')
             if code not in changed and (task.get('version') != original.get('version')
@@ -1129,6 +1152,9 @@ class Deployment:
                 actual_params = json.loads(actual_params)
             if actual_params != params:
                 raise ToolError(f'任务 {task_code} 的参数回读不一致')
+            if (task_code in environment_config_updates
+                    and task.get('environmentConfig') != environment_config_updates[task_code]):
+                raise ToolError(f'任务 {task_code} 的 environmentConfig 回读不一致')
         if operation == 'updateTaskDefinition_1':
             updated = next(t for t in after_tasks if str(t['code']) == target)
             current = await self._get_task_detail(target)
@@ -1136,7 +1162,7 @@ class Deployment:
                            'workerGroup', 'environmentCode', 'failRetryTimes', 'failRetryInterval',
                            'timeoutFlag', 'timeoutNotifyStrategy', 'timeout', 'delayTime',
                            'isCache', 'flag', 'taskPriority', 'taskGroupId', 'taskGroupPriority',
-                           'cpuQuota', 'memoryMax', 'taskExecuteType')
+                           'cpuQuota', 'memoryMax', 'taskExecuteType', 'environmentConfig')
             diff_fields = [k for k in detail_keys if current.get(k) != updated.get(k)
                            and not (k == "timeoutNotifyStrategy" and updated.get("timeoutFlag") == "CLOSE"
                                     and current.get(k) is None)]
