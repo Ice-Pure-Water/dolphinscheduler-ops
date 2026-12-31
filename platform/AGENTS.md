@@ -1,25 +1,9 @@
-# Repository Guidelines
+# DolphinScheduler MCP 维护约定
 
-## Project Structure & Scope
+`apps/api/app/mcp/` 提供 stdio、Streamable HTTP 和具名工具，`apps/api/app/ds/` 封装 DS 操作。保留部署脚本、自动更新器和源码修复路径使用的 `platform/apps/api` 目录。
 
-This repository contains the modular data-development platform under active development. `specs/` holds the Chinese Spec Kit feature artifacts; `apps/web/` is the Vue workbench; `apps/api/` is the FastAPI service; `packages/contracts/` holds shared JSON contracts; `deployments/local/` contains local-only development setup. Root numbered Markdown files are research and architecture records. The `prototype/` directory is a static concept mockup, not the production frontend. Do not treat sibling projects or external systems as part of this repository.
+在仓库根目录运行 `uv run --locked --project platform/apps/api pytest platform/apps/api/tests -q` 和 `python3 tests/local_api_smoke.py`。使用本地模拟服务和隔离数据库。不要把生产环境接入测试，明确区分模拟结果和真实环境验收。
 
-## Build, Test, and Development
+文档使用简体中文，Python 使用四空格缩进、类型标注和 Pydantic。凭据不得进入仓库、提示词、日志和普通数据库字段。没有明确的操作及目标授权时，不得写入 DS、运行工作流或变更远端资源。
 
-Web: `pnpm dev:web`, `pnpm build:web`. API: `uv run --project apps/api uvicorn app.main:app --reload --port 8765`. Run commands from this repository root. Do not connect to production systems from local development.
-
-## Documentation Style
-
-Write project specifications and user-facing documentation in Simplified Chinese. Use descriptive Markdown headings, short direct paragraphs, and tables for comparable facts. Preserve exact names for commands, paths, APIs, database objects, and system identifiers. Label facts as verified, unverified, demo, or historical. Do not include passwords, tokens, private keys, or production data. Vue components use 2-space indentation, TypeScript strict mode, Composition API, and feature-oriented modules; Python uses 4 spaces, type hints, Pydantic schemas, and framework-neutral domain services.
-
-## Testing and Validation
-
-No production integration is configured yet. Verify code changes with the available build/type checks when requested; distinguish static checks and local simulation from real browser, database, or DS verification. Never point local demo configuration at production.
-
-## Commits and Pull Requests
-
-The available Git history reports one commit, `Initial commit`; it does not establish a commit-message convention. Use a short, imperative summary that identifies the change, for example `Document environment inventory`. Pull requests should explain the purpose and affected documents, link any relevant request, and note validation performed. Include screenshots only when a rendered visual change needs them.
-
-## Safety and Scope
-
-Use this repository's Spec Kit artifacts and relevant skills to prepare reviewable changes. Platform Agent CLI providers are configurable adapters; keep their credentials outside prompts, repository files, and ordinary database columns. Database access is read-only by default; do not run DS workflows, write remote resources, or change data without explicit authorization for the exact action and target. Never treat demo data as live system state.
+使用主题分支和 Pull Request，简述变更范围、兼容性及验证结果。

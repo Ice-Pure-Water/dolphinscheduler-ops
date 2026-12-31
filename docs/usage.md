@@ -72,11 +72,11 @@ HTTP MCP 的普通管理端点需 `x-api-key` 或 `Authorization: Bearer`；GitH
 - `/admin/source/repair`：受控源码修复上传，默认关闭
 - `/admin/github/push`：GitHub main push 更新触发器
 
-源码修复只推送 `repair/ds-mcp/*` 分支，必须修改允许目录并与基线 `test_ds_mcp.py` 一起通过回归测试（不能跳过）；补丁上限 1 MiB，不允许符号链接或 `..`。源码上传后由 supervisor/systemd 重启进程；runtime 配置支持热加载，`autoReload` 可关闭自动读取。`/healthz`、`/metrics`、`/mcp`、管理接口均需 API key；运行配置中的 `maxRequestBodySize` 在每个请求上生效。
+源码修复只推送 `repair/ds-mcp/*` 分支，必须修改允许目录并与基线 `test_ds_mcp.py` 一起通过回归测试（不能跳过）；补丁上限 1 MiB，不允许符号链接或 `..`。源码上传后由 supervisor/systemd 重启进程；runtime 配置支持热加载，`autoReload` 可关闭自动读取。`/healthz`、`/metrics`、`/mcp`、配置热加载与源码修复接口需要 API key，GitHub 推送通知使用独立签名；运行配置中的 `maxRequestBodySize` 在每个请求上生效。
 
 ## 实例、资源与业务验证
 
-项目、工作流及实例操作的授权由 DS Token 用户 ACL 决定；MCP 不叠加项目、工作流、动作 allowlist 或通用写入开关，仍执行 operation 契约、身份/状态、幂等、审计及写后回读校验。资源路径前缀白名单可选：配置后限制路径，留空时由 DS ACL 决定资源中心权限。启动/补数结果按 trigger 回读；不确定回执进入 `reconcile_required`。资源删除要求完整工作流引用扫描。只读实例诊断不修改 DS；业务验证器只调用服务端注册的 Python adapter，未注册时返回 `unverified`。审批和 reconcile 使用独立 operator key/allowlist，不能把该密钥放入浏览器或 Agent 配置。
+项目、工作流及实例操作的授权由 DS Token 用户 ACL 决定；MCP 不叠加项目、工作流、动作 allowlist 或通用写入开关，仍执行 operation 契约、身份/状态、幂等、审计及写后回读校验。资源路径前缀白名单可选：配置后限制路径，留空时由 DS ACL 决定资源中心权限。启动/补数结果按 trigger 回读；不确定回执进入 `reconcile_required`。资源删除要求完整工作流引用扫描。只读实例诊断不修改 DS；业务验证器只调用服务端注册的 Python adapter，未注册时返回 `unverified`。遇到 `reconcile_required` 时请人工核对 DS 上的目标和回执。
 
 ## Skill 只读预检
 
@@ -116,7 +116,7 @@ fake DS 回归不能替代真实验收。HTTP MCP key、DS Token、GitHub Token 
 
 - `SKILL.md`：Agent 操作流程和完成条件
 - `platform/README.md`：MCP 服务部署和源码修复
-- `platform/specs/003-agent-ds-orchestration/skill-integration.md`：客户端、传输、多账号和具名工具边界
+- `docs/skill-integration.md`：客户端、传输、多账号和具名工具边界
 - `references/execution-runbook.md`：部署、恢复和运行操作
 - `references/api-capability-map.md`：接口能力目录
 - `references/api-3.2.0-safety.md`：3.2.0 安全接口速查

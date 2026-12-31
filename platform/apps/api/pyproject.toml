@@ -1,12 +1,12 @@
 [project]
-name = "data-dev-governance-api"
+name = "dolphinscheduler-ops-mcp"
 version = "0.1.0"
-description = "Local API skeleton for the modular data development platform"
+description = "DolphinScheduler MCP tools for stdio and Streamable HTTP"
 requires-python = ">=3.12,<3.15"
 dependencies = [
-  "fastapi>=0.115,<1",
+  "starlette>=0.49,<2",
+  "pydantic>=2.12,<3",
   "sqlalchemy>=2,<3",
-  "alembic>=1.14,<2",
   "uvicorn[standard]>=0.34,<1",
   "httpx>=0.28,<1",
   "mcp>=2,<3",

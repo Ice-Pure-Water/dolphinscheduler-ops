@@ -1,4 +1,6 @@
-# DolphinScheduler MCP 平台能力层
+# DolphinScheduler MCP 服务部署
+
+以下命令从仓库根目录运行。依赖 Python 3.12–3.14 和 uv。
 
 本目录提供面向 Agent 的 DolphinScheduler 具名 MCP 工具。它不绑定 Codex，也不复制 DS 原生的工作流、DAG、调度、实例和日志页面。
 
@@ -91,7 +93,7 @@ DS_MCP_SOURCE_REPAIR_ENABLED=true
 
 ## DS 写入边界
 
-项目、工作流和动作不经过 MCP 自定义 allowlist 或全局写开关；DS Access Token 用户 ACL 是这些操作的授权边界。MCP 继续校验目标 DS API operation 与版本契约、输入结构、项目/工作流/实例身份、版本和状态基线、幂等键、并发变化、审计及写后回读。具名写调用即确认当前请求。历史待审批作业不会自动执行；独立审批 API 保留给其他流程，仍使用独立 `DS_APPROVAL_API_KEY`/`DS_APPROVER_IDS`。
+项目、工作流和动作不经过 MCP 自定义 allowlist 或全局写开关；DS Access Token 用户 ACL 是这些操作的授权边界。MCP 继续校验目标 DS API operation 与版本契约、输入结构、项目/工作流/实例身份、版本和状态基线、幂等键、并发变化、审计及写后回读。具名写调用即确认当前请求。历史待审批作业不会自动执行。
 
 资源写入可额外受 `DS_ALLOWED_RESOURCE_PREFIXES` 路径前缀限制；配置非空时必须命中任一前缀，留空时由 DS Token 用户 ACL 决定资源中心可操作范围。删除还要求 `DS_RESOURCE_DELETE_GLOBAL_SCAN_CONFIRMED=true` 并完成可见项目的工作流引用全量扫描。失败或回读不确定时停止后续动作并将派发结果置为 `reconcile_required`。未注册业务验证器时结果为 `unverified`。
 
@@ -106,7 +108,7 @@ DS_MCP_SOURCE_REPAIR_ENABLED=true
 ## 本地验证
 
 ```bash
-uv run --project apps/api pytest apps/api/tests -q
+uv run --locked --project platform/apps/api pytest platform/apps/api/tests -q
 DS_MCP_HTTP_API_KEY=test DS_API_URL=http://127.0.0.1:1/ds DS_ACCESS_TOKEN=test \
-  uv run --project apps/api uvicorn app.mcp.http_server:app --host 127.0.0.1 --port 8790
+  uv run --locked --project platform/apps/api uvicorn app.mcp.http_server:app --host 127.0.0.1 --port 8790
 ```

@@ -9,6 +9,17 @@
 
 MCP 不绑定某一个 AI 客户端。默认由服务端注入 DS Access Token。受信任的上游也可按请求同时提供 `x-ds-api-url` 和 `x-ds-access-token`，跨机传输应使用 HTTPS。
 
+## 目录与升级说明
+
+| 位置 | 用途 |
+| --- | --- |
+| [SKILL.md](SKILL.md)、`agents/` 和 `references/` | Skill 入口、客户端描述、DS 操作手册和 API 契约 |
+| `scripts/` 与 `tests/` | 本机 CLI、凭据注入、Skill 安装、MCP 部署更新及本地模拟回归 |
+| [platform/apps/api/](platform/apps/api/) | MCP 的 stdio 与 HTTP 服务、DS 客户端、审计存储和测试 |
+| [docs/](docs/) | 使用指南、工具示例和维护流程 |
+
+本仓库仅发布 DolphinScheduler MCP 和 Skill。升级后继续使用现有 MCP 启动命令和 `PLATFORM_DATABASE_URL`。默认审计库仍为 `platform/apps/api/data/platform-local.db`。新建库只初始化作业、变更集、工具调用和审计表，已有库中的历史表和数据不会被删除。旧 Web 工作台、独立 REST 管理服务及其审批接口已移除。仍依赖这些入口的部署请先保留旧版本并完成迁移。
+
 ## 能力边界
 
 [上线预检、版本比较、跨工作流依赖、批量监控与资源同步示例](docs/mcp-operations.md)
@@ -118,14 +129,14 @@ python3 scripts/install_skill.py --target ~/.codex/skills/dolphinscheduler-ops -
 
 - 版本历史、任务类型观察、资源只读、按 ID 查询实例和实例诊断都是具名能力；没有显式注册业务 validator 时结果必须为 `unverified`。
 - 实例启动、补数、处置、历史版本切换、克隆和资源写入按 DS Token 用户 ACL 授权，仍须核对 DS 3.2.0 operation、幂等与写后回读。资源路径前缀白名单可选：非空时限制路径，留空时由 DS ACL 决定资源中心权限。资源删除还要求 `DS_RESOURCE_DELETE_GLOBAL_SCAN_CONFIRMED=true`，并完整读取 DS Token 可见的全部项目引用；无法确认全局读取范围时保持 false。
-- 新的具名 MCP 写调用即确认，项目/工作流授权由 DS 账号权限决定。历史待审批作业保留原状态。其他流程使用的审批 API 采用独立 `DS_APPROVAL_API_KEY` 和 `DS_APPROVER_IDS`；过期作业恢复只转入 `reconcile_required`，不重放 DS 写请求。
+- 新的具名 MCP 写调用即确认，项目/工作流授权由 DS 账号权限决定。历史待审批作业保留原状态。回执不明时先核对 DS 实际状态，禁止重放写请求。
 
 ## 文档
 
 - [Skill 使用与接入](SKILL.md)
 - [本机 CLI 使用说明](references/ds-ops-cli.md)
-- [客户端和 MCP 接入约定](platform/specs/003-agent-ds-orchestration/skill-integration.md)
-- [平台部署与 HTTP MCP](platform/README.md)
+- [客户端和 MCP 接入约定](docs/skill-integration.md)
+- [MCP 部署与运维](platform/README.md)
 - [使用指南](docs/usage.md)
 - [运维执行手册](references/execution-runbook.md)
 - [API 能力目录](references/api-capability-map.md)
@@ -135,7 +146,7 @@ python3 scripts/install_skill.py --target ~/.codex/skills/dolphinscheduler-ops -
 ## 开发验证
 
 ```bash
-uv run --project platform/apps/api pytest platform/apps/api/tests -q
+uv run --locked --project platform/apps/api pytest platform/apps/api/tests -q
 python3 tests/local_api_smoke.py
 ```
 

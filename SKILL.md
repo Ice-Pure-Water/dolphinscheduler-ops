@@ -39,7 +39,7 @@ python3 scripts/run_with_keychain_token.py check-workflow \
 MCP 不绑定 Codex。Codex、Pi、Claude Code、Cursor、Data Loop 和其他兼容 MCP 的客户端都可以使用：
 
 - **stdio**：MCP 与客户端在同一台机器，由启动器注入 `DS_API_URL` 和 `DS_ACCESS_TOKEN`。
-- **Streamable HTTP**：客户端访问 `/mcp` 并携带 HTTP API key；DS Token 仍只在 MCP 服务端。
+- **Streamable HTTP**：客户端访问 `/mcp` 并携带 HTTP API key；默认由服务端提供 DS Token，受信任的客户端也可以通过 HTTPS 成对传入 DS 地址与 Token。
 
 不同 DS 账号运行不同 MCP 实例；各客户端如何绑定 MCP 服务、管理 Profile 和注入请求头由客户端自行实现。MCP 不扩大 DS ACL，不跨账号读取对象，也不把 GitHub 权限转换为 DS 权限。
 
@@ -55,7 +55,7 @@ MCP 不绑定 Codex。Codex、Pi、Claude Code、Cursor、Data Loop 和其他兼
 - 显式注册的业务验证器；未注册时返回 `unverified`，不执行任意 SQL
 - 受策略限制的项目创建、离线工作流创建/克隆、任务参数更新、发布、历史版本切换、实例生命周期、资源文本写入和无引用删除
 
-AgentJob 过期恢复只转入 `reconcile_required`，不会重放未知 DS 写请求。审批由独立 operator API key 与 allowlist 保护，禁止自批；人工 reconcile 需要操作者和 DS 核对证据。
+作业进入 `reconcile_required` 后，须先从 DS 回读状态、核对执行证据，禁止直接重放写请求。
 
 不使用任意 REST passthrough，不根据 HTTP GET 机械判断安全，不把工作流预览描述成已执行。
 
@@ -90,7 +90,7 @@ HTTP MCP 的 `/admin/source/repair` 默认关闭。开启后：
 
 源码修复不改变 DS Token、DS 地址、DS ACL 或 DS 写策略。GitHub Token 只负责源码仓库，不能用于 DS 操作。
 
-## 分支参考
+## 参考资料
 
 按需要加载，不要把所有参考文件一次性读入：
 
@@ -99,7 +99,8 @@ HTTP MCP 的 `/admin/source/repair` 默认关闭。开启后：
 - 选择 DS 接口或 operationId：读取 `references/api-capability-map.md` 和 `references/api-3.2.0-safety.md`。
 - 涉及 SQL 全局参数、日期或假成功：读取 `references/sql-global-parameters.md`。
 - 涉及实例、日志、通知或重试：读取 `references/recent-operations.md`。
-- 需要客户端接入或 HTTP MCP：读取 `platform/specs/003-agent-ds-orchestration/skill-integration.md`。
+- 需要上线预检、影响分析、批量监控、版本对比或目录同步时，读取 `docs/mcp-operations.md`。
+- 需要客户端接入或 HTTP MCP：读取 `docs/skill-integration.md`。
 
 ## 结束条件
 

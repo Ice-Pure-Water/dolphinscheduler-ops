@@ -1,4 +1,4 @@
-"""Durable, idempotent Agent job and approval state transitions."""
+"""Durable, idempotent DolphinScheduler MCP job transitions."""
 
 from __future__ import annotations
 
@@ -11,18 +11,16 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import AgentJob, Approval, ChangeSet, ToolCall, now
+from app.models import AgentJob, ChangeSet, ToolCall, now
 
 
 class JobConflict(ValueError):
     pass
 
 
-TERMINAL = {"succeeded", "failed", "cancelled"}
 TRANSITIONS = {
     "queued": {"planning", "cancelled", "failed"},
-    "planning": {"approval_required", "executing", "succeeded", "failed", "cancelled"},
-    "approval_required": {"planning", "executing", "failed", "cancelled"},
+    "planning": {"executing", "succeeded", "failed", "cancelled"},
     "executing": {"succeeded", "failed", "reconcile_required", "cancelled"},
     "reconcile_required": {"planning", "succeeded", "failed"},
 }
@@ -94,76 +92,6 @@ def create_change_set(
     session.add(change)
     session.flush()
     return change
-
-
-def request_approval(session: Session, job: AgentJob, change: ChangeSet, requested_by: str | None = None) -> Approval:
-    if change.job_id != job.id or change.status != "preview" or not change.task_types_verified or change.structural_issues:
-        raise JobConflict("未通过预检的变更集不能申请审批")
-    approval = Approval(
-        id=str(uuid4()), job_id=job.id, change_set_id=change.id, change_digest=change.proposed_digest,
-        status="pending", requested_by=requested_by, expires_at=now() + timedelta(hours=24),
-    )
-    session.add(approval)
-    change.status = "approval_pending"
-    if job.status == "planning":
-        transition_job(session, job, status="approval_required", stage="awaiting_approval", expected_revision=job.revision)
-    session.flush()
-    return approval
-
-
-def decide_approval(session: Session, approval: Approval, *, decision: str, decided_by: str, note: str = "") -> Approval:
-    if decision not in {"approved", "rejected"}:
-        raise JobConflict("审批结果必须是 approved 或 rejected")
-    if approval.status != "pending":
-        raise JobConflict("该审批已处理")
-    expires = approval.expires_at
-    if expires.tzinfo is None:
-        expires = expires.replace(tzinfo=now().tzinfo)
-    if expires <= now():
-        approval.status = "expired"
-        job = session.get(AgentJob, approval.job_id)
-        if job is not None and job.status == "approval_required":
-            transition_job(session, job, status="failed", stage="approval_expired", expected_revision=job.revision)
-        session.flush()
-        raise JobConflict("审批已过期")
-    change = session.get(ChangeSet, approval.change_set_id)
-    if change is None or change.proposed_digest != approval.change_digest:
-        approval.status = "stale"
-        job = session.get(AgentJob, approval.job_id)
-        if job is not None and job.status == "approval_required":
-            transition_job(session, job, status="failed", stage="approval_stale", expected_revision=job.revision)
-        session.flush()
-        raise JobConflict("审批对应的变更摘要已失效")
-    approval.status = decision
-    approval.decided_by = decided_by
-    approval.decision_note = note[:1000]
-    approval.decided_at = now()
-    change.status = decision
-    job = session.get(AgentJob, approval.job_id)
-    if job is not None and decision == "rejected" and job.status == "approval_required":
-        transition_job(session, job, status="failed", stage="approval_rejected", expected_revision=job.revision)
-    session.flush()
-    return approval
-
-
-def approved_for_change(session: Session, approval_id: str, change: ChangeSet) -> Approval | None:
-    approval = session.get(Approval, approval_id)
-    if not approval or approval.status != "approved" or approval.change_set_id != change.id:
-        return None
-    if approval.change_digest != change.proposed_digest:
-        return None
-    expires = approval.expires_at
-    if expires.tzinfo is None:
-        expires = expires.replace(tzinfo=now().tzinfo)
-    return approval if expires > now() else None
-
-
-def request_cancel(job: AgentJob) -> None:
-    if job.status in TERMINAL:
-        raise JobConflict("终态作业不能取消")
-    job.cancel_requested = True
-    job.revision += 1
-    job.updated_at = now()
 
 
 def record_tool_call(
