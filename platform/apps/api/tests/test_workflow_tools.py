@@ -102,7 +102,7 @@ def fixture(monkeypatch):
 def test_annotations(fixture):
     _, _, server = fixture
     tools_list = asyncio.run(server.list_tools())
-    assert len(tools_list) == 8
+    assert len(tools_list) == 9
     for tool in tools_list:
         if tool.name.endswith('import_workflow_definition'):
             assert tool.annotations.destructive_hint
@@ -287,3 +287,47 @@ def test_subprocess_reference(fixture):
     result = call('get_workflow_lineage', **NODE)
     assert result['workflowImpact']['upstream'][0]['definitionCode'] == '42'
     assert not ds.writes
+
+
+def test_deployment_diff_returns_names_only(fixture):
+    ds, call, _ = fixture
+    args = dict(**NODE, snapshot_id=call('snapshot_workflow', **NODE)['snapshotId'])
+    before = call('get_deployment_diff', **args)
+    assert not before['definitionChanged'] and before['expectationMatched'] is None
+    ds.defs['41']['processDefinition'].update(version=3, releaseState='OFFLINE')
+    ds.defs['41']['taskDefinitionList'][1]['taskParams']['rawScript'] = 'changed private command'
+    result = call('get_deployment_diff', **args, expected_version=3, expected_digest=before['afterDigest'])
+    assert result['expectationMatched'] is False and result['metadata'] == ['releaseState']
+    assert result['tasks']['changed'] == [{'key': '31', 'fields': ['taskParams']}]
+    assert 'changed private command' not in str(result) and not ds.writes
+    ds._token = 'other'
+    with pytest.raises(ToolError):
+        call('get_deployment_diff', **args)
+
+
+@pytest.mark.parametrize('mode', ['success', 'drift', 'overlap', 'scope', 'expired'])
+def test_catalog_checkpoint(fixture, mode, monkeypatch):
+    ds, call, _ = fixture
+    async def listed(project, number, size):
+        assert size == 50
+        start = (number - 1) * size
+        ids = list(range(start + 1, min(start + 50, 51) + 1))
+        if number == 2 and mode == 'overlap':
+            ids[0] = 1
+        return {'data': dict(total=52 if number == 2 and mode == 'drift' else 51,
+                             start=start, totalList=[dict(projectCode=12, code=i, version=1,
+                             releaseState='ONLINE', name='demo') for i in ids])}
+    ds.list_workflow_definitions = listed
+    args = dict(project_codes=['12'], max_pages=1)
+    result = call('search_workflows', **args)
+    assert not result['complete'] and len(result['items']) == 50
+    args['cursor'] = result['nextCursor']
+    if mode == 'scope':
+        ds._token = 'other'
+    if mode == 'expired':
+        monkeypatch.setattr('app.mcp.search_cursor.monotonic', lambda: float('inf'))
+    if mode == 'success':
+        last = call('search_workflows', **args)
+        assert last['complete'] and last['nextCursor'] is None and last['items'][0]['definitionCode'] == '51'
+    with pytest.raises(ToolError):
+        call('search_workflows', **args)

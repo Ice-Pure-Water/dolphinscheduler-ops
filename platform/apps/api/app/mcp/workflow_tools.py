@@ -20,6 +20,7 @@ from app.ds.client import DSClientError, DolphinSchedulerClient
 from app.ds.deployment import Deployment, pages
 from app.ds.jobs import request_digest
 from app.mcp import graph_tools as graph
+from app.mcp.search_cursor import SearchCursors, scan_pages
 from app.mcp.workflow_definition import inspect_definition, portable, snapshot, unpack
 
 _PREVIEW_KEY = token_bytes(32)
@@ -33,14 +34,21 @@ class _Snapshots:
         self.entries = OrderedDict()
         self.lock = Lock()
 
-    def access(self, scope, node, current, previous):
+    def baseline(self, scope, node, identity):
+        with self.lock:
+            expires, owner, target, old, fields = self.entries[identity]
+            if expires <= time.monotonic() or owner != scope or target != node:
+                raise ValueError
+            return old, fields
+
+    def access(self, scope, node, current, previous, fields):
         with self.lock:
             now = time.monotonic()
             while self.entries and next(iter(self.entries.values()))[0] <= now:
                 self.entries.popitem(last=False)
             result = dict(snapshot=current, capturedAt=datetime.now(UTC).isoformat(), ttlSeconds=3600)
             if previous:
-                _, owner, target, old = self.entries[previous]
+                _, owner, target, old, _ = self.entries[previous]
                 if owner != scope or target != node:
                     raise ValueError
 
@@ -53,10 +61,19 @@ class _Snapshots:
                     metadataChanged=old['metadataDigest'] != current['metadataDigest'],
                     **{k: graph._diff(indexed(old, k), indexed(current, k)) for k in ('tasks', 'relations')})
             identity = token_hex(16)
-            self.entries[identity] = (now + 3600, scope, node, current)
+            self.entries[identity] = (now + 3600, scope, node, current, fields)
             if len(self.entries) > 64:
                 self.entries.popitem(last=False)
             return dict(result, snapshotId=identity)
+
+
+def _fingerprints(data, node):
+    root, _, _, _ = inspect_definition(data, node)
+    tasks, edges = graph._structure(graph._definition(data, node), node)
+    def hashed(row):
+        return {k: request_digest(v) for k, v in row.items()}
+    return (hashed({k: root[k] for k in graph._META if k in root}),
+            {k: hashed(v) for k, v in tasks.items()}, {k: hashed(v) for k, v in edges.items()})
 
 
 def _scope(ds):
@@ -204,6 +221,7 @@ async def _import(ds, project, name, data, confirm, expected, key):
 
 def register(server: MCPServer, client: Callable[[], DolphinSchedulerClient], audit: Callable[[str, str], None]) -> None:
     cache = _Snapshots()
+    cursors = SearchCursors()
 
     async def run(name, execute):
         tool = 'dolphinscheduler_' + name
@@ -228,9 +246,38 @@ def register(server: MCPServer, client: Callable[[], DolphinSchedulerClient], au
         """保存当前定义的脱敏结构与摘要，可与同账号同对象的缓存快照比较。进程内保留一小时，最多 64 份。"""
         async def execute():
             ds, node = client(), _node(project_code, definition_code)
-            current = snapshot(await _read(ds, node), node)
-            return cache.access(_scope(ds), node, current, previous_snapshot_id)
+            data = await _read(ds, node)
+            return cache.access(_scope(ds), node, snapshot(data, node), previous_snapshot_id,
+                                _fingerprints(data, node))
         return await run('snapshot_workflow', execute)
+
+    @server.tool(annotations=_READ)
+    async def dolphinscheduler_get_deployment_diff(
+        project_code: str, definition_code: str, snapshot_id: str, expected_version: int | None = None,
+        expected_digest: str | None = None,
+    ) -> dict[str, Any]:
+        """对照同一账号、项目和工作流的部署前快照，回读当前版本并列出变化字段，不返回原文或参数。"""
+        async def execute():
+            ds, node = client(), _node(project_code, definition_code)
+            before, (old, tasks, edges) = cache.baseline(_scope(ds), node, snapshot_id)
+            if expected_digest is not None and not re.fullmatch('[a-f0-9]{64}', expected_digest):
+                raise ValueError
+            payload = await _read(ds, node)
+            after = snapshot(payload, node)
+            new, now_tasks, now_edges = _fingerprints(payload, node)
+            matches = []
+            if expected_version is not None:
+                matches.append(after['version'] == graph._version(expected_version))
+            if expected_digest is not None:
+                matches.append(after['definitionDigest'] == expected_digest)
+            return dict(**graph._node(node), beforeVersion=before['version'], afterVersion=after['version'],
+                        beforeState=before['releaseState'], afterState=after['releaseState'],
+                        definitionChanged=before['definitionDigest'] != after['definitionDigest'],
+                        afterDigest=after['definitionDigest'], expectationMatched=all(matches) if matches else None,
+                        metadata=sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k)),
+                        tasks=graph._diff(tasks, now_tasks), relations=graph._diff(edges, now_edges),
+                        scope='只比较同一工作流的定义、任务及关系。调度、资源文件内容和业务产出需另行核验。')
+        return await run('get_deployment_diff', execute)
 
     @server.tool(annotations=_READ)
     async def dolphinscheduler_export_workflow_definition(project_code: str, definition_code: str) -> dict[str, Any]:
@@ -269,19 +316,22 @@ def register(server: MCPServer, client: Callable[[], DolphinSchedulerClient], au
 
     @server.tool(annotations=_READ)
     async def dolphinscheduler_search_workflows(project_codes: list[str], query: str = '', release_state: str = '',
-                                               max_pages: int = 2) -> dict[str, Any]:
-        """按名称子串、精确编码或发布状态搜索指定的 1–5 个项目。返回编码及名称摘要，每项目最多 5 页。"""
+                                               max_pages: int = 2, cursor: str = '') -> dict[str, Any]:
+        """按名称子串、精确编码或发布状态搜索指定的 1–5 个项目。返回编码及名称摘要，每项目每次最多 5 页，单项目可用 nextCursor 续读。"""
         async def execute():
             ds = client()
             if not 1 <= len(project_codes) <= 5 or not 1 <= max_pages <= 5 or len(query) > 200:
                 raise ValueError
             if release_state:
                 _state(release_state)
-            items, partial = [], []
+            if cursor and len(project_codes) != 1:
+                raise ValueError
+            items, partial, next_cursor, invalid = [], [], None, False
             for project in dict.fromkeys(map(graph._code, project_codes)):
                 try:
-                    rows, complete = await _page(lambda n: ds.list_workflow_definitions(project, n, 50),
-                                                 max_pages, lambda row: graph._code(row['code']))
+                    scope = request_digest([_scope(ds), project, query, release_state])
+                    scan = cursors.resume(scope, cursor)
+                    rows, complete = await scan_pages(ds, project, max_pages, scan)
                     found = []
                     for row in rows:
                         node = _node(row.get('projectCode', project), row['code'])
@@ -295,9 +345,15 @@ def register(server: MCPServer, client: Callable[[], DolphinSchedulerClient], au
                     items.extend(found)
                     if not complete:
                         partial.append(project)
+                        if len(project_codes) == 1 and len(scan.seen) < 10000:
+                            next_cursor = cursors.save(scan)
                 except (*_INVALID, DSClientError):
+                    if cursor:
+                        raise ToolError('续查未核实，请丢弃前页并重查。') from None
+                    invalid = True
                     partial.append(project)
-            return dict(items=items, incompleteProjects=partial, complete=not partial)
+            return dict(items=items, incompleteProjects=partial, complete=not partial,
+                        nextCursor=next_cursor, restartRequired=invalid or bool(partial and not next_cursor))
         return await run('search_workflows', execute)
 
     @server.tool(annotations=_READ)

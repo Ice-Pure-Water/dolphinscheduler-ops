@@ -51,3 +51,11 @@
 | `dolphinscheduler_get_workflow_lineage` | `{"project_code":"12","definition_code":"41","additional_project_codes":["13"],"max_depth":5,"max_workflows":20}` | 复用 `get_workflow_impact` 的项目范围和限额，提供 SUB_PROCESS、DEPENDENT 静态引用、目标任务 DAG 与目标 SQL 表读写线索。 |
 
 血缘的 `sqlSignals` 只按简单 SQL 的 `FROM`、`JOIN`、`INSERT`、`UPDATE` 提取候选，表名与数据源编号组合后仅输出摘要。带引号、动态变量、注释和部分复杂语法会跳过，列入 `unparsedSqlTasks`。达到 500 个线索会截断。只看目标工作流 SQL，不解析脚本和运行时变量，不推断实际执行分支。静态线索可能漏报或误报，顶层 `complete=false`。`workflowImpact.complete` 单独表示工作流引用扫描在指定范围内是否完整。
+
+## 核对部署前后差异
+
+先调用 `dolphinscheduler_snapshot_workflow`。部署后将原 `snapshotId` 作为 `snapshot_id` 传入 `dolphinscheduler_get_deployment_diff`，使用相同的 `project_code` 和 `definition_code`。可传 `expected_version` 及 `expected_digest` 核对预期的当前版本与完整定义摘要。未给预期时 `expectationMatched` 为空。返回定义状态、任务和依赖边增删及变化字段名，不输出原文。`definitionChanged` 覆盖完整定义，时间等非比对字段变化也会影响完整摘要。缓存有效期、账号与对象隔离和快照工具一致。调度、资源实际内容和业务产出需另查。
+
+## 大目录续查
+
+单项目搜索结果含 `nextCursor` 时，原样保留项目、搜索词和状态，带 `cursor` 读取下一批。结果仅含当前批次。每个游标仅使用一次，进程内保存 10 分钟，最多 32 个待续查游标。累计最多扫描 10000 条。跨页重复、页码异常、条数变化、凭据变化、重启或 `restartRequired=true` 时丢弃已读结果并重新读取。单页 `complete` 不能独立证明此前所有页面已读。多项目搜索遇到未完成项时逐项目重查。DS 不提供跨页事务快照，写前仍要重新核实对象。

@@ -116,7 +116,7 @@ class FakeDS:
         if operation == "updateTaskDefinition_1":
             assert target.isdecimal() and set(fields) == {"taskDefinitionJsonObj"}
             task = json.loads(fields["taskDefinitionJsonObj"])
-            assert task["version"] == 1 and task["taskType"] in {"SUB_PROCESS", "SHELL", "SPARK", "SWITCH"}
+            assert task["version"] == 1 and task["taskType"] in {"SUB_PROCESS", "SHELL", "SPARK", "SWITCH", "DEPENDENT"}
             task["version"] += 1
             task["resourceIds"] = self.updated_resources
             task["taskParams"] = json.loads(task["taskParams"])
@@ -413,13 +413,13 @@ def test_spark_contract_rejects_invalid_required_parameter_types(ds):
         validate_task_params("SPARK", {"mainClass": "Main", "deployMode": "cluster", "mainArgs": 7})
 
 
-def test_spark_update_rejects_non_main_args_patch_before_write(ds):
+def test_spark_update_rejects_unreviewed_patch_before_write(ds):
     parent(ds)
     ds.docs["44"]["taskDefinitionList"][0].update(
         taskType="SPARK", taskParams={"mainClass": "Main", "deployMode": "cluster", "mainArgs": "old"})
     with pytest.raises(ToolError, match="包含未允许字段"):
         call("update_workflow_offline", definition_code="44", workflow_version="1",
-             task_updates=[dict(task_code="101", task_type="SPARK", patch={"driverMemory": "32G"})])
+             task_updates=[dict(task_code="101", task_type="SPARK", patch={"deployMode": "client"})])
     assert not ds.calls
 
 
@@ -1022,4 +1022,70 @@ def test_spark_contract_rejects_before_code_generation(ds, patch):
     with pytest.raises(ToolError, match='SPARK'):
         call('create_workflow_offline', steps=[dict(id='s', name='spark', dependencies=[],
                                                     task_type='SPARK', task_params=params)])
+    assert not ds.calls
+
+
+def test_dependent_create_and_edit_checks_target(ds):
+    ds.docs['22'] = {'processDefinition': {'projectCode': 12, 'code': 22, 'releaseState': 'ONLINE', 'name': 'other'},
+                     'taskDefinitionList': [{'code': 9, 'taskType': 'SQL'}]}
+    item = dict(projectCode=12, definitionCode=22, depTaskCode=9, cycle='day', dateValue='today')
+    params = dict(relation='AND', dependTaskList=[dict(relation='AND', dependItemList=[item])])
+    steps = [dict(id='d', task_type='DEPENDENT', name='dependency', dependencies=[], task_params={'dependence': params})]
+    assert call('create_workflow_offline', steps=steps).verified
+    stored = ds.docs['44']['taskDefinitionList'][0]['taskParams']
+    assert json.loads(stored['dependence'])['dependTaskList'] == params['dependTaskList']
+    item['dateValue'] = 'last1Days'
+    assert call('update_workflow_offline', definition_code='44', workflow_version='1',
+                task_updates=[dict(task_code='101', task_type='DEPENDENT', patch={'dependence': params})]).verified
+    assert ds.calls[-1] == 'updateTaskDefinition_1'
+
+
+def test_create_refuses_dependent_drift_before_dispatch(ds, monkeypatch):
+    async def read(project, code):
+        state = 'OFFLINE' if ds.calls else 'ONLINE'
+        return {'data': {'processDefinition': dict(projectCode=12, code=22, releaseState=state),
+                         'taskDefinitionList': [{'code': 9, 'taskType': 'SQL'}]}}
+    monkeypatch.setattr(ds, 'get_workflow_definition', read)
+    item = dict(projectCode=12, definitionCode=22, depTaskCode=9, cycle='day', dateValue='today')
+    params = dict(relation='AND', dependTaskList=[dict(relation='AND', dependItemList=[item])])
+    with pytest.raises(ToolError, match='未上线'):
+        call('create_workflow_offline', steps=[dict(id='d', name='d', dependencies=[], task_type='DEPENDENT',
+                                                   task_params={'dependence': params})])
+    assert ds.calls == ['genTaskCodeList']
+
+
+def test_switch_branch_edit_roundtrip(ds):
+    params = dict(nextNode='b', dependTaskList=[dict(condition='${a} == 1', nextNode='a')])
+    steps = [dict(id='s', name='switch', dependencies=[], task_type='SWITCH', task_params={'switchResult': params}),
+             dict(id='a', name='yes', dependencies=['s'], command='true'),
+             dict(id='b', name='no', dependencies=['s'], command='true')]
+    assert call('create_workflow_offline', steps=steps).verified
+    patch = dict(nextNode=[102], dependTaskList=[dict(condition='${a} == 2', nextNode=[103])])
+    assert call('update_workflow_offline', definition_code='44', workflow_version='1',
+                task_updates=[dict(task_code='101', task_type='SWITCH', patch={'switchResult': patch})]).verified
+    stored = ds.docs['44']['taskDefinitionList'][0]['taskParams']
+    assert json.loads(stored['switchResult']) == patch
+
+
+def test_spark_resource_patch_preserves_jar(ds):
+    parent(ds)
+    jar = {'resourceName': '/demo/test.jar'}
+    params = dict(mainClass='demo.Main', mainJar=jar, programType='JAVA', deployMode='cluster', mainArgs='')
+    ds.docs['44']['taskDefinitionList'][0].update(taskType='SPARK', taskParams=params)
+    patch = dict(driverCores=4, driverMemory='4G', numExecutors=5, executorCores=2, executorMemory='8g')
+    assert call('update_workflow_offline', definition_code='44', workflow_version='1',
+                task_updates=[dict(task_code='101', task_type='SPARK', patch=patch)]).verified
+    assert ds.docs['44']['taskDefinitionList'][0]['taskParams'] == {**params, **patch}
+
+
+def test_delete_rejects_dependent_reference(ds):
+    call('create_workflow_offline', steps=[dict(id='a', name='task', dependencies=[], command='true')])
+    ds.calls.clear()
+    item = dict(projectCode=12, definitionCode=44, depTaskCode=0, cycle='day', dateValue='today')
+    dependence = dict(relation='AND', dependTaskList=[dict(relation='OR', dependItemList=[item])])
+    ds.docs['22'] = {'processDefinition': {'projectCode': 12, 'code': 22, 'name': 'other'},
+                     'taskDefinitionList': [{'code': 9, 'taskType': 'DEPENDENT',
+                                             'taskParams': {'dependence': json.dumps(dependence)}}]}
+    with pytest.raises(ToolError, match='DEPENDENT 引用'):
+        call('delete_workflow_offline', definition_code='44', workflow_version='1')
     assert not ds.calls

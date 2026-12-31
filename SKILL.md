@@ -63,6 +63,13 @@ MCP 不绑定 Codex。Codex、Pi、Claude Code、Cursor、Data Loop 和其他兼
 
 工作流快照和导入规则见 `docs/workflow-tools.md`。运行监控和实例对比见 `docs/instance-tools.md`。资源目录与环境核验见 `docs/operations-upgrade.md`。
 
+## 验收与异常处理
+
+- 部署前用 `snapshot_workflow` 留存定义摘要，部署后用 `get_deployment_diff` 读取差异。批量预检与资源 ID 检查见 `docs/preflight-tools.md`。插件参数限制见 `docs/plugin-contracts.md`。
+- 写入结果不明时，带原幂等键查询 `get_operation_status` 和 `reconcile_operation`。历史记录无法定位、对象不可见均不得作为重发依据。详见 `docs/operation-tools.md`。
+- 查日期窗口、失败任务和项目健康时阅读 `docs/health-tools.md`。复核调度漏跑或补数日期时阅读 `docs/calendar-tools.md`。疑似漏跑不能直接触发重跑。业务结果由已授权的独立验收器核实。
+- 完整定义备份仅在受信任客户端执行，见 `docs/archive.md`。密钥不得进入对话、Git 或 MCP 请求。
+
 ## 写操作门禁
 
 CLI 写操作先预览，取得针对本次操作的明确授权后才可使用 `--apply true`。禁止给未确认的批处理脚本统一追加执行开关。

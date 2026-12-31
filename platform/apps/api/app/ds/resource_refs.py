@@ -8,10 +8,20 @@ from typing import Any
 
 
 @dataclass(frozen=True)
+class ResourceBinding:
+    path: str
+    resource_id: str | None = None
+    tenant_code: str | None = None
+    resource_type: str = 'FILE'
+
+
+@dataclass(frozen=True)
 class References:
     ids: frozenset[str]
     paths: frozenset[str]
     id_only: bool
+    # Keep each ID associated with its own path; separate sets lose swapped bindings.
+    bindings: frozenset[ResourceBinding] = frozenset()
 
 
 def numeric_code(value: Any) -> str:
@@ -34,6 +44,7 @@ def parse_references(task: dict[str, Any]) -> References:
     ids: set[str] = set()
     paths: set[str] = set()
     id_only = False
+    bindings: set[ResourceBinding] = set()
     for source in (task, params):
         raw_ids = source.get('resourceIds')
         if raw_ids not in (None, ''):
@@ -50,10 +61,16 @@ def parse_references(task: dict[str, Any]) -> References:
                 ref = {'fullName': ref}
             if not isinstance(ref, dict):
                 raise ValueError('资源引用格式不完整')
-            rid = ref.get('id')
-            if rid not in (None, ''):
-                ids.add(numeric_code(rid))
+            rid = numeric_code(ref['id']) if ref.get('id') not in (None, '') else None
+            if rid:
+                ids.add(rid)
+            tenant = ref.get('tenantCode')
+            kind = ref.get('type', 'FILE')
+            if (tenant is not None and not isinstance(tenant, str)) or not isinstance(kind, str):
+                raise ValueError('资源租户或类型格式不正确')
             candidates = [ref.get(k) for k in ('fullName', 'resourceName') if ref.get(k) not in (None, '')]
+            if len(candidates) == 2 and candidates[0] != candidates[1]:
+                raise ValueError('同一资源引用的完整路径不一致')
             if not candidates:
                 if rid in (None, ''):
                     raise ValueError('资源引用缺少路径和 ID')
@@ -64,4 +81,6 @@ def parse_references(task: dict[str, Any]) -> References:
                         or any(seg in ('', '.', '..') for seg in path.split('://')[-1].lstrip('/').split('/'))):
                     raise ValueError('资源引用缺少规范全路径')
                 paths.add(path)
-    return References(frozenset(ids), frozenset(paths), id_only or bool(ids and not paths))
+                bindings.add(ResourceBinding(path, rid, tenant, kind))
+    paired = {item.resource_id for item in bindings if item.resource_id}
+    return References(frozenset(ids), frozenset(paths), id_only or not ids <= paired, frozenset(bindings))

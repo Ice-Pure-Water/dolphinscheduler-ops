@@ -30,6 +30,18 @@ def test_mcp_registers_named_reads_and_ds_acl_governed_write_tools():
         "dolphinscheduler_delete_resource",
     }
     read_tools = {
+        "dolphinscheduler_validate_resource_bindings",
+        "dolphinscheduler_batch_preflight_workflows",
+        "dolphinscheduler_get_operation_status",
+        "dolphinscheduler_reconcile_operation",
+        "dolphinscheduler_list_instances_by_time_range",
+        "dolphinscheduler_batch_get_failed_tasks",
+        "dolphinscheduler_get_workflow_health_report",
+        "dolphinscheduler_get_project_health_report",
+        "dolphinscheduler_get_schedule_calendar",
+        "dolphinscheduler_detect_missing_runs",
+        "dolphinscheduler_verify_backfill_coverage",
+        "dolphinscheduler_get_deployment_diff",
         "dolphinscheduler_snapshot_workflow",
         "dolphinscheduler_export_workflow_definition",
         "dolphinscheduler_validate_workflow_definition",
@@ -106,7 +118,7 @@ def test_discover_capabilities_declares_verified_writable_task_types(monkeypatch
     result = asyncio.run(mcp_module.server.call_tool("dolphinscheduler_discover_capabilities", {}))
     payload = json.loads(result.content[0].text)
     assert payload["version"] == "3.2.0"
-    assert payload["writableTaskTypes"] == ["PYTHON", "SHELL", "SPARK", "SQL", "SUB_PROCESS"]
+    assert payload["writableTaskTypes"] == ["DEPENDENT", "PYTHON", "SHELL", "SPARK", "SQL", "SUB_PROCESS", "SWITCH"]
 
 
 @pytest.mark.parametrize("version", ["3.1.0", "3.3.0", "unknown"])
@@ -249,7 +261,7 @@ def test_schedule_paging_preserves_unknown_status_and_completeness(monkeypatch):
         "project_code": "12", "process_definition_id": "55", "page_no": 2, "page_size": 20,
     }))
     payload = json.loads(result.content[0].text)
-    assert payload["hasMore"] is True and payload["complete"] is False
+    assert payload["hasMore"] is False and payload["complete"] is False
     assert payload["items"][0]["releaseState"] == "FUTURE_STATE"
     assert "MUST_NOT_RETURN" not in str(payload)
 
@@ -317,7 +329,7 @@ def test_project_catalog_returns_whitelist_fields_and_pagination_completeness(mo
     assert payload["source"] == "dolphinscheduler"
     assert payload["pageNo"] == 2 and payload["pageSize"] == 20
     assert payload["total"] == 45
-    assert payload["complete"] is False and payload["hasMore"] is True
+    assert payload["complete"] is False and payload["hasMore"] is False
     assert payload["items"] == [
         {"projectCode": "12", "name": "Alpha", "status": 1},
         {"projectCode": "13", "name": "Beta", "status": 0},
@@ -341,7 +353,7 @@ def test_project_catalog_returns_whitelist_fields_and_pagination_completeness(mo
 
     monkeypatch.setattr(mcp_module, "_client", lambda: MissingTotalClient())
     missing = json.loads(asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_projects", {"page_no": 1, "page_size": 20})).content[0].text)
-    assert missing["total"] is None and missing["complete"] is False and missing["hasMore"] is True
+    assert missing["total"] is None and missing["complete"] is False and missing["hasMore"] is False
 
 
 def test_project_catalog_rejects_invalid_rows_duplicates_oversize_and_bad_page_args(monkeypatch):
@@ -393,7 +405,7 @@ def test_data_source_catalog_returns_only_safe_fields_and_marks_paging_completen
     }))
     payload = json.loads(result.content[0].text)
     assert calls == [(1, 20, "legal")]
-    assert payload["total"] == 21 and payload["complete"] is False and payload["hasMore"] is True
+    assert payload["total"] == 21 and payload["complete"] is False and payload["hasMore"] is False
     assert payload["items"] == [
         {"id": 37, "name": "legal-starrocks", "type": "STARROCKS"},
         {"id": 38, "name": "legal-postgres", "type": "POSTGRESQL"},
@@ -424,7 +436,7 @@ def test_data_source_catalog_rejects_incomplete_or_ambiguous_rows(monkeypatch):
             asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_data_sources", {"page_no": 1, "page_size": 20}))
     client.payload = cases[3][0]
     incomplete = json.loads(asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_data_sources", {"page_no": 1, "page_size": 20})).content[0].text)
-    assert incomplete["total"] is None and incomplete["complete"] is False and incomplete["hasMore"] is True
+    assert incomplete["total"] is None and incomplete["complete"] is False and incomplete["hasMore"] is False
     with pytest.raises(ToolError, match="分页参数无效"):
         asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_data_sources", {"page_no": 0, "page_size": 20}))
 
@@ -453,7 +465,7 @@ def test_workflow_definition_catalog_whitelists_fields_checks_identity_and_pagin
     payload = json.loads(result.content[0].text)
     assert calls == [("12", 1, 20)]
     assert payload["projectCode"] == "12"
-    assert payload["total"] == 25 and payload["complete"] is False and payload["hasMore"] is True
+    assert payload["total"] == 25 and payload["complete"] is False and payload["hasMore"] is False
     assert payload["items"] == [{"code": 44, "name": "Flow", "version": 3, "releaseState": "ONLINE"}]
     dumped = json.dumps(payload, ensure_ascii=False)
     for hidden in ("SECRET_SCRIPT", "SECRET_TASK_PARAMS", "taskDefinitionList", "taskParams", '"id"'):
@@ -469,7 +481,7 @@ def test_workflow_definition_catalog_whitelists_fields_checks_identity_and_pagin
     missing = json.loads(asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_workflow_definitions", {
         "project_code": "12", "page_no": 1, "page_size": 20,
     })).content[0].text)
-    assert missing["total"] is None and missing["complete"] is False and missing["hasMore"] is True
+    assert missing["total"] is None and missing["complete"] is False and missing["hasMore"] is False
 
     cases = [
         ({"total": 1, "totalList": [{"code": 44, "projectCode": "99"}]}, "跨项目"),
@@ -599,7 +611,7 @@ def test_instance_results_are_bounded_and_pagination_completeness_is_explicit(mo
     assert result.is_error is False
     payload = json.loads(result.content[0].text)
     assert payload["complete"] is False
-    assert payload["hasMore"] is True
+    assert payload["hasMore"] is False
     assert "SECRET_SENTINEL" not in str(payload)
 
     with pytest.raises(ToolError, match="page_size"):
@@ -1149,7 +1161,7 @@ def test_version_tools_validate_code_duplicates_and_incomplete_paging(monkeypatc
     result = json.loads(asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_workflow_versions", {
         "project_code": "12", "definition_code": "44", "page_no": 1, "page_size": 20,
     })).content[0].text)
-    assert result["complete"] is False and result["hasMore"] is True
+    assert result["complete"] is False and result["hasMore"] is False
     fake.payload = {"total": 1, "totalList": [{"code": 99, "version": 1}]}
     with pytest.raises(ToolError, match="编码不匹配"):
         asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_task_versions", {
@@ -1165,7 +1177,7 @@ def test_task_type_discovery_distinguishes_observed_types_from_plugin_catalog(mo
                 {"code": 45, "projectCode": project, "name": "two"},
             ]}}
         async def get_workflow_definition(self, project, code):
-            kind = "SQL" if code == "44" else "SWITCH"
+            kind = "SQL" if code == "44" else "CUSTOM_PLUGIN"
             return {"code": 0, "data": {"processDefinition": {"code": int(code), "projectCode": int(project)},
                     "taskDefinitionList": [{"code": int(code) + 100, "taskType": kind}]}}
 
@@ -1178,7 +1190,7 @@ def test_task_type_discovery_distinguishes_observed_types_from_plugin_catalog(mo
     assert "installed plugin catalog" in result["scope"]
     types = {item["taskType"]: item for item in result["items"]}
     assert types["SQL"]["writeEnabled"] is True
-    assert types["SWITCH"]["writeEnabled"] is False
+    assert types["CUSTOM_PLUGIN"]["writeEnabled"] is False
 
 
 def test_resource_read_tools_bound_paths_pages_and_secret_content(monkeypatch):

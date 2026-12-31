@@ -12,18 +12,19 @@ from typing import Any, Literal, get_args
 # Shared with the deployment models and dispatch checks. A verified patch
 # contract does not imply support for creating a workflow step of that type.
 
-CreateTaskType = Literal['SHELL', 'SQL', 'SUB_PROCESS', 'PYTHON', 'SPARK']
-UpdateTaskType = Literal['PYTHON', 'SHELL', 'SQL', 'SUB_PROCESS', 'SPARK', 'SWITCH']
+CreateTaskType = Literal['DEPENDENT', 'SWITCH', 'SHELL', 'SQL', 'SUB_PROCESS', 'PYTHON', 'SPARK']
+UpdateTaskType = Literal['DEPENDENT', 'PYTHON', 'SHELL', 'SQL', 'SUB_PROCESS', 'SPARK', 'SWITCH']
 VERIFIED_DS_VERSION = '3.2.0'
 PATCH_FIELDS = {
     'PYTHON': frozenset({'rawScript', 'localParams'}),
-    'SWITCH': frozenset({'remapTargets'}),
+    'SWITCH': frozenset({'remapTargets', 'switchResult'}),
+    'DEPENDENT': frozenset({'dependence'}),
     'SHELL': frozenset({'rawScript', 'localParams', 'resourceList'}),
     'SQL': frozenset({'type', 'datasource', 'sqlType', 'sql', 'localParams', 'preStatements',
                       'postStatements', 'resourceList', 'displayRows'}),
     'SUB_PROCESS': frozenset({'processDefinitionCode', 'processDefinitionVersion', 'localParams',
                               'resourceList', 'runMode', 'varPool'}),
-    'SPARK': frozenset({'mainArgs'}),
+    'SPARK': frozenset({'mainArgs', 'driverMemory', 'driverCores', 'executorMemory', 'executorCores', 'numExecutors'}),
 }
 SINGLE_PATCH_FIELDS = {
     **PATCH_FIELDS,
@@ -35,9 +36,10 @@ _LIMITATIONS = {
     'SQL': ['SQL 文本不能为空，datasource 必须为正整数。'],
     'SUB_PROCESS': ['仅引用同项目其他工作流。固定版本须为当前 ONLINE 版本并核实完整历史。',
                     '更换已绑定版本的目标时须显式指定新版本。'],
-    'SPARK': ['仅创建 JAVA、SCALA、PYTHON 文件型任务。已有节点只允许更新 mainArgs。'],
+    'SPARK': ['仅创建 JAVA、SCALA、PYTHON 文件型任务。已有节点仅更新 mainArgs 和计算资源参数。'],
     'PYTHON': ['创建时通过 task_params.rawScript 提交脚本，任务更新仅支持 rawScript 和 localParams。'],
-    'SWITCH': ['仅允许单节点修复一个失效目标至直接下游，禁止批量修改和替换编码。'],
+    'SWITCH': ['按步骤 ID 创建分支，原地更新须覆盖全部直接下游或单独修复一个失效编号。禁止替换编码。'],
+    'DEPENDENT': ['仅支持已上线工作流和明确的任务或全流程依赖，原地更新须完整替换 dependence。'],
 }
 
 
@@ -55,7 +57,7 @@ def task_capability_matrix(ds_version: str = VERIFIED_DS_VERSION,
             'update': verified,
             'updateFields': sorted(PATCH_FIELDS[kind]) if verified else [],
             'singleUpdateFields': sorted(SINGLE_PATCH_FIELDS[kind]) if verified else [],
-            'recreateTaskCode': verified and kind != 'SWITCH',
+            'recreateTaskCode': verified and kind not in ('SWITCH', 'DEPENDENT'),
             'verifiedVersion': VERIFIED_DS_VERSION if verified else None,
             'limitations': ['更新要求工作流 OFFLINE。', *_LIMITATIONS[kind]] if verified
                            else ['当前版本未验证该任务类型的写入契约，仅可读取摘要。'],

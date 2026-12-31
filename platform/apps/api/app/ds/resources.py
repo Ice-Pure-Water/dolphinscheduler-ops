@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
+from app.ds.pagination import metadata
 from app.ds.jobs import JobConflict, create_change_set, create_job, record_tool_call, request_digest, transition_job
 from app.ds.policy import PolicySettings
 from app.ds.resource_refs import numeric_code, parse_references
@@ -71,7 +72,7 @@ class ResourceDeployment:
                 total = data["total"]
             elif total != data["total"]:
                 raise ValueError("读取资源时 total 发生变化")
-            if len(data["totalList"]) != min(100, total - len(rows)):
+            if not any(metadata(data, page_no, 100, len(data["totalList"]))[1:]):
                 raise ValueError("DS 资源分页长度异常")
             for item in data["totalList"]:
                 if not isinstance(item, dict) or not isinstance(item.get("fullName"), str):
@@ -249,7 +250,7 @@ class ResourceDeployment:
             if total is None:
                 total = data["total"]
             rows = data.get("totalList")
-            if data["total"] != total or not isinstance(rows, list) or len(rows) != min(100, total - len(codes)):
+            if data["total"] != total or not isinstance(rows, list) or not any(metadata(data, page, 100, len(rows))[1:]):
                 raise ValueError("资源引用检查分页不完整")
             for row in rows:
                 if not isinstance(row, dict) or (project and str(row.get("projectCode", project)) != project):

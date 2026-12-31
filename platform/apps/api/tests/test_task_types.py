@@ -62,8 +62,8 @@ def test_task_matrix_tracks_real_step_and_patch_contracts():
     rows = {r['taskType']: r for r in task_capability_matrix(observed_types=['CUSTOM_PLUGIN', 'SQL'])}
     assert {k for k, row in rows.items() if row['create']} == set(Step.model_json_schema()['properties']['task_type']['enum'])
     assert {k for k, row in rows.items() if row['update']} == set(TaskParamsUpdate.model_json_schema()['properties']['task_type']['enum'])
-    assert rows['SPARK']['updateFields'] == ['mainArgs'] and rows['SPARK']['create']
-    assert rows['SWITCH']['updateFields'] == ['remapTargets'] and not rows['SWITCH']['recreateTaskCode']
+    assert set(rows['SPARK']['updateFields']) == {'mainArgs', 'driverCores', 'driverMemory', 'executorCores', 'executorMemory', 'numExecutors'} and rows['SPARK']['create']
+    assert rows['SWITCH']['updateFields'] == ['remapTargets', 'switchResult'] and not rows['SWITCH']['recreateTaskCode']
     assert rows['SQL']['verifiedVersion'] == '3.2.0' and 'sql' in rows['SQL']['updateFields']
     assert rows['SUB_PROCESS']['singleUpdateFields'] == ['processDefinitionCode', 'processDefinitionVersion']
     assert 'resourceList' in rows['SHELL']['updateFields'] and 'resourceList' not in rows['SHELL']['singleUpdateFields']

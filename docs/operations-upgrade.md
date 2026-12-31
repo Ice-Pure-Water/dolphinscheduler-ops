@@ -7,7 +7,7 @@
 - [CLI](../references/ds-ops-cli.md) 写命令默认预览。`--dry-run`、`--dry-run true`、`--dry-run=true` 都不会写入。执行时保留原目标和补丁，删除预览参数，显式使用 `--apply true`。混合开关、未知参数和非法 SQL 目标会阻止提交。
 - `discover_capabilities` 新增可选 `refresh=true`，强制重新读取 OpenAPI。默认缓存 300 秒。动作授权仍由 DS 决定。
 - `write_resource_text` 更新时可传 `expected_sha256`，来自 `get_resource_checksum`。派发前再次核对资源 ID 与原文摘要。DS 未提供原子条件写，最后一次核对到派发间仍可能发生竞争。写后异常必须先回读。
-- `get_task_log` 的 10000 字符总预算按整行截取，续读请使用返回的 `nextSkipLineNum`。单行仍限 500 字符，结果已脱敏，不可当作原始日志备份。分页工具在末页缺行时同时返回 `complete=false` 和 `hasMore=false`，应停止依赖完整目录的操作。
+- `get_task_log` 的 10000 字符总预算按整行截取，续读请使用返回的 `nextSkipLineNum`。单行仍限 500 字符，结果已脱敏，不可当作原始日志备份。分页工具在中间页或末页缺行时同时返回 `complete=false` 和 `hasMore=false`，应停止依赖完整目录的操作。
 
 ## 执行环境
 
@@ -33,7 +33,7 @@
 ]
 ```
 
-PYTHON 使用 `rawScript`，更新仅接受 `rawScript` 和 `localParams`。新建 SPARK 支持 JAVA、SCALA 的 `.jar` 和 PYTHON 的 `.py` 文件，要求显式 `mainJar.resourceName`、`mainClass`、`deployMode` 和 `mainArgs`，不接收额外命令片段、内联脚本或 Spark SQL 模式。已有 SPARK 任务仍只允许修改 `mainArgs`。不要在参数中填写凭据。当前克隆工具仍按自身支持的任务类型检查。切换已固定版本的 SUB_PROCESS 目标必须显式指定同项目当前 ONLINE 版本，写前重新核实。
+PYTHON 使用 `rawScript`，更新仅接受 `rawScript` 和 `localParams`。新建 SPARK 支持 JAVA、SCALA 的 `.jar` 和 PYTHON 的 `.py` 文件，要求显式 `mainJar.resourceName`、`mainClass`、`deployMode` 和 `mainArgs`，不接收额外命令片段、内联脚本或 Spark SQL 模式。已有 SPARK 任务还可调整执行器数量、内存和核心数，详见[插件契约](plugin-contracts.md)。不要在参数中填写凭据。当前克隆工具仍按自身支持的任务类型检查。切换已固定版本的 SUB_PROCESS 目标必须显式指定同项目当前 ONLINE 版本，写前重新核实。
 
 ## 资源操作
 

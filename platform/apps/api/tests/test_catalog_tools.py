@@ -42,7 +42,7 @@ def test_safe_inventory(ds, tool, rows, field):
 def test_matrix_and_validators(ds):
     ds.discover_capabilities.return_value = {'version': '3.2.0'}
     matrix = {x['taskType']: x for x in call('get_task_capabilities')['items']}
-    assert matrix['SQL']['create'] and matrix['SPARK']['updateFields'] == ['mainArgs']
+    assert matrix['SQL']['create'] and set(matrix['SPARK']['updateFields']) == {'mainArgs', 'driverCores', 'driverMemory', 'executorCores', 'executorMemory', 'numExecutors'}
     assert not matrix['HTTP']['update']
     assert isinstance(call('list_business_validators')['names'], list)
 

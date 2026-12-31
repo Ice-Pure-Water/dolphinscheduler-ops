@@ -13,6 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
 from app.ds.client import DSClientError
+from app.ds.pagination import collect
+from app.ds.plugin_contracts import dependency_refs, dependent_params, spark_limits, switch_params, verify_dependents
 from app.ds.definition_diff import validate_definition_structure
 from app.ds.jobs import create_change_set, create_job, record_tool_call, request_digest, transition_job
 from app.ds.task_types import (
@@ -45,6 +47,14 @@ class TaskParamsUpdate(BaseModel):
 
 
 _TASK_PARAM_SCHEMAS = {
+    'DEPENDENT': {
+        'type': 'object', 'required': ['dependence'], 'additionalProperties': False,
+        'properties': {'dependence': {}, 'localParams': {'type': 'array'}, 'resourceList': {'type': 'array'}},
+    },
+    'SWITCH': {
+        'type': 'object', 'required': ['switchResult'], 'additionalProperties': False,
+        'properties': {'switchResult': {}, 'localParams': {'type': 'array'}, 'resourceList': {'type': 'array'}},
+    },
     'PYTHON': {
         'type': 'object', 'required': ['rawScript'], 'additionalProperties': False,
         'properties': {'rawScript': {'type': 'string'}, 'localParams': {'type': 'array'},
@@ -139,6 +149,10 @@ def validate_task_params(task_type: str, params: dict[str, Any]) -> dict[str, An
         _task_registry().validate_write(task_type, params)
     except TaskTypeError as exc:
         raise ToolError(f'{task_type} task_params 校验失败：{exc}') from exc
+    if task_type == 'DEPENDENT':
+        params = {**params, 'dependence': json.dumps(dependent_params(params['dependence']), ensure_ascii=False)}
+    if task_type in ('DEPENDENT', 'SWITCH') and (params.get('localParams') or params.get('resourceList')):
+        raise ToolError('DEPENDENT 和 SWITCH 暂不支持非空 localParams 或 resourceList')
     if task_type == 'PYTHON' and (not params['rawScript'].strip() or len(params['rawScript']) > 65536):
         raise ToolError('PYTHON rawScript 必须为 1–65536 字符的非空脚本')
     if task_type == 'SQL' and (not params['sql'].strip() or params['datasource'] <= 0):
@@ -172,12 +186,7 @@ def task_params_for_step(step: Step) -> dict[str, Any]:
                 (program != 'PYTHON' and not checked['mainClass'].strip()) or
                 any(checked.get(key) for key in ('rawScript', 'sqlExecutionType', 'others'))):
             raise ToolError('SPARK 创建仅支持文件型 JAVA/SCALA/PYTHON 和明确的 mainJar.resourceName、deployMode、mainClass')
-        for field in ('numExecutors', 'driverCores', 'executorCores'):
-            if field in checked and checked[field] <= 0:
-                raise ToolError('SPARK 执行器和核心数必须为正数')
-        for field in ('driverMemory', 'executorMemory'):
-            if field in checked and not re.fullmatch(r'[1-9][0-9]*[mMgG]', checked[field]):
-                raise ToolError('SPARK 内存参数须带 m 或 g 单位')
+        spark_limits(checked)
     if step.task_type in ('SPARK', 'PYTHON'):
         from app.ds.resource_refs import parse_references
         try:
@@ -242,27 +251,7 @@ def quartz(value):
 
 
 async def pages(fetch, key):
-    rows = []
-    seen = set()
-    total = None
-    for page_no in range(1, 51):
-        page = (await fetch(page_no))['data']
-        batch = page.get('totalList')
-        if total is None:
-            total = page.get('total')
-        if type(total) is not int or page.get('total') != total or not isinstance(batch, list):
-            break
-        for row in batch:
-            identity = str(row.get(key))
-            if not re.fullmatch('[1-9][0-9]*', identity) or identity in seen:
-                raise ToolError('DS 分页标识缺失或重复')
-            seen.add(identity)
-        rows.extend(batch)
-        if len(rows) == total:
-            return rows
-        if len(batch) != 100 or len(rows) > total:
-            break
-    raise ToolError('DS 分页不完整或总数变化')
+    return await collect(fetch, key=key, page_size=100, max_pages=50, keys=('totalList',))
 
 
 def _require_explicit_repin(before: dict, patch: dict) -> None:
@@ -284,7 +273,7 @@ def _subprocess_params(task: dict) -> dict:
     return params
 
 
-async def _verify_children(client, project: str, owner: str, bindings: list[dict], *, check_graph=False) -> None:
+async def _verify_children(client, project: str, owner: str, bindings: list[dict], *, check_graph=False) -> dict[str, dict]:
     """Validate final target/version pairs. Rebuild the read cache for each pre-dispatch check."""
     pins = {}
     for params in bindings:
@@ -298,6 +287,7 @@ async def _verify_children(client, project: str, owner: str, bindings: list[dict
         if version is not None and pins.get(key) not in (None, version):
             raise ToolError('SUB_PROCESS 同一目标存在不一致的版本绑定')
         pins[key] = version or pins.get(key)
+    targets = {}
     pending = list(pins)
     seen = set()
     while pending:
@@ -314,6 +304,7 @@ async def _verify_children(client, project: str, owner: str, bindings: list[dict
             target = doc['processDefinition']
             if str(target.get('code')) != code or str(target.get('projectCode')) != project:
                 raise ToolError('SUB_PROCESS 目标工作流不属于当前项目')
+            targets[code] = target
             pin = pins.get(code)
             if pin is not None:
                 if target.get('releaseState') != 'ONLINE' or str(target.get('version')) != str(pin):
@@ -335,6 +326,7 @@ async def _verify_children(client, project: str, owner: str, bindings: list[dict
                         pending.append(str(_subprocess_params(task)['processDefinitionCode']))
         except (DSClientError, KeyError, TypeError, ValueError, AttributeError) as exc:
             raise ToolError('SUB_PROCESS 目标工作流或子流程依赖无法完整核验') from exc
+    return targets
 
 
 async def verify_subprocess_bindings(client, project_code: str, definition_code: str,
@@ -356,6 +348,9 @@ async def verify_subprocess_bindings(client, project_code: str, definition_code:
                 raise ToolError('SUB_PROCESS 预览不允许隐式解除固定版本')
         bindings.append(params)
     await _verify_children(client, project_code, definition_code, bindings, check_graph=True)
+    dependents = [_subprocess_params(task) for task in proposed.get('taskDefinitionList', [])
+                  if isinstance(task, dict) and task.get('taskType') == 'DEPENDENT']
+    await verify_dependents(client, project_code, definition_code, dependents)
 
 
 def definition_fields(name, steps, codes, worker, *, description='', global_params=None, timeout=0,
@@ -404,6 +399,13 @@ def definition_fields(name, steps, codes, worker, *, description='', global_para
         for pre in [mapping[d] for d in step.dependencies] or [0]:
             edges.append(dict(preTaskCode=pre, postTaskCode=code, preTaskVersion=0 if not pre else 1,
                               postTaskVersion=1, conditionType='NONE', conditionParams={}, name=''))
+    # Resolve branch IDs only after the downstream task codes exist.
+    for step, task in zip(steps, tasks):
+        if step.task_type == 'SWITCH':
+            direct = {s.id: mapping[s.id] for s in steps if step.id in s.dependencies}
+            params = json.loads(task['taskParams'])
+            params['switchResult'] = json.dumps(switch_params(params['switchResult'], direct), ensure_ascii=False)
+            task['taskParams'] = json.dumps(params, ensure_ascii=False)
     if task_layout is not None:
         if not isinstance(task_layout, dict) or set(task_layout) != set(mapping):
             raise ToolError('任务坐标必须与任务标识一一对应')
@@ -696,6 +698,8 @@ class Deployment:
                 'taskDefinitionList': json.loads(fields['taskDefinitionJson']),
                 'processTaskRelationList': json.loads(fields['taskRelationJson'])}):
             raise ToolError('待创建工作流 DAG 结构异常，拒绝创建')
+        dependents = [step.task_params for step in steps if step.task_type == 'DEPENDENT']
+        await verify_dependents(self.client, self.project, self.code, dependents)
         children = [step.task_params for step in steps if step.task_type == 'SUB_PROCESS']
         await _verify_children(self.client, self.project, self.code, children)
         await self.client.check_deployment_contract('genTaskCodeList', {'genNum'})
@@ -726,6 +730,7 @@ class Deployment:
             raise ToolError('同名工作流已出现')
         try:
             await _verify_children(self.client, self.project, self.code, children)
+            await verify_dependents(self.client, self.project, self.code, dependents)
             created = await self.send('createProcessDefinition', fields)
         except DSClientError:
             try:
@@ -1029,25 +1034,48 @@ class Deployment:
             if not isinstance(raw_params, dict):
                 raise ToolError(f"任务 {update.task_code} 的 taskParams 不是对象")
             if update.task_type == 'SWITCH':
-                mapping = update.patch['remapTargets']
+                mapping = update.patch.get('remapTargets')
                 outgoing = {str(rel['postTaskCode']) for rel in source_relations
                             if str(rel['preTaskCode']) == update.task_code}
-                if (len(updates) != 1 or update.recreate_task_code or not self.version
-                        or not isinstance(mapping, dict) or len(mapping) != 1
-                        or set(mapping) & set(task_by_code)):
+                if len(updates) != 1 or update.recreate_task_code or not self.version or len(update.patch) != 1:
+                    raise ToolError('SWITCH 需指定版本并单独更新一个分支配置')
+                if 'switchResult' in update.patch:
+                    direct = {value: int(value) for value in outgoing}
+                    result = switch_params(update.patch['switchResult'], direct)
+                    previous = raw_params.get('switchResult')
+                    if isinstance(previous, str):
+                        previous = json.loads(previous)
+                    if (not isinstance(previous, dict) or set(previous) - {'nextNode', 'dependTaskList'}
+                            or not isinstance(previous.get('dependTaskList'), list)
+                            or any(not isinstance(branch, dict) or set(branch) != {'condition', 'nextNode'}
+                                   for branch in previous['dependTaskList']) or previous == result):
+                        raise ToolError('SWITCH 原分支包含未知字段或未变更')
+                    changed[update.task_code] = {**raw_params, 'switchResult': json.dumps(result, ensure_ascii=False)}
+                    continue
+                if (not isinstance(mapping, dict) or len(mapping) != 1 or set(mapping) & set(task_by_code)):
                     raise ToolError("仅可修复单个 SWITCH 失效引用")
                 changed[update.task_code] = remap_switch(raw_params, mapping, outgoing)
                 if changed[update.task_code] == raw_params:
                     raise ToolError("SWITCH 补丁未产生变化")
                 continue
+            if update.task_type == 'SPARK':
+                spark_limits(update.patch)
+            if update.task_type == 'DEPENDENT':
+                if len(updates) != 1 or update.recreate_task_code or not self.version:
+                    raise ToolError('DEPENDENT 仅支持指定版本的单节点原地更新')
+                dependent_params(raw_params.get('dependence'))
             next_params = {**raw_params, **update.patch}
             if next_params == raw_params and not update.recreate_task_code:
                 raise ToolError('任务补丁未产生变化')
             validated = validate_task_params(update.task_type, next_params)
+            if validated == raw_params and not update.recreate_task_code:
+                raise ToolError('任务补丁未产生变化')
             if update.task_type == 'SUB_PROCESS':
                 _require_explicit_repin(raw_params, update.patch)
             changed[update.task_code] = validated
 
+        dependents = [changed[item.task_code] for item in updates if item.task_type == 'DEPENDENT']
+        await verify_dependents(self.client, self.project, self.code, dependents)
         children = [changed[item.task_code] for item in updates if item.task_type == 'SUB_PROCESS']
         await _verify_children(self.client, self.project, self.code, children, check_graph=True)
         task_keys = ('id', 'code', 'name', 'version', 'description', 'projectCode', 'userId', 'taskType',
@@ -1069,6 +1097,9 @@ class Deployment:
                 if not single_task:
                     payload.pop('id', None)
                 payload['taskParams'] = changed[code]
+                if task['taskType'] == 'DEPENDENT':
+                    # DS exposes dependence as a derived getter on taskParams.
+                    payload.pop('dependence', None)
             if not isinstance(payload.get('taskParams'), str):
                 payload['taskParams'] = json.dumps(payload['taskParams'], ensure_ascii=False)
             task_payloads.append(payload)
@@ -1139,6 +1170,7 @@ class Deployment:
             except DSClientError as exc:
                 raise ToolError(f'单任务更新前复核失败（{exc.code}），未提交写请求') from exc
         await _verify_children(self.client, self.project, self.code, children, check_graph=True)
+        await verify_dependents(self.client, self.project, self.code, dependents)
         try:
             result = await self.send(operation, fields, target)
         except DSClientError as exc:
@@ -1557,6 +1589,10 @@ class Deployment:
                 task_type = task.get('taskType')
                 if not isinstance(task_type, str) or not task_code:
                     raise ToolError('引用检查时任务身份不完整')
+                if task_type == 'DEPENDENT':
+                    params = _subprocess_params(task)
+                    if any(node == (self.project, self.code) for node, _ in dependency_refs(params.get('dependence'))):
+                        raise ToolError(f'工作流 {code} 仍有 DEPENDENT 引用，拒绝删除')
                 if task_type != 'SUB_PROCESS':
                     continue
                 params = task.get('taskParams') or {}
