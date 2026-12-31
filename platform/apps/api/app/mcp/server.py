@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+from datetime import datetime, timedelta
 from hashlib import sha256
 from graphlib import CycleError, TopologicalSorter
 from typing import Any, Literal
@@ -24,6 +26,7 @@ from app.ds.policy import PolicySettings
 from app.database import Base, SessionLocal, engine
 from app.ds.jobs import JobConflict, create_change_set, create_job, record_tool_call, transition_job
 from app.models import AgentJob, AuditEvent
+from app.mcp import graph_tools, monitoring, preflight, resource_sync, version_info
 
 
 server = MCPServer(
@@ -765,7 +768,7 @@ def _instance_page(payload: Any, project_code: str, definition_code: str, page_n
 
 def _validated_task_rows(payload: Any) -> list[dict[str, Any]]:
     data = _data(payload)
-    rows = data if isinstance(data, list) else data.get("taskList", data.get("totalList")) if isinstance(data, dict) else None
+    rows = data if isinstance(data, list) else data.get("taskList", data.get("taskInstanceList", data.get("totalList"))) if isinstance(data, dict) else None
     if not isinstance(rows, list):
         raise ToolError("DS 任务实例响应结构无法识别。")
     result = []
@@ -2420,6 +2423,107 @@ async def dolphinscheduler_set_schedule_state(
                                  startTime=info.get("startTime") if isinstance(info, dict) else None,
                                  endTime=info.get("endTime") if isinstance(info, dict) else None,
                                  verified=True)
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+async def dolphinscheduler_get_mcp_version(limit: int = 10) -> dict[str, Any]:
+    """查询加载时与磁盘上的 Git 提交、最近本地 HEAD 变更记录。无 Git 信息时返回未知，不访问网络。"""
+    if not 1 <= limit <= 50:
+        raise ToolError("limit 必须为 1–50。")
+    return await asyncio.to_thread(version_info.version_info, limit)
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+async def dolphinscheduler_preflight_workflow(
+    project_code: str, workflow_name: str, steps: list[dict[str, Any]], tenant_code: str,
+    worker_group: str = "default", resource_paths: list[str] | None = None,
+) -> dict[str, Any]:
+    """按创建步骤契约只读预检 DAG、租户、工作组、数据源、子流程与资源。通过不代表拥有写权限。"""
+    _require_numeric_id(project_code, "project_code")
+    result = await preflight.preflight(_client(), project_code, workflow_name, steps, tenant_code.strip(),
+                                       worker_group.strip(), resource_paths or [], _data_source_page, _project_page)
+    _record_tool_audit("dolphinscheduler_preflight_workflow", "passed" if result["ready"] else "needs_review")
+    return result
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+async def dolphinscheduler_batch_workflow_status(
+    project_code: str, definition_codes: list[str], page_size: int = 5,
+) -> dict[str, Any]:
+    """批量获取同项目最多 20 个工作流的第一页实例状态和疑似重复调度。统计只覆盖实际返回的实例。"""
+    _require_numeric_id(project_code, "project_code")
+    if not 1 <= len(definition_codes) <= 20 or len(set(definition_codes)) != len(definition_codes) or not 1 <= page_size <= 20:
+        raise ToolError("请提交 1–20 个不同工作流编码，page_size 为 1–20。")
+    for code in definition_codes:
+        _require_numeric_id(code, "definition_code")
+    result = await monitoring.batch(_client(), project_code, definition_codes, page_size, _instance_page)
+    _record_tool_audit("dolphinscheduler_batch_workflow_status", "success" if result["complete"] else "partial")
+    return result
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+async def dolphinscheduler_analyze_task_failure(
+    project_code: str, definition_code: str, instance_id: str, task_instance_id: str,
+    skip_line_num: int = 0, limit: int = 200,
+) -> dict[str, Any]:
+    """校验实例归属后在有限的脱敏日志中查找错误线索。仅给出可能原因和排查建议，不执行修复。"""
+    log = await dolphinscheduler_get_task_log(project_code, definition_code, instance_id, task_instance_id,
+                                              skip_line_num, limit)
+    matches = monitoring.classify(log.excerpt, skip_line_num)
+    _record_tool_audit("dolphinscheduler_analyze_task_failure", "signals_found" if matches else "unknown")
+    return dict(taskInstanceId=task_instance_id, possibleCauses=matches, status="signals_found" if matches else "unknown",
+                skipLineNum=skip_line_num, nextSkipLineNum=log.nextSkipLineNum, sampled=True, readOnly=True)
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+async def dolphinscheduler_check_schedule_conflicts(
+    project_code: str, definition_codes: list[str], start_utc: str, hours: int = 24,
+) -> dict[str, Any]:
+    """核对同项目 1–10 个工作流的在线调度，按整分钟 UTC 起点检查未来窗口内同秒触发及实例首页重复时间。"""
+    _require_numeric_id(project_code, "project_code")
+    if not 1 <= len(definition_codes) <= 10 or len(set(definition_codes)) != len(definition_codes) or not 1 <= hours <= 168:
+        raise ToolError("请提供 1–10 个不同工作流编码，窗口为 1–168 小时。")
+    for code in definition_codes:
+        _require_numeric_id(code, "definition_code")
+    try:
+        start = datetime.fromisoformat(start_utc)
+        if start.utcoffset() != timedelta(0) or start.second or start.microsecond or not 1970 <= start.year <= 2198:
+            raise ValueError
+    except ValueError:
+        raise ToolError("请使用 UTC 整分钟起点，例如 2026-01-01T00:00:00Z。") from None
+    client = _client()
+    rows, owners, errors = [], {}, []
+    for code in definition_codes:
+        try:
+            root = _data(await client.get_workflow_definition(project_code, code))["processDefinition"]
+            if str(root["projectCode"]) != project_code or str(root["code"]) != code:
+                raise ToolError("定义身份不符")
+            identity = str(root["id"])
+            _require_numeric_id(identity, "process_definition_id", 2**31 - 1)
+            payload = await client.list_schedules(project_code, identity, 1, 20, code)
+            page = _schedule_page(payload, project_code, identity, 1, 20, code)
+            if len(rows) + len(page.items) > 20 or len(page.items) != page.total:
+                raise ToolError("调度清单不完整")
+            if any(str(row.get("projectCode", project_code)) != project_code
+                   for row in _page_data(payload, ("totalList", "list", "schedules"), "调度")[1]):
+                raise ToolError("调度项目身份不符")
+            if any(str(r.id) in owners for r in page.items):
+                raise ToolError("调度编码冲突")
+            rows.extend(page.items)
+            owners.update({str(r.id): code for r in page.items})
+        except (DSClientError, ToolError, TypeError, ValueError, KeyError) as exc:
+            errors.append(dict(definitionCode=code, error=exc.code if isinstance(exc, DSClientError) else "invalid_or_incomplete"))
+    result = await asyncio.to_thread(monitoring.collisions, rows, start, hours)
+    history = await monitoring.batch(client, project_code, definition_codes, 20, _instance_page)
+    complete = not errors and not result["unverifiedScheduleIds"]
+    _record_tool_audit("dolphinscheduler_check_schedule_conflicts", "success" if complete else "partial")
+    return dict(**result, scheduleOwners=owners, errors=errors, scheduleScanComplete=complete,
+                startUtc=start.isoformat(), endUtcExclusive=(start + timedelta(hours=hours)).isoformat(),
+                history=[{k: v for k, v in item.items() if k != "items"} for item in history["workflows"]])
+
+
+graph_tools.register(server, _client, _record_tool_audit)
+resource_sync.register(server, _client, _record_tool_audit)
 
 
 if __name__ == "__main__":

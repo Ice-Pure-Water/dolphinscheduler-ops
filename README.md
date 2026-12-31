@@ -11,6 +11,8 @@ MCP 不绑定某一个 AI 客户端。默认由服务端注入 DS Access Token�
 
 ## 能力边界
 
+[上线预检、版本比较、跨工作流依赖、批量监控与资源同步示例](docs/mcp-operations.md)
+
 已实现：
 
 - DS 3.2.0 OpenAPI 版本与 operationId 发现
