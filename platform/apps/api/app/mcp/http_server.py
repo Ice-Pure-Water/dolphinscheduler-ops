@@ -22,6 +22,7 @@ from starlette.requests import Request
 from starlette.background import BackgroundTask
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
+from starlette.types import Receive, Scope, Send
 
 from app.mcp.ds_context import parse_request_ds_config, reset_request_ds_config, set_request_ds_config
 from app.mcp.runtime import MAX_REQUEST_BODY_SIZE, RuntimeController
@@ -49,6 +50,14 @@ class ApiKeyAndMetricsMiddleware(BaseHTTPMiddleware):
         super().__init__(app)
         self.controller = controller
         self.mcp_path = mcp_path
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Cover the whole response, including SSE disconnects and cancelled handlers.
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if scope.pop("ds_mcp_counted", False):
+                self.controller.finish_request()
 
     async def dispatch(self, request: Request, call_next: Any) -> Response:
         config = self.controller.config
@@ -89,23 +98,20 @@ class ApiKeyAndMetricsMiddleware(BaseHTTPMiddleware):
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
-        context_token = None
-        pending_restart = False
-        if protected:
-            async with self.controller.update_gate:
-                pending_restart = self.controller.restart_pending()
-                if not pending_restart:
-                    if self.controller.github_update_due():
-                        while self.controller.active_requests():
-                            await asyncio.sleep(0.1)
-                    await asyncio.to_thread(self.controller.check_github_update_daily)
-                    pending_restart = self.controller.restart_pending()
-                if not pending_restart:
-                    context_token = set_request_ds_config(request_config)
-                    self.controller.begin_request()
-        else:
-            context_token = set_request_ds_config(request_config)
-            self.controller.begin_request()
+        # The webhook verifies its own signature and acquires the gate in its
+        # handler. Counting it would make it wait for itself to finish.
+        if webhook or not protected:
+            return await call_next(request)
+
+        async with self.controller.update_gate:
+            if not self.controller.restart_pending() and self.controller.github_update_due():
+                while self.controller.active_requests():
+                    await asyncio.sleep(0.1)
+                await asyncio.to_thread(self.controller.check_github_update_daily)
+            pending_restart = self.controller.restart_pending()
+            if not pending_restart:
+                self.controller.begin_request()
+                request.scope["ds_mcp_counted"] = True
 
         if pending_restart:
             response = JSONResponse(
@@ -117,25 +123,15 @@ class ApiKeyAndMetricsMiddleware(BaseHTTPMiddleware):
                 response.background = BackgroundTask(_restart_after_response, self.controller)
             return response
 
+        context_token = set_request_ds_config(request_config)
         started = time.perf_counter()
         try:
             response = await call_next(request)
         except Exception:
-            self.controller.finish_request()
             self.controller.record((time.perf_counter() - started) * 1000, 500)
             raise
         finally:
             reset_request_ds_config(context_token)
-        prior_background = response.background
-
-        async def finish_request() -> None:
-            try:
-                if prior_background is not None:
-                    await prior_background()
-            finally:
-                self.controller.finish_request()
-
-        response.background = BackgroundTask(finish_request)
         self.controller.record((time.perf_counter() - started) * 1000, response.status_code)
         return response
 
@@ -171,7 +167,7 @@ def build_app() -> Any:
             return JSONResponse({"error": "GitHub webhook payload exceeds 1 MiB."}, status_code=413)
         supplied = request.headers.get("x-hub-signature-256", "")
         expected = "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(supplied, expected):
+        if not hmac.compare_digest(supplied.encode(), expected.encode()):
             return JSONResponse({"error": "Invalid GitHub webhook signature."}, status_code=401)
         if request.headers.get("x-github-event") != "push":
             return JSONResponse({"accepted": False, "reason": "unsupported_event"}, status_code=202)
@@ -187,6 +183,8 @@ def build_app() -> Any:
             return JSONResponse({"accepted": True, "updated": False, "reason": "not_target_main"}, status_code=202)
 
         async with controller.update_gate:
+            if controller.restart_pending():
+                return JSONResponse({"accepted": True, "reason": "restart_pending"}, status_code=202)
             while controller.active_requests():
                 await asyncio.sleep(0.1)
             changed = await asyncio.to_thread(controller.check_github_update_daily, force=True)

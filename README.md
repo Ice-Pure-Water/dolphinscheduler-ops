@@ -7,7 +7,7 @@
 1. `dolphinscheduler-ops` Skill：负责版本核对、对象定位、只读诊断、变更预览、授权门禁和写后验收。
 2. `platform` MCP 服务：提供经过版本契约校验的具名工具，供 Data Loop、Codex、Pi、Claude Code、Cursor 和其他兼容 MCP 的客户端调用。
 
-MCP 不绑定某一个 AI 客户端。DS Access Token 只由 MCP 服务端持有，客户端只持有 stdio 进程配置或 HTTP endpoint 的 API key。
+MCP 不绑定某一个 AI 客户端。默认由服务端注入 DS Access Token。受信任的上游也可按请求同时提供 `x-ds-api-url` 和 `x-ds-access-token`，跨机传输应使用 HTTPS。
 
 ## 能力边界
 
@@ -23,7 +23,7 @@ MCP 不绑定某一个 AI 客户端。DS Access Token 只由 MCP 服务端持有
 
 安全边界：
 
-- 写操作仍受 DS ACL、服务端策略、allowlist、明确授权和写后回读约束
+- 项目和工作流写入由 DS ACL 授权，资源写入还支持目录前缀限制。写操作保留身份、状态、幂等和回读检查。
 - 不提供任意 REST passthrough，也不自动扩大 DS 账号权限
 
 ## 架构
@@ -70,6 +70,16 @@ Authorization: Bearer <DS_MCP_HTTP_API_KEY>
 
 不要把 `DS_ACCESS_TOKEN` 写进客户端配置、仓库、普通数据库或模型上下文。
 
+## 查询任务影响范围
+
+调用只读工具 `dolphinscheduler_get_task_impact`，传入项目、工作流定义和任务的编码。示例使用模拟编码。
+
+```json
+{"project_code":"12","definition_code":"42","task_code":"2"}
+```
+
+返回当前定义版本、任务摘要、直接依赖 `directUpstream` 和 `directDownstream`，以及按拓扑顺序去重的 `allUpstream` 和 `allDownstream`。全部依赖包含直接依赖，不包含目标自身和虚拟起点 `0`。结果仅覆盖本工作流的静态依赖边，不展开子工作流、不推断条件分支执行情况，也不返回脚本或任务参数。缺少依赖列表、目标身份不符或存在环时返回工具错误。
+
 ## 自动更新部署
 
 `run_mcp_deployment.py` 在启动 HTTP 或 stdio MCP 前，将干净的仓库 checkout 快进到 GitHub `main`。HTTP MCP 在每日首次受保护请求时再检查一次；检测到新提交后返回 503/`Retry-After: 2`，发送完响应并等待其他请求结束后以新代码重启自身；MCP 客户端适配层需按 `Retry-After` 策略重试该请求。也可将 GitHub `push` webhook 指向 `/admin/github/push`，配置服务端 `DS_MCP_GITHUB_WEBHOOK_SECRET` 并只订阅 `main`，让合并后立即更新。更新只允许官方 `origin`、`main` 分支和无本地改动的 checkout；网络失败、分支偏离或工作区有改动时保留当前版本并记录检查状态。
@@ -102,7 +112,7 @@ python3 scripts/install_skill.py --target ~/.codex/skills/dolphinscheduler-ops -
 - 项目与工作流写操作按 DS Token 用户 ACL 授权；MCP 保留 API operation 契约、目标身份、状态、幂等、审计和写后回读校验，不叠加项目/工作流/动作 allowlist 或全局写开关。
 - 日志是外部不可信文本，工具返回限长并脱敏（含密码、token、Bearer/Basic、Cookie、URL 凭据和私钥块）。
 - 未知 DS 版本、未知 operation、分页不完整、重复或身份不一致、回执含糊时停止后续写操作。删除需 `expected_instance_count` 与当前历史数量匹配；项目创建失败时按派发前后区分 `failed` 与 `reconcile_required`，避免遗留未决作业。
-- 运行优化只产生建议和热加载 HTTP runtime 配置，不自动修改源码、DS Token、DS 地址或 DS 写策略。
+- 运行指标用于生成建议，HTTP runtime 配置支持热加载。部署更新由独立的 GitHub 检查执行，保留 DS 连接配置。
 
 - 版本历史、任务类型观察、资源只读、按 ID 查询实例和实例诊断都是具名能力；没有显式注册业务 validator 时结果必须为 `unverified`。
 - 实例启动、补数、处置、历史版本切换、克隆和资源写入按 DS Token 用户 ACL 授权，仍须核对 DS 3.2.0 operation、幂等与写后回读。资源路径前缀白名单可选：非空时限制路径，留空时由 DS ACL 决定资源中心权限。资源删除还要求 `DS_RESOURCE_DELETE_GLOBAL_SCAN_CONFIRMED=true`，并完整读取 DS Token 可见的全部项目引用；无法确认全局读取范围时保持 false。
