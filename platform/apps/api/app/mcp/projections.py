@@ -9,6 +9,7 @@ from typing import Any
 from mcp.server.mcpserver.exceptions import ToolError
 
 from app.ds.pagination import metadata as _page_metadata
+from app.ds.sql_params import sql_summary
 from app.mcp.responses import (
     WorkflowSummary, ProjectPage, DataSourcePage, WorkflowDefinitionPage, WorkflowInstancePage,
     InstanceTasksResponse, SchedulePage, TaskLogSummary, DefinitionVersionPage,
@@ -84,6 +85,8 @@ def _definition_summary(payload: Any, project_code: str, definition_code: str) -
             if isinstance(params, dict) and isinstance(params.get("rawScript"), str):
                 summary["shellSha256"] = sha256(params["rawScript"].strip().encode()).hexdigest()
         summary["configSha256"] = _config_digest(item)
+        if task_type == "SQL":
+            summary.update(sql_summary(item.get("taskParams")))
         if task_type == "SWITCH":
             try:
                 params = item.get("taskParams") or {}

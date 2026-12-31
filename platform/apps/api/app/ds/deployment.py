@@ -14,6 +14,7 @@ from sqlalchemy import select
 
 from app.ds.client import DSClientError
 from app.ds.pagination import collect
+from app.ds.sql_params import SQL_ARRAYS, sql_params_with_arrays
 from app.ds.plugin_contracts import dependent_params, spark_limits, switch_params
 from app.ds.dependencies import TERMINAL_STATES, reverse_dependencies, verify_tasks
 from app.ds.definition_diff import validate_definition_structure
@@ -67,11 +68,16 @@ _TASK_PARAM_SCHEMAS = {
                        'resourceList': {'type': 'array'}},
     },
     'SQL': {
-        'type': 'object', 'required': ['type', 'datasource', 'sqlType', 'sql'], 'additionalProperties': False,
+        'type': 'object', 'required': ['type', 'datasource', 'sqlType', 'sql', *SQL_ARRAYS], 'additionalProperties': False,
         'properties': {
             'type': {'type': 'string'}, 'datasource': {'type': 'integer'},
             'sqlType': {'type': 'string', 'enum': ['0', '1']}, 'sql': {'type': 'string'},
-            'localParams': {'type': 'array'}, 'preStatements': {'type': 'array', 'items': {'type': 'string'}},
+            'localParams': {'type': 'array', 'items': {
+                'type': 'object', 'required': ['prop', 'direct', 'type'],
+                'properties': {'prop': {'type': 'string'}, 'direct': {'enum': ['IN', 'OUT']},
+                               'type': {'type': 'string'}},
+            }},
+            'preStatements': {'type': 'array', 'items': {'type': 'string'}},
             'postStatements': {'type': 'array', 'items': {'type': 'string'}},
             'resourceList': {'type': 'array'}, 'displayRows': {'type': 'integer'},
         },
@@ -145,7 +151,10 @@ def task_by_code_key(tasks: list[dict]) -> dict[str, dict]:
     return {str(task.get('code')): task for task in tasks}
 
 
-def validate_task_params(task_type: str, params: dict[str, Any]) -> dict[str, Any]:
+def validate_task_params(task_type: str, params: dict[str, Any], *,
+                         previous: dict[str, Any] | None = None) -> dict[str, Any]:
+    if task_type == 'SQL':
+        params = sql_params_with_arrays(params, previous=previous)
     try:
         _task_registry().validate_write(task_type, params)
     except TaskTypeError as exc:
@@ -158,6 +167,12 @@ def validate_task_params(task_type: str, params: dict[str, Any]) -> dict[str, An
         raise ToolError('PYTHON rawScript 必须为 1–65536 字符的非空脚本')
     if task_type == 'SQL' and (not params['sql'].strip() or params['datasource'] <= 0):
         raise ToolError('SQL task_params.sql 不能为空，datasource 必须为正整数')
+    if task_type == 'SQL' and params['resourceList']:
+        from app.ds.resource_refs import parse_references
+        try:
+            parse_references({'taskParams': params})
+        except ValueError:
+            raise ToolError('SQL 任务资源引用格式无效') from None
     if task_type == 'SUB_PROCESS' and (params['processDefinitionCode'] <= 0 or
                                        ('processDefinitionVersion' in params and params['processDefinitionVersion'] <= 0)):
         raise ToolError('SUB_PROCESS processDefinitionCode/processDefinitionVersion 必须为正整数')
@@ -1007,9 +1022,9 @@ class Deployment:
                     raise ToolError('DEPENDENT 仅支持指定版本的单节点原地更新')
                 dependent_params(raw_params.get('dependence'))
             next_params = {**raw_params, **update.patch}
-            if next_params == raw_params and not update.recreate_task_code:
+            if update.task_type != 'SQL' and next_params == raw_params and not update.recreate_task_code:
                 raise ToolError('任务补丁未产生变化')
-            validated = validate_task_params(update.task_type, next_params)
+            validated = validate_task_params(update.task_type, next_params, previous=raw_params)
             if validated == raw_params and not update.recreate_task_code:
                 raise ToolError('任务补丁未产生变化')
             if update.task_type == 'SUB_PROCESS':

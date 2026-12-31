@@ -208,7 +208,7 @@ async def dolphinscheduler_list_workflow_definitions(project_code: str, page_no:
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_get_workflow_summary(project_code: str, definition_code: str) -> WorkflowSummary:
-    """读取 DS 工作流身份、任务类型和依赖边；不返回任务参数或脚本内容。"""
+    """读取工作流身份、任务类型和依赖边。SQL 节点附 missingSqlArrays 和可用的 sqlInputSha256，不返回参数明文。"""
     try:
         _require_numeric_id(project_code, "project_code")
         _require_numeric_id(definition_code, "definition_code")

@@ -10,6 +10,7 @@ from app.ds.deployment import Step, definition_fields
 from app.ds.jobs import request_digest
 from app.ds.plugin_contracts import dependent_params, switch_params
 from app.ds.resource_refs import numeric_code, parse_references
+from app.ds.sql_params import sql_params_with_arrays
 from app.mcp import graph_tools as graph
 
 
@@ -129,7 +130,10 @@ def portable(data: dict, inspected: tuple, name: str) -> tuple[list[Step], str, 
     for code, generated in zip(order, json.loads(fields['taskDefinitionJson']), strict=True):
         row = tasks[code]
         _check_fields(row, generated, identity | {'taskParams'})
-        if not _equal(plugin_params(row, parents), plugin_params(generated, parents)):
+        original = plugin_params(row, parents)
+        if row['taskType'] == 'SQL':
+            original = sql_params_with_arrays(original)
+        if not _equal(original, plugin_params(generated, parents)):
             raise Unsupported
     for edge in data['processTaskRelationList']:
         _check_fields(edge, {'name': '', 'conditionType': 'NONE'},
