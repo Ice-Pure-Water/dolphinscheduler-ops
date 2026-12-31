@@ -88,6 +88,17 @@ class WorkflowSummary(BaseModel):
     parametersIncluded: bool = False
 
 
+class TaskImpact(BaseModel):
+    projectCode: str
+    definitionCode: str
+    definitionVersion: int | str | None
+    task: TaskSummary
+    directUpstream: list[str]
+    directDownstream: list[str]
+    allUpstream: list[str]
+    allDownstream: list[str]
+
+
 class InstanceSummary(BaseModel):
     id: str | int | None = None
     name: str | None = None
@@ -516,6 +527,8 @@ def _definition_summary(payload: Any, project_code: str, definition_code: str) -
     for item in task_rows:
         if not isinstance(item, dict):
             raise ToolError("DS 工作流任务列表含无法识别记录。")
+        if str(item.get("projectCode", project_code)) != project_code:
+            raise ToolError("任务所属项目不一致。")
         raw_code = item.get("code")
         code = _catalog_code(raw_code, "工作流任务")
         if code in task_codes:
@@ -536,18 +549,24 @@ def _definition_summary(payload: Any, project_code: str, definition_code: str) -
                 summary["shellSha256"] = sha256(params["rawScript"].strip().encode()).hexdigest()
         summary["configSha256"] = _config_digest(item)
         if task_type == "SWITCH":
-            params = item.get("taskParams") or {}
-            if isinstance(params, str):
-                params = json.loads(params)
-            switch = params.get("switchResult") or {}
-            if isinstance(switch, str):
-                switch = json.loads(switch)
-            targets = []
-            for branch in [switch, *switch.get("dependTaskList", [])]:
-                target = branch.get("nextNode", [])
-                targets.extend(str(v) for v in (target if isinstance(target, list) else [target])
-                               if str(v).isdecimal())
-            summary["switchTargets"] = targets
+            try:
+                params = item.get("taskParams") or {}
+                if isinstance(params, str):
+                    params = json.loads(params)
+                switch = params.get("switchResult") or {}
+                if isinstance(switch, str):
+                    switch = json.loads(switch)
+                targets = []
+                branches = switch.get("dependTaskList", [])
+                if not isinstance(branches, list):
+                    raise ToolError("SWITCH 分支列表结构无效。")
+                for branch in [switch, *branches]:
+                    target = branch.get("nextNode", [])
+                    targets.extend(str(v) for v in (target if isinstance(target, list) else [target])
+                                   if str(v).isdecimal())
+                summary["switchTargets"] = targets
+            except (ValueError, AttributeError, TypeError):
+                raise ToolError("SWITCH 分支配置无法解析。") from None
         tasks.append(summary)
     relations = []
     edges: set[tuple[str, str]] = set()
@@ -1035,6 +1054,63 @@ async def dolphinscheduler_get_workflow_summary(project_code: str, definition_co
         raise
 
 
+def _task_impact(payload: Any, project: str, definition: str, target: str) -> TaskImpact:
+    data = _data(payload)
+    root = data.get("processDefinition", data) if isinstance(data, dict) else None
+    if not isinstance(root, dict) or str(root.get("projectCode")) != project:
+        raise ToolError("无法核实工作流所属项目。")
+    if not isinstance(data.get("processTaskRelationList", data.get("relations", root.get("processTaskRelationList"))), list):
+        raise ToolError("缺少工作流依赖列表，无法分析影响范围。")
+    summary = _definition_summary(payload, project, definition)
+    tasks = {str(task.code): task for task in summary.tasks}
+    if target not in tasks:
+        raise ToolError("目标任务不在指定工作流中。")
+    parents = {code: set() for code in tasks}
+    children = {code: set() for code in tasks}
+    for edge in summary.relations:
+        source, dest = str(edge.preTaskCode), str(edge.postTaskCode)
+        if source != "0":
+            parents[dest].add(source)
+            children[source].add(dest)
+    try:
+        order = list(TopologicalSorter(parents).static_order())
+    except CycleError as exc:
+        raise ToolError("工作流存在循环依赖，无法分析影响范围。") from exc
+
+    def reachable(graph: dict[str, set[str]]) -> list[str]:
+        seen: set[str] = set()
+        queue = [target]
+        while queue:
+            for code in graph[queue.pop()] - seen:
+                seen.add(code)
+                queue.append(code)
+        return [code for code in order if code in seen]
+
+    return TaskImpact(projectCode=project, definitionCode=definition, definitionVersion=summary.definition.version,
+                      task=tasks[target], directUpstream=sorted(parents[target]), directDownstream=sorted(children[target]),
+                      allUpstream=reachable(parents), allDownstream=reachable(children))
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+async def dolphinscheduler_get_task_impact(project_code: str, definition_code: str, task_code: str) -> TaskImpact:
+    """查询当前工作流定义内任务的直接及全部上下游编码。仅分析静态依赖边，不预测分支执行或展开子工作流。"""
+    tool = "dolphinscheduler_get_task_impact"
+    try:
+        _require_numeric_id(project_code, "project_code")
+        _require_numeric_id(definition_code, "definition_code")
+        _require_numeric_id(task_code, "task_code")
+        payload = await _client().get_workflow_definition(project_code, definition_code)
+        result = _task_impact(payload, project_code, definition_code, task_code)
+    except DSClientError as exc:
+        _record_tool_audit(tool, f"error:{exc.code}")
+        raise ToolError(f"DS 任务影响分析失败（{exc.code}）") from exc
+    except ToolError:
+        _record_tool_audit(tool, "error:validation")
+        raise
+    _record_tool_audit(tool, "success")
+    return result
+
+
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def dolphinscheduler_list_workflow_instances(
     project_code: str,
@@ -1154,17 +1230,25 @@ async def dolphinscheduler_get_task_log(project_code: str, definition_code: str,
 
 async def _find_project_by_name(client: DolphinSchedulerClient, name: str) -> tuple[list[ProjectSummary], bool]:
     matches: list[ProjectSummary] = []
-    complete = False
+    seen: set[str] = set()
+    total = None
     for page_no in range(1, 21):
         payload = await client.list_projects(page_no, 50)
         page = _project_page(payload, page_no, 50)
-        matches.extend(item for item in page.items if item.name == name)
+        if page.total is None or (total is not None and page.total != total):
+            return matches, False
+        total = page.total
+        if len(page.items) != min(50, total - len(seen)):
+            return matches, False
+        for item in page.items:
+            if item.projectCode in seen or not item.name or not item.name.strip():
+                return matches, False
+            seen.add(item.projectCode)
+            if item.name == name:
+                matches.append(item)
         if page.complete and not page.hasMore:
-            complete = True
-            break
-        if not page.hasMore:
-            break
-    return matches, complete
+            return matches, len(seen) == total
+    return matches, False
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
@@ -1767,6 +1851,12 @@ async def dolphinscheduler_create_project(
             if not created_job:
                 if job.status == "succeeded" and job.project_code:
                     existing_code = str(job.project_code)
+                    # Release the database connection before reading the current account's catalog.
+                    session.close()
+                    matches, complete = await _find_project_by_name(client, clean_name)
+                    if not complete or len(matches) != 1 or matches[0].projectCode != existing_code:
+                        _record_tool_audit("dolphinscheduler_create_project", "error:replay_unverified")
+                        raise ToolError("当前账号无法唯一核实原项目，请核对项目目录；未重发创建请求。")
                     _record_tool_audit("dolphinscheduler_create_project", "idempotent_replay")
                     return ProjectCreateResponse(projectCode=existing_code, name=clean_name, created=False, verified=True, status="idempotent_replay")
                 raise ToolError("该项目创建幂等键已有未决作业；先回读作业和项目列表，不要重发创建。")

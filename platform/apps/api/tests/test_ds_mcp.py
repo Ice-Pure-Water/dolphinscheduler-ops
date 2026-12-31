@@ -31,6 +31,7 @@ def test_mcp_registers_named_reads_and_ds_acl_governed_write_tools():
         "dolphinscheduler_list_data_sources",
         "dolphinscheduler_list_workflow_definitions",
         "dolphinscheduler_get_workflow_summary",
+        "dolphinscheduler_get_task_impact",
         "dolphinscheduler_list_workflow_instances",
         "dolphinscheduler_get_workflow_instance",
         "dolphinscheduler_get_instance_tasks",
@@ -168,6 +169,9 @@ def test_create_project_is_idempotent_with_fake_ds_without_local_gate(monkeypatc
     second_payload = json.loads(second.content[0].text)
     assert second.is_error is False
     assert second_payload["status"] == "idempotent_replay"
+    fake_client.created = False
+    with pytest.raises(ToolError, match="无法唯一核实原项目"):
+        asyncio.run(mcp_module.server.call_tool("dolphinscheduler_create_project", args))
     assert fake_client.create_calls == 1
     fake_engine.dispose()
 
@@ -977,6 +981,7 @@ def test_http_entry_requires_api_key_on_health_and_normalizes_mcp_path(monkeypat
     import importlib
     from fastapi.testclient import TestClient
 
+    monkeypatch.setattr("app.mcp.runtime.RuntimeController.github_update_due", lambda self: False)
     monkeypatch.setenv("DS_MCP_HTTP_API_KEY", "entry-key")
     monkeypatch.delenv("DS_MCP_RUNTIME_CONFIG_FILE", raising=False)
     monkeypatch.setenv("DS_MCP_HTTP_PATH", "/mcp")
