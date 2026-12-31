@@ -1,5 +1,7 @@
 from pathlib import Path
 import os
+from threading import Lock
+from weakref import WeakSet
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
@@ -26,3 +28,16 @@ def make_engine(url: str = DATABASE_URL):
 
 engine = make_engine()
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+
+
+_schema_lock = Lock()
+_initialized = WeakSet()
+
+
+def ensure_schema(bind):
+    """Create missing MCP tables once per database engine, including on the first write."""
+    from app import models  # noqa: F401 - register all four tables before create_all
+    with _schema_lock:
+        if bind not in _initialized:
+            Base.metadata.create_all(bind)
+            _initialized.add(bind)

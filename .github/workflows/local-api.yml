@@ -1,4 +1,4 @@
-name: Skill CLI and local DS mock regression
+name: DS MCP and Skill regression
 
 on: [push, pull_request]
 
@@ -10,14 +10,37 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: '22'
       - name: Check Node CLI scripts
         run: for file in scripts/*.mjs; do node --check "$file" || exit; done
       - name: Exercise Skill CLI against local DS mock
         run: python3 tests/local_api_smoke.py
+      - name: Check local Markdown links and Skill assets
+        run: python3 tests/check_docs.py
+
+  mcp-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.13']
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+      PLATFORM_DATABASE_URL: 'sqlite:///:memory:'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@v7
+      - name: Verify dependencies and exercise MCP contracts
+        run: |
+          uv lock --check --project platform/apps/api
+          uv run --locked --project platform/apps/api pytest platform/apps/api/tests -q

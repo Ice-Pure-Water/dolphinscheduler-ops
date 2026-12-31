@@ -1,0 +1,138 @@
+"""Read definition fingerprints and project only exactly representable DS 3.2 creates."""
+from __future__ import annotations
+
+import json
+from graphlib import TopologicalSorter
+from typing import Any
+
+from app.ds.deployment import Step, definition_fields
+from app.ds.jobs import request_digest
+from app.mcp import graph_tools as graph
+
+
+class Unsupported(ValueError):
+    """The create contract cannot reproduce the supplied definition."""
+
+
+def _unique(items: list[tuple]) -> dict:
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError
+    return result
+
+
+def unpack(value: Any) -> Any:
+    return json.loads(value, object_pairs_hook=_unique) if isinstance(value, str) else value
+
+
+def _equal(a: Any, b: Any) -> bool:
+    # Do not silently convert true to 1, or 1.0 to 1.
+    return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(b, sort_keys=True, allow_nan=False)
+
+
+def _check_fields(row: dict, generated: dict, metadata: set[str]) -> None:
+    for field, value in row.items():
+        if field not in metadata and (field not in generated or not _equal(value, generated[field])):
+            raise Unsupported
+
+
+def inspect_definition(data: dict, node: graph.Node) -> tuple[dict, dict, list[str], dict]:
+    if not isinstance(data, dict) or 'data' in data:
+        raise ValueError
+    definition = graph._definition(data, node)
+    root, version, tasks, _ = definition
+    if not tasks or not isinstance(root.get('name'), str) or not root['name'].strip():
+        raise ValueError
+    if root.get('releaseState') not in ('OFFLINE', 'ONLINE'):
+        raise ValueError
+    if any(not isinstance(t.get('name'), str) or not t['name'].strip() for t in tasks.values()):
+        raise ValueError
+    if len({t['name'] for t in tasks.values()}) != len(tasks):
+        raise ValueError
+    for row in tasks.values():
+        if not isinstance(unpack(row['taskParams']), dict):
+            raise ValueError
+    _, edges = graph._structure(definition, node)
+    incoming = {code: set() for code in tasks}
+    for source, dest in edges:
+        incoming[dest].add(source)
+    if any(not sources or ('0' in sources and len(sources) > 1) for sources in incoming.values()):
+        raise ValueError
+    parents = {code: sorted(sources - {'0'}) for code, sources in incoming.items()}
+    order = list(TopologicalSorter(parents).static_order())
+    for row in data.get('processTaskRelationList', data.get('relations')):
+        if graph._version(row.get('processDefinitionVersion', version)) != version:
+            raise ValueError
+        for side in ('pre', 'post'):
+            task = tasks.get(str(row[side + 'TaskCode']))
+            ref = row.get(side + 'TaskVersion')
+            if ref is not None and task and 'version' in task and graph._version(ref) != graph._version(task['version']):
+                raise ValueError
+            if task is None and ref not in (None, '0', 0):
+                raise ValueError
+    return root, tasks, order, parents
+
+
+def portable(data: dict, inspected: tuple, name: str) -> tuple[list[Step], str, dict]:
+    """Rebuild using the real create serializer. Fail on every unrepresented field."""
+    root, tasks, order, parents = inspected
+    if set(data) != {'processDefinition', 'taskDefinitionList', 'processTaskRelationList'}:
+        raise Unsupported
+    if not name.strip() or name != name.strip() or len(name) > 200:
+        raise Unsupported
+    worker = tasks[order[0]].get('workerGroup', 'default')
+    if not isinstance(worker, str) or not worker.strip() or worker != worker.strip():
+        raise Unsupported
+    options = dict(description=root.get('description', ''), global_params=unpack(root.get('globalParams', [])),
+                   timeout=root.get('timeout', 0), execution_type=root.get('executionType', 'PARALLEL'))
+    if not isinstance(options['global_params'], list) or type(options['timeout']) is not int:
+        raise Unsupported
+    if 'locations' in root:
+        points = graph._rows(unpack(root['locations']), 100)
+        if len(points) != len(order) or any(set(p) != {'taskCode', 'x', 'y'} for p in points):
+            raise Unsupported
+        options['task_layout'] = {graph._code(p['taskCode']): {'x': p['x'], 'y': p['y']} for p in points}
+    steps = []
+    for code in order:
+        row = tasks[code]
+        params = unpack(row['taskParams'])
+        if row['taskType'] not in ('SHELL', 'SQL', 'SUB_PROCESS'):
+            raise Unsupported
+        shell = row['taskType'] == 'SHELL'
+        steps.append(Step(id=code, dependencies=parents[code], name=row['name'], task_type=row['taskType'],
+                          description=row.get('description', ''), command=params.get('rawScript') if shell else None,
+                          task_params=None if shell else params, environment_code=row.get('environmentCode', -1),
+                          fail_retry_times=row.get('failRetryTimes', 0), fail_retry_interval=row.get('failRetryInterval', 1)))
+    fields = definition_fields(name, steps, [int(c) for c in order], worker, **options)
+    # Only server-controlled identity, author and timestamp fields are regenerated.
+    identity = {'id', 'code', 'projectCode', 'version', 'userId', 'createTime', 'updateTime'}
+    _check_fields(root, {k: fields[k] for k in ('description', 'timeout', 'executionType')},
+                  identity | {'name', 'releaseState', 'globalParams', 'locations'})
+    for code, generated in zip(order, json.loads(fields['taskDefinitionJson']), strict=True):
+        row = tasks[code]
+        _check_fields(row, generated, identity | {'taskParams'})
+        if not _equal(unpack(row['taskParams']), unpack(generated['taskParams'])):
+            raise Unsupported
+    for edge in data['processTaskRelationList']:
+        _check_fields(edge, {'name': '', 'conditionType': 'NONE'},
+                      {'id', 'projectCode', 'processDefinitionCode', 'processDefinitionVersion',
+                       'createTime', 'updateTime', 'preTaskCode', 'postTaskCode', 'preTaskVersion',
+                       'postTaskVersion', 'conditionParams'})
+        if not _equal(unpack(edge.get('conditionParams', {})), {}):
+            raise Unsupported
+    return steps, worker, options
+
+
+def snapshot(data: dict, node: graph.Node) -> dict:
+    root, tasks, order, parents = inspect_definition(data, node)
+    edges = data.get('processTaskRelationList', data.get('relations'))
+    return dict(format='ds-structure-v1', projectCode=node[0], definitionCode=node[1],
+                version=graph._version(root['version']), releaseState=root['releaseState'],
+                definitionDigest=request_digest(data), metadataDigest=request_digest(root),
+                tasks=[dict(code=c, taskType=tasks[c]['taskType'] if tasks[c]['taskType'] in
+                            {'SQL', 'SHELL', 'SPARK', 'SUB_PROCESS', 'DEPENDENT', 'SWITCH', 'HTTP',
+                             'PYTHON', 'DATAX', 'CONDITIONS'} else 'OTHER',
+                            dependencies=parents[c], digest=request_digest(tasks[c])) for c in order],
+                relations=[dict(preTaskCode=str(edge['preTaskCode']), postTaskCode=str(edge['postTaskCode']),
+                                digest=request_digest(edge)) for edge in edges],
+                redacted=True, executable=False)

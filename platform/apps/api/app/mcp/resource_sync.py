@@ -62,20 +62,6 @@ def _manifest(target_dir: str, files: list[TextFile], policy: PolicySettings) ->
 
 
 class _SyncResource(ResourceDeployment):
-    # ResourceDeployment rechecks identity just before dispatch. Also bind that
-    # lookup to the approved content, including edits during contract discovery.
-    expected: tuple[str, str] | None = None
-
-    async def _find(self, parent: str) -> dict[str, Any] | None:
-        row = await super()._find(parent)
-        if row and (row.get("directory") or row.get("isDirectory") or row.get("type", "FILE") != "FILE"):
-            raise ToolError("目标不是 FILE 文本资源")
-        if self.job_id and self.expected is not None:
-            if not row or (str(row.get("id")), sha256((await self._content()).encode()).hexdigest()) != self.expected:
-                raise ToolError("写前资源基线已变化，请重新预览")
-            self.expected = None  # The next lookup is post-write verification.
-        return row
-
     async def plan(self, content: str, sync: bool) -> dict[str, Any]:
         row = await self._find(self.path.rsplit("/", 1)[0])
         after = sha256(content.encode()).hexdigest()
@@ -86,7 +72,6 @@ class _SyncResource(ResourceDeployment):
             if not resource_id:
                 raise ToolError("无法核实已有资源 ID")
             before = sha256((await self._content()).encode()).hexdigest()
-            self.expected = (resource_id, before)
             action = "skip" if before == after else ("update" if sync else "conflict")
         return {"path": self.path, "resourceId": resource_id, "beforeSha256": before,
                 "sha256": after, "action": action}
@@ -171,7 +156,9 @@ async def _run(client: Callable[[], DolphinSchedulerClient], sync: bool, project
                     raise ToolError("跳过项基线变化")
                 continue
             update = item["action"] == "update"
-            written = await resource.write_text(entry.content, update=update)
+            written = await resource.write_text(entry.content, update=update,
+                                                expected_sha256=item["beforeSha256"],
+                                                expected_resource_id=item["resourceId"])
             if (written.get("verified") is not True or written.get("sha256") != item["sha256"]
                     or written.get("path") != item["path"]
                     or (update and written.get("resourceId") != item["resourceId"])):

@@ -23,7 +23,7 @@ python3 scripts/run_with_keychain_token.py check-workflow \
 
 ## 每次任务的固定顺序
 
-0. **刷新 Skill 源码**：在 Git 管理的 Skill checkout 中运行 `python3 scripts/update_checkout.py`。部署会在每日首次 HTTP MCP 请求时检查 GitHub `main` 并自动快进；stdio MCP 启动器与 Skill 安装器也会检查。若更新器报告已更新，重新读取本 Skill 后再继续。目录不是 Git checkout 或有本地改动时，按更新器错误停止并处理部署目录，不覆盖改动。
+0. **刷新 Skill 源码**：在 Git 管理的 Skill checkout 中运行 `python3 scripts/update_checkout.py`。部署会在每日首次 HTTP MCP 业务请求时检查 GitHub `main` 并自动快进；stdio MCP 启动器与 Skill 安装器也会检查。若更新器报告已更新，重新读取本 Skill 后再继续。目录不是 Git checkout 或有本地改动时，按更新器错误停止并处理部署目录，不覆盖改动。
 1. **确认目标**：读取 DS 地址、版本、Token 用户、项目和工作流的唯一 code/id。名称只用于搜索，写操作必须绑定稳定标识。
 2. **读取基线**：读取工作流定义、Task、依赖、版本、发布状态、调度和活动实例。分页必须读到 `complete=true` 且 `hasMore=false`。
 3. **判断权限**：确认当前 DS 账号的 ACL 和本次动作授权。客户端权限、GitHub 权限和 DS 权限分开判断。
@@ -59,7 +59,14 @@ MCP 不绑定 Codex。Codex、Pi、Claude Code、Cursor、Data Loop 和其他兼
 
 不使用任意 REST passthrough，不根据 HTTP GET 机械判断安全，不把工作流预览描述成已执行。
 
+先用 `dolphinscheduler_get_task_capabilities` 判断新建和更新字段范围。需要追踪异步写入时按原 trigger 查询，禁止因未关联到实例直接重新启动。日志使用 `nextSkipLineNum` 续读。分页 `complete=false` 且 `hasMore=false` 表示未核实，不能按完整目录执行写入。
+
+工作流快照和导入规则见 `docs/workflow-tools.md`。运行监控和实例对比见 `docs/instance-tools.md`。资源目录与环境核验见 `docs/operations-upgrade.md`。
+
 ## 写操作门禁
+
+CLI 写操作先预览，取得针对本次操作的明确授权后才可使用 `--apply true`。禁止给未确认的批处理脚本统一追加执行开关。
+
 
 发布、调度、运行、重跑、补数、停止、删除、资源写入和项目创建都需要精确授权。执行前必须有：
 

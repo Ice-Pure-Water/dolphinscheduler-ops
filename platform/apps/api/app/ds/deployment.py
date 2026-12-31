@@ -5,7 +5,7 @@ import asyncio
 import json
 import re
 from datetime import datetime, timedelta
-from typing import Any, Literal
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -15,7 +15,10 @@ from sqlalchemy import select
 from app.ds.client import DSClientError
 from app.ds.definition_diff import validate_definition_structure
 from app.ds.jobs import create_change_set, create_job, record_tool_call, request_digest, transition_job
-from app.ds.task_types import TaskTypeContract, TaskTypeError, TaskTypeRegistry
+from app.ds.task_types import (
+    PATCH_FIELDS, SINGLE_PATCH_FIELDS, VERIFIED_DS_VERSION, CreateTaskType, UpdateTaskType,
+    TaskTypeContract, TaskTypeError, TaskTypeRegistry,
+)
 from app.models import AgentJob, ToolCall, now
 
 
@@ -24,7 +27,7 @@ class Step(BaseModel):
     id: str = Field(min_length=1, max_length=200)
     name: str = Field(min_length=1, max_length=200)
     dependencies: list[str]
-    task_type: Literal['SHELL', 'SQL', 'SUB_PROCESS'] = 'SHELL'
+    task_type: CreateTaskType = 'SHELL'
     command: str | None = Field(default=None, max_length=65536)
     description: str = ""
     environment_code: int = Field(default=-1, ge=-1, strict=True)
@@ -36,12 +39,17 @@ class Step(BaseModel):
 class TaskParamsUpdate(BaseModel):
     model_config = ConfigDict(extra='forbid')
     task_code: str = Field(pattern=r'^[1-9][0-9]*$')
-    task_type: Literal['SHELL', 'SQL', 'SUB_PROCESS', 'SPARK', 'SWITCH']
+    task_type: UpdateTaskType
     patch: dict[str, Any]
     recreate_task_code: bool = False
 
 
 _TASK_PARAM_SCHEMAS = {
+    'PYTHON': {
+        'type': 'object', 'required': ['rawScript'], 'additionalProperties': False,
+        'properties': {'rawScript': {'type': 'string'}, 'localParams': {'type': 'array'},
+                       'resourceList': {'type': 'array'}},
+    },
     'SHELL': {
         'type': 'object', 'required': ['rawScript'], 'additionalProperties': False,
         'properties': {'rawScript': {'type': 'string'}, 'localParams': {'type': 'array'},
@@ -83,8 +91,8 @@ _TASK_PARAM_SCHEMAS = {
 
 
 def _task_registry() -> TaskTypeRegistry:
-    return TaskTypeRegistry('3.2.0', [
-        TaskTypeContract('3.2.0', kind, schema, verification='verified', write_enabled=True,
+    return TaskTypeRegistry(VERIFIED_DS_VERSION, [
+        TaskTypeContract(VERIFIED_DS_VERSION, kind, schema, verification='verified', write_enabled=True,
                          writable_paths=('taskParams',))
         for kind, schema in _TASK_PARAM_SCHEMAS.items()
     ])
@@ -131,6 +139,8 @@ def validate_task_params(task_type: str, params: dict[str, Any]) -> dict[str, An
         _task_registry().validate_write(task_type, params)
     except TaskTypeError as exc:
         raise ToolError(f'{task_type} task_params 校验失败：{exc}') from exc
+    if task_type == 'PYTHON' and (not params['rawScript'].strip() or len(params['rawScript']) > 65536):
+        raise ToolError('PYTHON rawScript 必须为 1–65536 字符的非空脚本')
     if task_type == 'SQL' and (not params['sql'].strip() or params['datasource'] <= 0):
         raise ToolError('SQL task_params.sql 不能为空，datasource 必须为正整数')
     if task_type == 'SUB_PROCESS' and (params['processDefinitionCode'] <= 0 or
@@ -148,7 +158,35 @@ def task_params_for_step(step: Step) -> dict[str, Any]:
         if step.command is not None or not isinstance(step.task_params, dict):
             raise ToolError(f'{step.task_type} 步骤必须通过 task_params 配置，不能使用 SHELL command')
         params = step.task_params
-    return validate_task_params(step.task_type, params)
+    checked = validate_task_params(step.task_type, params)
+    if step.task_type == 'SPARK':
+        # Creating a new task is stricter than preserving fields of an existing task.
+        program = checked.get('programType')
+        jar = checked.get('mainJar', {})
+        filename = jar.get('resourceName')
+        if (set(checked) - set(_TASK_PARAM_SCHEMAS['SPARK']['properties']) or
+                program not in ('JAVA', 'SCALA', 'PYTHON') or checked['deployMode'] not in ('client', 'cluster') or
+                not isinstance(filename, str) or not filename.startswith(('/', 'hdfs://', 's3a://')) or
+                '..' in filename.split('/') or not filename.endswith('.py' if program == 'PYTHON' else '.jar') or
+                set(jar) - {'id', 'resourceName'} or ('id' in jar and (type(jar['id']) is not int or jar['id'] <= 0)) or
+                (program != 'PYTHON' and not checked['mainClass'].strip()) or
+                any(checked.get(key) for key in ('rawScript', 'sqlExecutionType', 'others'))):
+            raise ToolError('SPARK 创建仅支持文件型 JAVA/SCALA/PYTHON 和明确的 mainJar.resourceName、deployMode、mainClass')
+        for field in ('numExecutors', 'driverCores', 'executorCores'):
+            if field in checked and checked[field] <= 0:
+                raise ToolError('SPARK 执行器和核心数必须为正数')
+        for field in ('driverMemory', 'executorMemory'):
+            if field in checked and not re.fullmatch(r'[1-9][0-9]*[mMgG]', checked[field]):
+                raise ToolError('SPARK 内存参数须带 m 或 g 单位')
+    if step.task_type in ('SPARK', 'PYTHON'):
+        from app.ds.resource_refs import parse_references
+        try:
+            refs = parse_references({'taskParams': checked})
+        except ValueError:
+            raise ToolError('任务资源引用格式无效') from None
+        if refs.id_only:
+            raise ToolError('创建任务须提供资源完整路径')
+    return checked
 
 
 class Schedule(BaseModel):
@@ -225,6 +263,99 @@ async def pages(fetch, key):
         if len(batch) != 100 or len(rows) > total:
             break
     raise ToolError('DS 分页不完整或总数变化')
+
+
+def _require_explicit_repin(before: dict, patch: dict) -> None:
+    if ('processDefinitionVersion' in before and 'processDefinitionCode' in patch
+            and patch['processDefinitionCode'] != before.get('processDefinitionCode')
+            and 'processDefinitionVersion' not in patch):
+        raise ToolError('SUB_PROCESS 更换已固定版本的目标时必须显式指定 processDefinitionVersion')
+
+
+def _subprocess_params(task: dict) -> dict:
+    params = task.get('taskParams')
+    if isinstance(params, str):
+        try:
+            params = json.loads(params)
+        except ValueError:
+            raise ToolError('SUB_PROCESS 参数不是有效 JSON') from None
+    if not isinstance(params, dict):
+        raise ToolError('SUB_PROCESS 参数无效')
+    return params
+
+
+async def _verify_children(client, project: str, owner: str, bindings: list[dict], *, check_graph=False) -> None:
+    """Validate final target/version pairs. Rebuild the read cache for each pre-dispatch check."""
+    pins = {}
+    for params in bindings:
+        code = params.get('processDefinitionCode')
+        if type(code) is not int or not 1 <= code < 2**63:
+            raise ToolError('SUB_PROCESS 目标编号无效')
+        version = params.get('processDefinitionVersion')
+        if 'processDefinitionVersion' in params and (type(version) is not int or not 1 <= version < 2**31):
+            raise ToolError('SUB_PROCESS 目标工作流版本无效')
+        key = str(code)
+        if version is not None and pins.get(key) not in (None, version):
+            raise ToolError('SUB_PROCESS 同一目标存在不一致的版本绑定')
+        pins[key] = version or pins.get(key)
+    pending = list(pins)
+    seen = set()
+    while pending:
+        code = pending.pop()
+        if code == owner:
+            raise ToolError('SUB_PROCESS 引用将形成循环')
+        if code in seen:
+            continue
+        if not re.fullmatch('[1-9][0-9]{0,18}', code):
+            raise ToolError('SUB_PROCESS 目标编号无效')
+        seen.add(code)
+        try:
+            doc = (await client.get_workflow_definition(project, code))['data']
+            target = doc['processDefinition']
+            if str(target.get('code')) != code or str(target.get('projectCode')) != project:
+                raise ToolError('SUB_PROCESS 目标工作流不属于当前项目')
+            pin = pins.get(code)
+            if pin is not None:
+                if target.get('releaseState') != 'ONLINE' or str(target.get('version')) != str(pin):
+                    raise ToolError('SUB_PROCESS 只能绑定同项目当前 ONLINE 版本')
+                versions = await pages(lambda n: client.list_workflow_versions(project, code, n, 100), 'version')
+                if any(str(row.get('code')) != code or str(row.get('projectCode', project)) != project
+                       for row in versions):
+                    raise ToolError('SUB_PROCESS 版本历史身份不匹配')
+                if not any(str(row['version']) == str(pin) for row in versions):
+                    raise ToolError('SUB_PROCESS 目标版本不在完整版本历史中，拒绝绑定')
+            if check_graph:
+                if not isinstance(doc['taskDefinitionList'], list):
+                    raise ToolError('子流程依赖无法完整核验')
+                for task in doc['taskDefinitionList']:
+                    kind = task.get('taskType')
+                    if not isinstance(kind, str) or not kind:
+                        raise ToolError('子流程依赖缺少任务类型，拒绝写入')
+                    if kind == 'SUB_PROCESS':
+                        pending.append(str(_subprocess_params(task)['processDefinitionCode']))
+        except (DSClientError, KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise ToolError('SUB_PROCESS 目标工作流或子流程依赖无法完整核验') from exc
+
+
+async def verify_subprocess_bindings(client, project_code: str, definition_code: str,
+                                     current: dict, proposed: dict) -> None:
+    """Validate child bindings in a full definition preview, without any write."""
+    if not all(isinstance(doc.get('taskDefinitionList', []), list) for doc in (current, proposed)):
+        raise ToolError('子流程预览缺少有效的任务列表')
+    previous = {str(t.get('code')): t for t in current.get('taskDefinitionList', [])
+                if isinstance(t, dict) and t.get('taskType') == 'SUB_PROCESS'}
+    bindings = []
+    for task in proposed.get('taskDefinitionList', []):
+        if not isinstance(task, dict) or task.get('taskType') != 'SUB_PROCESS':
+            continue
+        params = _subprocess_params(task)
+        old = previous.get(str(task.get('code')))
+        if old is not None:
+            before = _subprocess_params(old)
+            if 'processDefinitionVersion' in before and 'processDefinitionVersion' not in params:
+                raise ToolError('SUB_PROCESS 预览不允许隐式解除固定版本')
+        bindings.append(params)
+    await _verify_children(client, project_code, definition_code, bindings, check_graph=True)
 
 
 def definition_fields(name, steps, codes, worker, *, description='', global_params=None, timeout=0,
@@ -552,24 +683,6 @@ class Deployment:
         return dict(tool=self.tool, project=self.project, code=self.code, name=self.name,
                     version=self.version, **options)
 
-    async def _verify_subprocess_targets(self, steps):
-        for step in steps:
-            if step.task_type != 'SUB_PROCESS':
-                continue
-            target_code = str(step.task_params['processDefinitionCode'])
-            if not target_code.isdecimal() or target_code == self.code:
-                raise ToolError('SUB_PROCESS 必须引用同项目中的其他有效工作流')
-            try:
-                response = await self.client.get_workflow_definition(self.project, target_code)
-                target = response['data']['processDefinition']
-            except (DSClientError, KeyError, TypeError) as exc:
-                raise ToolError('SUB_PROCESS 目标工作流读取失败，拒绝创建') from exc
-            if str(target.get('code')) != target_code or str(target.get('projectCode')) != self.project:
-                raise ToolError('SUB_PROCESS 目标工作流不属于当前项目，拒绝创建')
-            version = step.task_params.get('processDefinitionVersion')
-            if version is not None and int(version) < 1:
-                raise ToolError('SUB_PROCESS processDefinitionVersion 必须为正整数')
-
     async def create(self, steps, worker, *, description='', global_params=None, timeout=0,
                      execution_type='PARALLEL', task_layout=None):
         self.scope = self.name
@@ -583,7 +696,8 @@ class Deployment:
                 'taskDefinitionList': json.loads(fields['taskDefinitionJson']),
                 'processTaskRelationList': json.loads(fields['taskRelationJson'])}):
             raise ToolError('待创建工作流 DAG 结构异常，拒绝创建')
-        await self._verify_subprocess_targets(steps)
+        children = [step.task_params for step in steps if step.task_type == 'SUB_PROCESS']
+        await _verify_children(self.client, self.project, self.code, children)
         await self.client.check_deployment_contract('genTaskCodeList', {'genNum'})
         await self.client.check_deployment_contract('createProcessDefinition', set(fields))
         existing = await self.find()
@@ -611,6 +725,7 @@ class Deployment:
         if await self.find():
             raise ToolError('同名工作流已出现')
         try:
+            await _verify_children(self.client, self.project, self.code, children)
             created = await self.send('createProcessDefinition', fields)
         except DSClientError:
             try:
@@ -628,53 +743,6 @@ class Deployment:
         verify_definition(data, fields)
         self.finish(True)
         return {**self.result(root), 'created': True}
-
-    async def _check_subprocess_target_version(self, target_code: Any, target_version: Any) -> None:
-        if (isinstance(target_code, bool) or not str(target_code).isdecimal()
-                or isinstance(target_version, bool) or not isinstance(target_version, int) or target_version < 1):
-            raise ToolError('SUB_PROCESS 目标工作流版本无效')
-        response = await self.client.get_workflow_definition(self.project, str(target_code))
-        target = response.get('data', response).get('processDefinition') or {}
-        if (str(target.get('code')) != str(target_code)
-                or str(target.get('projectCode')) != self.project
-                or target.get('releaseState') != 'ONLINE'
-                or int(target.get('version', 0)) != target_version):
-            raise ToolError('SUB_PROCESS 只能绑定同项目当前 ONLINE 版本')
-        versions = await pages(
-            lambda page_no: self.client.list_workflow_versions(self.project, str(target_code), page_no, 100),
-            'version')
-        if not any(int(row.get('version', 0)) == target_version for row in versions):
-            raise ToolError('SUB_PROCESS 目标版本不在完整版本历史中，拒绝更新引用')
-
-    async def _check_subprocess_target(self, target_code: Any) -> None:
-        pending = [str(target_code)]
-        seen = set()
-        while pending:
-            code = pending.pop()
-            if code == self.code:
-                raise ToolError('SUB_PROCESS 引用将形成循环')
-            if code in seen:
-                continue
-            if not code.isdecimal():
-                raise ToolError('SUB_PROCESS 目标编号无效')
-            seen.add(code)
-            try:
-                response = await self.client.get_workflow_definition(self.project, code)
-                doc = response['data']
-                target = doc['processDefinition']
-                if str(target.get('code')) != code or str(target.get('projectCode')) != self.project:
-                    raise ToolError('SUB_PROCESS 目标工作流不属于当前项目')
-                for task in doc['taskDefinitionList']:
-                    task_type = task.get('taskType')
-                    if not isinstance(task_type, str) or not task_type:
-                        raise ToolError('子流程依赖缺少任务类型，拒绝写入')
-                    if task_type == 'SUB_PROCESS':
-                        params = task.get('taskParams')
-                        if isinstance(params, str):
-                            params = json.loads(params)
-                        pending.append(str(params['processDefinitionCode']))
-            except (DSClientError, KeyError, TypeError, ValueError) as exc:
-                raise ToolError('子流程依赖无法完整核验，拒绝写入') from exc
 
     async def _get_task_detail(self, task_code: str) -> dict[str, Any]:
         try:
@@ -836,6 +904,8 @@ class Deployment:
         try:
             if await self.snapshot() != (root, schedule):
                 raise ToolError('替换任务前工作流或调度变化')
+            children = [replacements[item.task_code] for item in updates if item.task_type == 'SUB_PROCESS']
+            await _verify_children(self.client, self.project, self.code, children, check_graph=True)
             result = await self.send('updateProcessDefinition', fields, self.code)
         except DSClientError as exc:
             try:
@@ -943,20 +1013,11 @@ class Deployment:
             raise ToolError('当前 DAG 结构异常，拒绝更新')
         task_by_code = {str(task.get('code')): task for task in source_tasks}
         changed: dict[str, dict[str, Any]] = {}
-        patch_allowlists = {
-            'SWITCH': {'remapTargets'},
-            'SHELL': {'rawScript', 'localParams', 'resourceList'},
-            'SQL': {'type', 'datasource', 'sqlType', 'sql', 'localParams', 'preStatements',
-                    'postStatements', 'resourceList', 'displayRows'},
-            'SUB_PROCESS': {'processDefinitionCode', 'processDefinitionVersion', 'localParams',
-                            'resourceList', 'runMode', 'varPool'},
-            'SPARK': {'mainArgs'},
-        }
         for update in updates:
             target = task_by_code.get(update.task_code)
             if target is None or str(target.get('taskType')) != update.task_type:
                 raise ToolError(f"任务 {update.task_code} 不存在或类型不匹配")
-            allowed = patch_allowlists[update.task_type]
+            allowed = PATCH_FIELDS[update.task_type]
             if not update.patch or not set(update.patch).issubset(allowed):
                 raise ToolError(f"{update.task_type} 参数 patch 为空或包含未允许字段")
             raw_params = target.get('taskParams', {})
@@ -984,12 +1045,11 @@ class Deployment:
                 raise ToolError('任务补丁未产生变化')
             validated = validate_task_params(update.task_type, next_params)
             if update.task_type == 'SUB_PROCESS':
-                await self._check_subprocess_target(validated['processDefinitionCode'])
-                if 'processDefinitionVersion' in update.patch:
-                    await self._check_subprocess_target_version(
-                        validated['processDefinitionCode'], validated['processDefinitionVersion'])
+                _require_explicit_repin(raw_params, update.patch)
             changed[update.task_code] = validated
 
+        children = [changed[item.task_code] for item in updates if item.task_type == 'SUB_PROCESS']
+        await _verify_children(self.client, self.project, self.code, children, check_graph=True)
         task_keys = ('id', 'code', 'name', 'version', 'description', 'projectCode', 'userId', 'taskType',
                      'taskParams', 'flag', 'isCache', 'taskPriority', 'workerGroup', 'environmentCode',
                      'failRetryTimes', 'failRetryInterval', 'timeoutFlag', 'timeoutNotifyStrategy', 'timeout',
@@ -1053,9 +1113,9 @@ class Deployment:
             if not any(str(edge.get("postTaskCode")) == target for edge in source_relations):
                 raise ToolError("单任务缺少入边")
             if (updates[0].task_type == 'SUB_PROCESS'
-                    and not set(updates[0].patch) <= {'processDefinitionCode', 'processDefinitionVersion'}):
+                    and not set(updates[0].patch) <= SINGLE_PATCH_FIELDS['SUB_PROCESS']):
                 raise ToolError('子流程单节点更新仅支持 processDefinitionCode/processDefinitionVersion')
-            if updates[0].task_type == 'SHELL' and 'resourceList' in updates[0].patch:
+            if updates[0].task_type == 'SHELL' and not set(updates[0].patch) <= SINGLE_PATCH_FIELDS['SHELL']:
                 raise ToolError('SHELL 单节点更新暂不支持资源绑定，请使用完整定义更新')
             operation = 'updateTaskDefinition_1'
             payload = next(t for t in task_payloads if str(t['code']) == target)
@@ -1074,12 +1134,11 @@ class Deployment:
         if operation == 'updateTaskDefinition_1':
             try:
                 await self._verify_task_owner(target, task_by_code[target])
-                if updates[0].task_type == 'SUB_PROCESS':
-                    await self._check_subprocess_target(changed[target]['processDefinitionCode'])
                 if await self.snapshot() != (root, schedule):
                     raise ToolError('单任务提交前工作流或调度变化')
             except DSClientError as exc:
                 raise ToolError(f'单任务更新前复核失败（{exc.code}），未提交写请求') from exc
+        await _verify_children(self.client, self.project, self.code, children, check_graph=True)
         try:
             result = await self.send(operation, fields, target)
         except DSClientError as exc:

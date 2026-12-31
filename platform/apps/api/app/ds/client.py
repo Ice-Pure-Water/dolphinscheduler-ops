@@ -12,6 +12,8 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from app.ds.transport import outbound
+
 
 class DSClientError(Exception):
     def __init__(self, code: str, message: str, status_code: int | None = None):
@@ -83,6 +85,7 @@ class DolphinSchedulerClient:
         self._token = settings.access_token
         self._transport = transport
         self._openapi: dict | None = None
+        self._openapi_at: float | None = None
         self._request_times: deque[float] = deque()
         self._budget_lock = threading.Lock()
 
@@ -91,6 +94,19 @@ class DolphinSchedulerClient:
         with self._budget_lock:
             cutoff = time.monotonic() - 60
             return 60 - sum(stamp > cutoff for stamp in self._request_times)
+
+    def request_budget(self) -> dict:
+        with self._budget_lock:
+            now = time.monotonic()
+            active = [stamp for stamp in self._request_times if now - stamp < 60]
+            retry = max(1, int(61 - (now - active[0]))) if len(active) >= 60 else 0
+            return {"remaining": 60 - len(active), "windowSeconds": 60, "limit": 60,
+                    "retryAfterSeconds": retry, "openapiCacheSeconds": 300,
+                    "openapiAgeSeconds": int(now - self._openapi_at) if self._openapi_at is not None else None}
+
+    def invalidate_openapi(self) -> None:
+        self._openapi = None
+        self._openapi_at = None
 
     def _claim_request(self) -> None:
         """Apply a per-client cap of 60 outbound calls per rolling minute."""
@@ -131,11 +147,11 @@ class DolphinSchedulerClient:
         }
 
     async def _get_openapi(self) -> dict:
-        if self._openapi is not None:
+        if self._openapi is not None and (self._openapi_at is None or time.monotonic() - self._openapi_at < 300):
             return self._openapi
         self._claim_request()
         try:
-            async with httpx.AsyncClient(
+            async with outbound(self,
                 timeout=httpx.Timeout(8.0, connect=3.0),
                 follow_redirects=False,
                 transport=self._transport,
@@ -162,6 +178,7 @@ class DolphinSchedulerClient:
         if not isinstance(document, dict) or not isinstance(document.get("info"), dict) or not isinstance(document.get("paths"), dict):
             raise DSClientError("invalid_openapi", "DS OpenAPI 缺少 info 或 paths 字段")
         self._openapi = document
+        self._openapi_at = time.monotonic()
         return document
 
     async def list_data_sources(self, page_no: int, page_size: int, search_val: str = "") -> dict:
@@ -176,6 +193,19 @@ class DolphinSchedulerClient:
         return await self._get_read_operation(
             "queryDataSourceListPaging", "/datasources", "/datasources", query,
         )
+
+    async def list_environments(self) -> dict:
+        path = "/environment/query-environment-list"
+        return await self._get_read_operation("queryAllEnvironmentList", path, path, {})
+
+    async def list_queues(self) -> dict:
+        return await self._get_read_operation("queryList", "/queues/list", "/queues/list", {})
+
+    async def test_data_source(self, source_id: int) -> dict:
+        if type(source_id) is not int or not 1 <= source_id < 2**31:
+            raise DSClientError("invalid_target", "数据源 ID 无效")
+        return await self._get_read_operation("connectionTest", "/datasources/{id}/connect-test",
+                                              f"/datasources/{source_id}/connect-test", {})
 
     async def list_tenants(self) -> dict:
         return await self._get_read_operation("queryTenantlist", "/tenants/list", "/tenants/list", {})
@@ -240,7 +270,7 @@ class DolphinSchedulerClient:
                                code=quote(definition_code, safe=""), version=version)
         self._claim_request()
         try:
-            async with httpx.AsyncClient(transport=self._transport, follow_redirects=False,
+            async with outbound(self, transport=self._transport, follow_redirects=False,
                                          timeout=15, headers={"token": self._token, "accept": "application/json"}) as client:
                 response = await client.get(self.base_url + path)
         except httpx.TimeoutException as exc:
@@ -346,7 +376,7 @@ class DolphinSchedulerClient:
         path = template.format(projectCode=project, code=target, id=target)
         self._claim_request()
         try:
-            async with httpx.AsyncClient(transport=self._transport, follow_redirects=False,
+            async with outbound(self, transport=self._transport, follow_redirects=False,
                                          timeout=15, headers={"token": self._token}) as client:
                 # DS 3.2 从请求参数绑定定义字段。创建和更新时将两个较大的 JSON 数组放入
                 # form body，避免触发 URI 长度限制或写入代理访问日志。
@@ -417,7 +447,7 @@ class DolphinSchedulerClient:
             raise DSClientError("contract_mismatch", "createProject 存在当前客户端未支持的必需参数")
         self._claim_request()
         try:
-            async with httpx.AsyncClient(
+            async with outbound(self,
                 timeout=httpx.Timeout(12.0, connect=3.0),
                 follow_redirects=False,
                 transport=self._transport,
@@ -466,7 +496,7 @@ class DolphinSchedulerClient:
             raise DSClientError("contract_mismatch", f"目标 DS 接口 {operation_id} 的必需查询参数与已审核契约不一致")
         self._claim_request()
         try:
-            async with httpx.AsyncClient(
+            async with outbound(self,
                 timeout=httpx.Timeout(12.0, connect=3.0),
                 follow_redirects=False,
                 transport=self._transport,
@@ -506,6 +536,7 @@ _DEPLOYMENT_OPERATIONS = {
     "switchProcessDefinitionVersion": ("get", _PROJECT + "/process-definition/{code}/versions/{version}"),
     "updateTaskDefinition_1": ("put", _PROJECT + "/task-definition/{code}"),
     "deleteProcessDefinitionByCode": ("delete", _PROJECT + "/process-definition/{code}"),
+    "createDirectory": ("post", "/resources/directory"),
     "onlineCreateResource": ("post", "/resources/online-create"),
     "updateResourceContent": ("put", "/resources/update-content"),
     "deleteResource": ("delete", "/resources"),
@@ -519,6 +550,10 @@ _DEPLOYMENT_OPERATIONS = {
 }
 
 _READ_ONLY_OPERATIONS = {
+    ("GET", "/projects/{projectCode}/process-instances/trigger", "queryProcessInstancesByTriggerCode"),
+    ("GET", "/environment/query-environment-list", "queryAllEnvironmentList"),
+    ("GET", "/queues/list", "queryList"),
+    ("GET", "/datasources/{id}/connect-test", "connectionTest"),
     ("GET", "/tenants/list", "queryTenantlist"),
     ("GET", "/worker-groups/all", "queryAllWorkerGroups"),
     ("GET", "/datasources", "queryDataSourceListPaging"),
@@ -529,13 +564,10 @@ _READ_ONLY_OPERATIONS = {
     ("GET", "/projects/{projectCode}/process-definition/{code}/tasks", "getNodeListByDefinitionCode"),
     ("GET", "/projects/{projectCode}/process-definition/{code}/versions", "queryProcessDefinitionVersions"),
     ("GET", "/projects/{projectCode}/task-definition/{code}/versions", "queryTaskDefinitionVersions"),
-    ("GET", "/projects/{projectCode}/process-instances/trigger", "queryProcessInstancesByTriggerCode"),
     ("GET", "/resources", "queryResourceListPaging"),
     ("GET", "/resources/list", "queryResourceList"),
     ("GET", "/resources/view", "viewResource"),
     ("GET", "/projects/{projectCode}/process-instances", "queryProcessInstanceList"),
-    ("GET", "/projects/{projectCode}/process-instances/trigger", "queryProcessInstancesByTriggerCode"),
-    ("GET", "/projects/{projectCode}/process-instances/trigger", "queryProcessInstancesByTriggerCode"),
     ("GET", "/projects/{projectCode}/process-instances/{id}", "queryProcessInstanceById"),
     ("GET", "/projects/{projectCode}/process-instances/{id}/tasks", "queryTaskListByProcessId"),
     ("GET", "/projects/{projectCode}/schedules", "queryScheduleListPaging"),

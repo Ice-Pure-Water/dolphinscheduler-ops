@@ -22,6 +22,8 @@ from typing import Any
 
 MIN_REQUEST_BODY_SIZE = 1024
 MAX_REQUEST_BODY_SIZE = 16 * 1024 * 1024
+UPDATE_DRAIN_SECONDS = 2.0
+UPDATE_RETRY_SECONDS = 60.0
 
 
 def _strict_bool(value: Any, name: str, default: bool) -> bool:
@@ -55,6 +57,8 @@ class RuntimeController:
         self._update_lock = threading.Lock()
         self._update_gate = asyncio.Lock()
         self._last_update_check = 0.0
+        self._retry_after = 0.0  # monotonic deadline for the next eligible request
+        self._deferred_updates = 0
         self._update_status: dict[str, Any] = {"status": "not_checked"}
         self._active_requests = 0
         self._restart_pending = False
@@ -120,16 +124,64 @@ class RuntimeController:
         return self._update_gate
 
     def github_update_due(self) -> bool:
-        with self._update_lock:
+        with self._lock:
+            if self._retry_after:
+                return time.monotonic() >= self._retry_after
             return time.time() - self._last_update_check >= 24 * 60 * 60
+
+    async def wait_until_idle(self) -> bool:
+        try:
+            async with asyncio.timeout(UPDATE_DRAIN_SECONDS):
+                while self.active_requests():
+                    await asyncio.sleep(0.05)
+        except TimeoutError:
+            return False
+        return True
+
+    async def update_when_idle(self, *, force: bool = False) -> bool:
+        """Called under update_gate. A deferred push remains due even after a recent daily check."""
+        started = time.monotonic()
+        with self._lock:
+            if self._retry_after > started:
+                return False
+            retry = bool(self._retry_after)
+            self._update_status = {"status": "draining", "startedAt": time.time(),
+                                   "trigger": "webhook" if force else "retry" if retry else "daily"}
+        try:
+            if not await self.wait_until_idle():
+                with self._lock:
+                    self._retry_after = time.monotonic() + UPDATE_RETRY_SECONDS
+                    self._deferred_updates += 1
+                    self._update_status.update(status="deferred", reason="active_requests",
+                                               retryAt=time.time() + UPDATE_RETRY_SECONDS)
+                return False
+            with self._lock:
+                self._retry_after = 0.0
+                self._update_status["status"] = "checking"
+            # Cancelling an HTTP handler cannot stop a subprocess running in a thread.
+            # Keep admission closed until that thread finishes touching the checkout.
+            worker = asyncio.create_task(asyncio.to_thread(self.check_github_update_daily, force=force or retry))
+            try:
+                return await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                await worker
+                raise
+        finally:
+            with self._lock:
+                if self._update_status["status"] == "draining":
+                    self._update_status.update(status="deferred", reason="cancelled", retryAt=time.time())
+                    self._retry_after = time.monotonic()
+                    self._deferred_updates += 1
+                self._update_status["durationMs"] = round(1000 * (time.monotonic() - started), 2)
 
     def check_github_update_daily(self, *, force: bool = False) -> bool:
         """Check and fast-forward daily, or immediately for a verified GitHub push."""
         now = time.time()
         with self._update_lock:
-            if not force and now - self._last_update_check < 24 * 60 * 60:
-                return False
-            self._last_update_check = now
+            with self._lock:
+                if not force and now - self._last_update_check < 24 * 60 * 60:
+                    return False
+                self._last_update_check = now
             root = Path(__file__).resolve().parents[5]
             updater = root / "scripts" / "update_checkout.py"
             try:
@@ -141,23 +193,21 @@ class RuntimeController:
                     check=False,
                 )
                 payload = json.loads(result.stdout) if result.stdout.strip() else {}
-                if result.returncode != 0 or payload.get("ok") is not True:
+                if result.returncode != 0 or not isinstance(payload, dict) or payload.get("ok") is not True:
                     reason = payload.get("error") if isinstance(payload, dict) else None
                     with self._lock:
-                        self._update_status = {"status": "check_failed", "reason": str(reason or "update check failed")[:200]}
+                        self._update_status.update(status="check_failed", reason=str(reason or "update check failed")[:200])
                     return False
                 changed = payload.get("updated") is True
                 with self._lock:
-                    self._update_status = {
-                        "status": "updated" if changed else "current",
-                        "commit": payload.get("current"),
-                    }
+                    self._update_status.update(status="updated" if changed else "current",
+                                               commit=payload.get("current"))
                     if changed:
                         self._restart_pending = True
                 return changed
             except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
                 with self._lock:
-                    self._update_status = {"status": "check_failed", "reason": type(exc).__name__}
+                    self._update_status.update(status="check_failed", reason=type(exc).__name__)
                 return False
 
     def restart_pending(self) -> bool:
@@ -197,7 +247,9 @@ class RuntimeController:
             errors = self._errors
             last_error = self._last_error
             last_reload_at = self._last_reload_at
-            update_status = dict(self._update_status)
+            update_status = dict(self._update_status, activeRequests=self._active_requests,
+                                 deferredCount=self._deferred_updates, restartPending=self._restart_pending,
+                                 lastCheckAt=self._last_update_check or None)
         p95 = 0.0
         if durations:
             ordered = sorted(durations)

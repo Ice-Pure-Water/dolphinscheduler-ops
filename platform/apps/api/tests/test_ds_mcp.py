@@ -12,6 +12,8 @@ from app.mcp import server as mcp_module
 def test_mcp_registers_named_reads_and_ds_acl_governed_write_tools():
     names = {tool.name for tool in asyncio.run(mcp_module.server.list_tools())}
     write_tools = {
+        "dolphinscheduler_create_resource_directory",
+        "dolphinscheduler_import_workflow_definition",
         "dolphinscheduler_batch_upload_resources",
         "dolphinscheduler_sync_resource_directory",
         "dolphinscheduler_create_project",
@@ -28,6 +30,33 @@ def test_mcp_registers_named_reads_and_ds_acl_governed_write_tools():
         "dolphinscheduler_delete_resource",
     }
     read_tools = {
+        "dolphinscheduler_snapshot_workflow",
+        "dolphinscheduler_export_workflow_definition",
+        "dolphinscheduler_validate_workflow_definition",
+        "dolphinscheduler_search_workflows",
+        "dolphinscheduler_batch_get_workflow_summary",
+        "dolphinscheduler_get_workflow_change_history",
+        "dolphinscheduler_get_workflow_lineage",
+        "dolphinscheduler_get_resource_references",
+        "dolphinscheduler_compare_resource_directory",
+        "dolphinscheduler_get_resource_checksum",
+        "dolphinscheduler_wait_workflow_instance",
+        "dolphinscheduler_track_trigger",
+        "dolphinscheduler_get_failed_tasks",
+        "dolphinscheduler_get_instance_timeline",
+        "dolphinscheduler_get_critical_path",
+        "dolphinscheduler_analyze_runtime_trend",
+        "dolphinscheduler_detect_stuck_instances",
+        "dolphinscheduler_compare_instances",
+        "dolphinscheduler_get_external_application",
+        "dolphinscheduler_list_tenants",
+        "dolphinscheduler_list_worker_groups",
+        "dolphinscheduler_list_environments",
+        "dolphinscheduler_list_queues",
+        "dolphinscheduler_test_data_source",
+        "dolphinscheduler_list_business_validators",
+        "dolphinscheduler_get_request_budget",
+        "dolphinscheduler_get_task_capabilities",
         "dolphinscheduler_get_mcp_version",
         "dolphinscheduler_preflight_workflow",
         "dolphinscheduler_batch_workflow_status",
@@ -77,7 +106,7 @@ def test_discover_capabilities_declares_verified_writable_task_types(monkeypatch
     result = asyncio.run(mcp_module.server.call_tool("dolphinscheduler_discover_capabilities", {}))
     payload = json.loads(result.content[0].text)
     assert payload["version"] == "3.2.0"
-    assert payload["writableTaskTypes"] == ["SHELL", "SPARK", "SQL", "SUB_PROCESS"]
+    assert payload["writableTaskTypes"] == ["PYTHON", "SHELL", "SPARK", "SQL", "SUB_PROCESS"]
 
 
 @pytest.mark.parametrize("version", ["3.1.0", "3.3.0", "unknown"])
@@ -304,7 +333,7 @@ def test_project_catalog_returns_whitelist_fields_and_pagination_completeness(mo
 
     monkeypatch.setattr(mcp_module, "_client", lambda: FinalPageClient())
     final = json.loads(asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_projects", {"page_no": 3, "page_size": 20})).content[0].text)
-    assert final["total"] == 45 and final["complete"] is True and final["hasMore"] is False
+    assert final["total"] == 45 and final["complete"] is False and final["hasMore"] is False
 
     class MissingTotalClient:
         async def list_projects(self, page_no, page_size):
@@ -430,7 +459,7 @@ def test_workflow_definition_catalog_whitelists_fields_checks_identity_and_pagin
     for hidden in ("SECRET_SCRIPT", "SECRET_TASK_PARAMS", "taskDefinitionList", "taskParams", '"id"'):
         assert hidden not in dumped
 
-    client.payload = {"total": 25, "totalList": [{"code": "45", "projectCode": "12"}]}
+    client.payload = {"total": 25, "totalList": [{"code": str(n), "projectCode": "12"} for n in range(45, 50)]}
     second = json.loads(asyncio.run(mcp_module.server.call_tool("dolphinscheduler_list_workflow_definitions", {
         "project_code": "12", "page_no": 2, "page_size": 20,
     })).content[0].text)

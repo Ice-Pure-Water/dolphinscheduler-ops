@@ -9,6 +9,14 @@
 
 MCP 不绑定某一个 AI 客户端。默认由服务端注入 DS Access Token。受信任的上游也可按请求同时提供 `x-ds-api-url` 和 `x-ds-access-token`，跨机传输应使用 HTTPS。
 
+## 升级前必读
+
+CLI 变更命令现在默认预览。旧自动化脚本需要核对输出中的 `dryRun`，确认操作和目标后再显式传入 `--apply true`。MCP 工具沿用各自的确认规则。单文件更新可传 `expected_sha256`。切换已固定版本的子流程时必须同时指定目标版本。
+
+- [能力矩阵、资源操作及运行指标](docs/operations-upgrade.md)
+- [工作流快照、导入导出、搜索与血缘](docs/workflow-tools.md)
+- [触发追踪、时间线、关键路径与运行趋势](docs/instance-tools.md)
+
 ## 目录与升级说明
 
 | 位置 | 用途 |
@@ -95,7 +103,7 @@ Authorization: Bearer <DS_MCP_HTTP_API_KEY>
 
 ## 自动更新部署
 
-`run_mcp_deployment.py` 在启动 HTTP 或 stdio MCP 前，将干净的仓库 checkout 快进到 GitHub `main`。HTTP MCP 在每日首次受保护请求时再检查一次；检测到新提交后返回 503/`Retry-After: 2`，发送完响应并等待其他请求结束后以新代码重启自身；MCP 客户端适配层需按 `Retry-After` 策略重试该请求。也可将 GitHub `push` webhook 指向 `/admin/github/push`，配置服务端 `DS_MCP_GITHUB_WEBHOOK_SECRET` 并只订阅 `main`，让合并后立即更新。更新只允许官方 `origin`、`main` 分支和无本地改动的 checkout；网络失败、分支偏离或工作区有改动时保留当前版本并记录检查状态。
+`run_mcp_deployment.py` 在启动 HTTP 或 stdio MCP 前，将干净的仓库 checkout 快进到 GitHub `main`。HTTP MCP 在每日首次受保护的业务请求（不含健康与指标探针）时再检查一次；检测到新提交后返回 503/`Retry-After: 2`，发送完响应并等待其他请求结束后以新代码重启自身；MCP 客户端适配层需按 `Retry-After` 策略重试该请求。也可将 GitHub `push` webhook 指向 `/admin/github/push`，配置服务端 `DS_MCP_GITHUB_WEBHOOK_SECRET` 并只订阅 `main`，让合并后立即更新。更新只允许官方 `origin`、`main` 分支和无本地改动的 checkout；网络失败、分支偏离或工作区有改动时保留当前版本并记录检查状态。
 
 Skill 安装/更新入口：
 

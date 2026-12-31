@@ -6,7 +6,61 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
-from typing import Any
+from typing import Any, Literal, get_args
+
+
+# Shared with the deployment models and dispatch checks. A verified patch
+# contract does not imply support for creating a workflow step of that type.
+
+CreateTaskType = Literal['SHELL', 'SQL', 'SUB_PROCESS', 'PYTHON', 'SPARK']
+UpdateTaskType = Literal['PYTHON', 'SHELL', 'SQL', 'SUB_PROCESS', 'SPARK', 'SWITCH']
+VERIFIED_DS_VERSION = '3.2.0'
+PATCH_FIELDS = {
+    'PYTHON': frozenset({'rawScript', 'localParams'}),
+    'SWITCH': frozenset({'remapTargets'}),
+    'SHELL': frozenset({'rawScript', 'localParams', 'resourceList'}),
+    'SQL': frozenset({'type', 'datasource', 'sqlType', 'sql', 'localParams', 'preStatements',
+                      'postStatements', 'resourceList', 'displayRows'}),
+    'SUB_PROCESS': frozenset({'processDefinitionCode', 'processDefinitionVersion', 'localParams',
+                              'resourceList', 'runMode', 'varPool'}),
+    'SPARK': frozenset({'mainArgs'}),
+}
+SINGLE_PATCH_FIELDS = {
+    **PATCH_FIELDS,
+    'SUB_PROCESS': frozenset({'processDefinitionCode', 'processDefinitionVersion'}),
+    'SHELL': PATCH_FIELDS['SHELL'] - {'resourceList'},
+}
+_LIMITATIONS = {
+    'SHELL': ['创建时使用 command，原地单节点更新不支持 resourceList。'],
+    'SQL': ['SQL 文本不能为空，datasource 必须为正整数。'],
+    'SUB_PROCESS': ['仅引用同项目其他工作流。固定版本须为当前 ONLINE 版本并核实完整历史。',
+                    '更换已绑定版本的目标时须显式指定新版本。'],
+    'SPARK': ['仅创建 JAVA、SCALA、PYTHON 文件型任务。已有节点只允许更新 mainArgs。'],
+    'PYTHON': ['创建时通过 task_params.rawScript 提交脚本，任务更新仅支持 rawScript 和 localParams。'],
+    'SWITCH': ['仅允许单节点修复一个失效目标至直接下游，禁止批量修改和替换编码。'],
+}
+
+
+def task_capability_matrix(ds_version: str = VERIFIED_DS_VERSION,
+                           observed_types: list[str] | None = None) -> list[dict[str, Any]]:
+    """Describe MCP step creation and update contracts, independent of account ACL."""
+    kinds = set(PATCH_FIELDS) | {'PYTHON', 'HTTP', 'DATAX', 'CONDITIONS', 'DEPENDENT'}
+    kinds.update(t for t in observed_types or [] if isinstance(t, str) and t.strip())
+    rows = []
+    for kind in sorted(kinds):
+        verified = kind in PATCH_FIELDS and ds_version == VERIFIED_DS_VERSION
+        rows.append({
+            'taskType': kind, 'read': True,
+            'create': verified and kind in get_args(CreateTaskType),
+            'update': verified,
+            'updateFields': sorted(PATCH_FIELDS[kind]) if verified else [],
+            'singleUpdateFields': sorted(SINGLE_PATCH_FIELDS[kind]) if verified else [],
+            'recreateTaskCode': verified and kind != 'SWITCH',
+            'verifiedVersion': VERIFIED_DS_VERSION if verified else None,
+            'limitations': ['更新要求工作流 OFFLINE。', *_LIMITATIONS[kind]] if verified
+                           else ['当前版本未验证该任务类型的写入契约，仅可读取摘要。'],
+        })
+    return rows
 
 
 class TaskTypeError(ValueError):
