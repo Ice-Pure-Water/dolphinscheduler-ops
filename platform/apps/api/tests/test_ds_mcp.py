@@ -67,7 +67,7 @@ def test_discover_capabilities_declares_verified_writable_task_types(monkeypatch
     result = asyncio.run(mcp_module.server.call_tool("dolphinscheduler_discover_capabilities", {}))
     payload = json.loads(result.content[0].text)
     assert payload["version"] == "3.2.0"
-    assert payload["writableTaskTypes"] == ["SHELL", "SQL", "SUB_PROCESS"]
+    assert payload["writableTaskTypes"] == ["SHELL", "SPARK", "SQL", "SUB_PROCESS"]
 
 
 @pytest.mark.parametrize("version", ["3.1.0", "3.3.0", "unknown"])

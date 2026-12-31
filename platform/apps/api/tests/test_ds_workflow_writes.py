@@ -116,7 +116,7 @@ class FakeDS:
         if operation == "updateTaskDefinition_1":
             assert target.isdecimal() and set(fields) == {"taskDefinitionJsonObj"}
             task = json.loads(fields["taskDefinitionJsonObj"])
-            assert task["version"] == 1 and task["taskType"] in {"SUB_PROCESS", "SHELL", "SWITCH"}
+            assert task["version"] == 1 and task["taskType"] in {"SUB_PROCESS", "SHELL", "SPARK", "SWITCH"}
             task["version"] += 1
             task["resourceIds"] = self.updated_resources
             task["taskParams"] = json.loads(task["taskParams"])
@@ -365,6 +365,62 @@ def test_recreate_task_code_replaces_broken_shell_node_without_touching_others(d
     assert {str(x["taskCode"]) for x in locations} == set(codes)
     assert any(str(edge["preTaskCode"]) == new_code and str(edge["postTaskCode"]) == str(other["code"])
                for edge in doc["processTaskRelationList"])
+
+
+def test_spark_main_args_update_uses_single_task_endpoint_and_preserves_other_params(ds):
+    parent(ds)
+    original_params = {
+        "mainClass": "com.zgg.sync.SyncApplication",
+        "deployMode": "cluster",
+        "mainArgs": "--starrocks-pass unsafe)secret",
+        "mainJar": {"resourceName": "hdfs:///sync.jar"},
+        "driverCores": 4,
+        "driverMemory": "8G",
+        "numExecutors": 32,
+        "executorCores": 4,
+        "executorMemory": "12G",
+        "appName": "data_legal_event_sync",
+        "programType": "JAVA",
+        "resourceList": [],
+        "sqlExecutionType": "SCRIPT",
+        "localParams": [],
+        "futurePluginField": {"preserve": True},
+    }
+    ds.docs["44"]["taskDefinitionList"][0].update(taskType="SPARK", taskParams=original_params)
+    ds.calls.clear()
+
+    safe_args = (
+        "--config-uri ${sync_config_uri} --connection-config-uri ${connection_config_uri} "
+        "--sync-scope ${sync_scope} --batch-date=${batch_date} --app-number=${app_number} "
+        "--stage ${stage} --limit ${limit} --run-id ${system.workflow.instance.id}"
+    )
+    updated = call("update_workflow_offline", definition_code="44", workflow_version="1",
+                   task_updates=[dict(task_code="101", task_type="SPARK", patch={"mainArgs": safe_args})])
+
+    task = ds.docs["44"]["taskDefinitionList"][0]
+    assert updated.verified and updated.version == "2" and updated.updatedTaskCodes == ["101"]
+    assert ds.calls == ["updateTaskDefinition_1"]
+    assert task["taskParams"]["mainArgs"] == safe_args
+    for key, value in original_params.items():
+        if key != "mainArgs":
+            assert task["taskParams"][key] == value
+
+
+def test_spark_contract_rejects_invalid_required_parameter_types(ds):
+    from app.ds.deployment import validate_task_params
+
+    with pytest.raises(ToolError, match="应为 string"):
+        validate_task_params("SPARK", {"mainClass": "Main", "deployMode": "cluster", "mainArgs": 7})
+
+
+def test_spark_update_rejects_non_main_args_patch_before_write(ds):
+    parent(ds)
+    ds.docs["44"]["taskDefinitionList"][0].update(
+        taskType="SPARK", taskParams={"mainClass": "Main", "deployMode": "cluster", "mainArgs": "old"})
+    with pytest.raises(ToolError, match="包含未允许字段"):
+        call("update_workflow_offline", definition_code="44", workflow_version="1",
+             task_updates=[dict(task_code="101", task_type="SPARK", patch={"driverMemory": "32G"})])
+    assert not ds.calls
 
 
 def test_shell_update_uses_single_task_endpoint_and_verifies_readback(ds):

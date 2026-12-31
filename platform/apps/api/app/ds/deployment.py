@@ -36,7 +36,7 @@ class Step(BaseModel):
 class TaskParamsUpdate(BaseModel):
     model_config = ConfigDict(extra='forbid')
     task_code: str = Field(pattern=r'^[1-9][0-9]*$')
-    task_type: Literal['SHELL', 'SQL', 'SUB_PROCESS', 'SWITCH']
+    task_type: Literal['SHELL', 'SQL', 'SUB_PROCESS', 'SPARK', 'SWITCH']
     patch: dict[str, Any]
     recreate_task_code: bool = False
 
@@ -63,6 +63,20 @@ _TASK_PARAM_SCHEMAS = {
             'processDefinitionCode': {'type': 'integer'}, 'processDefinitionVersion': {'type': 'integer'},
             'localParams': {'type': 'array'}, 'resourceList': {'type': 'array'},
             'runMode': {'type': 'string'}, 'varPool': {'type': 'array'},
+        },
+    },
+    'SPARK': {
+        'type': 'object', 'required': ['mainArgs', 'mainClass', 'deployMode'], 'additionalProperties': True,
+        'properties': {
+            'mainArgs': {'type': 'string'}, 'mainClass': {'type': 'string'},
+            'deployMode': {'type': 'string'}, 'mainJar': {'type': 'object'},
+            'driverCores': {'type': 'integer'}, 'driverMemory': {'type': 'string'},
+            'numExecutors': {'type': 'integer'}, 'executorCores': {'type': 'integer'},
+            'executorMemory': {'type': 'string'}, 'appName': {'type': 'string'},
+            'yarnQueue': {'type': 'string'}, 'others': {'type': 'string'},
+            'programType': {'type': 'string'}, 'rawScript': {'type': 'string'},
+            'resourceList': {'type': 'array'}, 'sqlExecutionType': {'type': 'string'},
+            'localParams': {'type': 'array'},
         },
     },
 }
@@ -936,6 +950,7 @@ class Deployment:
                     'postStatements', 'resourceList', 'displayRows'},
             'SUB_PROCESS': {'processDefinitionCode', 'processDefinitionVersion', 'localParams',
                             'resourceList', 'runMode', 'varPool'},
+            'SPARK': {'mainArgs'},
         }
         for update in updates:
             target = task_by_code.get(update.task_code)
