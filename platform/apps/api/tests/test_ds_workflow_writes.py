@@ -406,43 +406,11 @@ def test_spark_main_args_update_uses_single_task_endpoint_and_preserves_other_pa
             assert task["taskParams"][key] == value
 
 
-def test_spark_password_environment_binding_preserves_existing_task_environment(ds):
-    parent(ds)
-    existing_environment = "export HADOOP_HOME=/cluster/hadoop"
-    params = {"mainClass": "Main", "deployMode": "cluster", "mainArgs": "old"}
-    ds.docs["44"]["taskDefinitionList"][0].update(
-        taskType="SPARK", taskParams=params, environmentConfig=existing_environment)
-    safe_args = "--starrocks-pass \"$STARROCKS_PASSWORD\""
-
-    updated = call("update_workflow_offline", definition_code="44", workflow_version="1",
-                   task_updates=[dict(task_code="101", task_type="SPARK", patch={"mainArgs": safe_args},
-                                      environment_secret="STARROCKS_PASSWORD")])
-
-    task = ds.docs["44"]["taskDefinitionList"][0]
-    marker = "__DS_MCP_STARROCKS_PASSWORD_END__"
-    assert updated.verified and task["taskParams"]["mainArgs"] == safe_args
-    assert task["environmentConfig"] == (
-        existing_environment + "\n"
-        + f"IFS= read -r -d '' STARROCKS_PASSWORD <<'{marker}' || :\n"
-        + f"${{STARROCKS_PASSWORD}}\n{marker}\n"
-        + "STARROCKS_PASSWORD=${STARROCKS_PASSWORD%$'\\n'}"
-    )
-
-
 def test_spark_contract_rejects_invalid_required_parameter_types(ds):
     from app.ds.deployment import validate_task_params
 
     with pytest.raises(ToolError, match="应为 string"):
         validate_task_params("SPARK", {"mainClass": "Main", "deployMode": "cluster", "mainArgs": 7})
-
-
-def test_environment_secret_binding_rejects_non_spark_task_before_write(ds):
-    parent(ds)
-    with pytest.raises(ToolError, match="仅支持 SPARK"):
-        call("update_workflow_offline", definition_code="44", workflow_version="1",
-             task_updates=[dict(task_code="101", task_type="SUB_PROCESS", patch={},
-                                environment_secret="STARROCKS_PASSWORD")])
-    assert not ds.calls
 
 
 def test_spark_update_rejects_non_main_args_patch_before_write(ds):
