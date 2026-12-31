@@ -301,6 +301,12 @@ class DolphinSchedulerClient:
                                               "/projects/{projectCode}/process-instances/trigger", path,
                                               {"triggerCode": trigger_code})
 
+    async def list_project_parameters(self, project_code: str, page_no: int, page_size: int) -> dict:
+        path = f"/projects/{quote(project_code, safe='')}/project-parameter"
+        return await self._get_read_operation("queryProjectParameterListPaging",
+                                              "/projects/{projectCode}/project-parameter",
+                                              path, {"pageNo": page_no, "pageSize": page_size})
+
     async def list_resources(self, full_name: str, tenant_code: str, resource_type: str,
                              page_no: int, page_size: int, search: str = "") -> dict:
         query = {"fullName": full_name, "tenantCode": tenant_code, "type": resource_type,
@@ -588,6 +594,7 @@ _DEPLOYMENT_OPERATIONS = {
     "onlineCreateResource": ("post", "/resources/online-create"),
     "updateResourceContent": ("put", "/resources/update-content"),
     "deleteResource": ("delete", "/resources"),
+    "updateProjectParameter": ("put", _PROJECT + "/project-parameter/{code}"),
     "startProcessInstance": ("post", _PROJECT + "/executors/start-process-instance"),
     "execute_1": ("post", _PROJECT + "/executors/execute"),
     "releaseProcessDefinition": ("post", _PROJECT + "/process-definition/{code}/release"),
@@ -613,6 +620,7 @@ _READ_ONLY_OPERATIONS = {
     ("GET", "/projects/{projectCode}/process-definition/{code}/versions", "queryProcessDefinitionVersions"),
     ("GET", "/projects/{projectCode}/task-definition/{code}/versions", "queryTaskDefinitionVersions"),
     ("GET", "/resources", "queryResourceListPaging"),
+    ("GET", "/projects/{projectCode}/project-parameter", "queryProjectParameterListPaging"),
     ("GET", "/resources/list", "queryResourceList"),
     ("GET", "/resources/view", "viewResource"),
     ("GET", "/projects/{projectCode}/process-instances", "queryProcessInstanceList"),

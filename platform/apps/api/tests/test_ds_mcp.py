@@ -28,6 +28,7 @@ def test_mcp_registers_named_reads_and_ds_acl_governed_write_tools():
         "dolphinscheduler_rollback_workflow_version",
         "dolphinscheduler_write_resource_text",
         "dolphinscheduler_delete_resource",
+        "dolphinscheduler_apply_project_parameter_base64",
     }
     read_tools = {
         "dolphinscheduler_validate_recursive_dependencies",
@@ -110,6 +111,8 @@ def test_mcp_registers_named_reads_and_ds_acl_governed_write_tools():
         "dolphinscheduler_view_resource",
         "dolphinscheduler_diagnose_instance",
         "dolphinscheduler_validate_business_result",
+        "dolphinscheduler_scan_project_parameter_references",
+        "dolphinscheduler_preview_project_parameter_base64",
     }
     write_tools.update({"dolphinscheduler_start_workflow", "dolphinscheduler_start_workflow_task",
                         "dolphinscheduler_backfill_workflow", "dolphinscheduler_instance_action"})
