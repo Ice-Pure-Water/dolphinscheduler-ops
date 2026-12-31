@@ -11,72 +11,6 @@ def now():
     return datetime.now(timezone.utc)
 
 
-class Project(Base):
-    __tablename__ = "projects"
-    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid4()))
-    name: Mapped[str] = mapped_column(String(120), nullable=False)
-    description: Mapped[str] = mapped_column(Text, default="")
-    status: Mapped[str] = mapped_column(String(20), default="active")
-    revision: Mapped[int] = mapped_column(Integer, default=1)
-    is_demo: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
-
-
-class Task(Base):
-    __tablename__ = "tasks"
-    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid4()))
-    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
-    name: Mapped[str] = mapped_column(String(160), nullable=False)
-    description: Mapped[str] = mapped_column(Text, default="")
-    status: Mapped[str] = mapped_column(String(20), default="draft")
-    revision: Mapped[int] = mapped_column(Integer, default=1)
-    graph: Mapped[dict] = mapped_column(JSON, default=dict)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
-
-
-class ConnectionInstance(Base):
-    __tablename__ = "connections"
-    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid4()))
-    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
-    name: Mapped[str] = mapped_column(String(120), nullable=False)
-    connection_type: Mapped[str] = mapped_column(String(60), nullable=False)
-    module_id: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
-    environment: Mapped[str] = mapped_column(String(30), default="dev")
-    settings: Mapped[dict] = mapped_column(JSON, default=dict)
-    secret_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    auth_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="module", server_default="module")
-    status: Mapped[str] = mapped_column(String(20), default="draft")
-    revision: Mapped[int] = mapped_column(Integer, default=1)
-
-
-class ProjectModule(Base):
-    __tablename__ = "project_modules"
-    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), primary_key=True)
-    module_id: Mapped[str] = mapped_column(String, primary_key=True)
-    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-
-
-class Run(Base):
-    __tablename__ = "runs"
-    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid4()))
-    task_id: Mapped[str] = mapped_column(ForeignKey("tasks.id"), index=True)
-    task_name: Mapped[str] = mapped_column(String(160))
-    task_revision: Mapped[int] = mapped_column(Integer)
-    status: Mapped[str] = mapped_column(String(30), default="succeeded")
-    is_simulated: Mapped[bool] = mapped_column(Boolean, default=True)
-    summary: Mapped[str] = mapped_column(Text, default="本地模拟运行")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
-
-
-class UnitAttempt(Base):
-    __tablename__ = "unit_attempts"
-    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid4()))
-    run_id: Mapped[str] = mapped_column(ForeignKey("runs.id"), index=True)
-    unit_id: Mapped[str] = mapped_column(String)
-    status: Mapped[str] = mapped_column(String(20), default="succeeded")
-    detail: Mapped[str] = mapped_column(Text, default="模拟节点完成")
-
-
 class AuditEvent(Base):
     __tablename__ = "audit_events"
     id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid4()))
@@ -114,29 +48,12 @@ class ChangeSet(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()), comment="变更集唯一标识")
     job_id: Mapped[str] = mapped_column(ForeignKey("agent_jobs.id", ondelete="CASCADE"), nullable=False, index=True, comment="所属 Agent 作业 ID")
     baseline_digest: Mapped[str] = mapped_column(String(64), nullable=False, comment="DS 当前定义回读基线摘要")
-    proposed_digest: Mapped[str] = mapped_column(String(64), nullable=False, comment="提案定义摘要，审批须绑定此值")
-    status: Mapped[str] = mapped_column(String(24), nullable=False, default="preview", comment="预览、审批、执行或失效状态")
+    proposed_digest: Mapped[str] = mapped_column(String(64), nullable=False, comment="提案定义摘要")
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="preview", comment="变更预览和校验状态")
     diff_summary: Mapped[list] = mapped_column(JSON, nullable=False, default=list, comment="已脱敏字段差异摘要")
     structural_issues: Mapped[list] = mapped_column(JSON, nullable=False, default=list, comment="定义结构预检问题编码")
     task_types_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="变更涉及的 task type 是否均已验证")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=now, comment="变更预览创建时间")
-
-
-class Approval(Base):
-    __tablename__ = "approvals"
-    __table_args__ = {"comment": "针对具体变更集摘要的人工审批记录"}
-
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()), comment="审批唯一标识")
-    job_id: Mapped[str] = mapped_column(ForeignKey("agent_jobs.id", ondelete="CASCADE"), nullable=False, index=True, comment="所属 Agent 作业 ID")
-    change_set_id: Mapped[str] = mapped_column(ForeignKey("change_sets.id", ondelete="CASCADE"), nullable=False, index=True, comment="被审批的变更集")
-    change_digest: Mapped[str] = mapped_column(String(64), nullable=False, comment="审批确认的提案摘要")
-    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending", comment="待审、批准、拒绝或过期")
-    requested_by: Mapped[str | None] = mapped_column(String(120), nullable=True, comment="审批申请人标识")
-    decided_by: Mapped[str | None] = mapped_column(String(120), nullable=True, comment="审批决定人标识")
-    decision_note: Mapped[str | None] = mapped_column(Text, nullable=True, comment="审批备注，不应包含凭据或任务秘密")
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, comment="审批有效期结束时间")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=now, comment="审批申请创建时间")
-    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, comment="审批决定时间")
 
 
 class ToolCall(Base):

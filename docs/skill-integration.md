@@ -6,9 +6,9 @@
 
 - Skill 负责 DS 版本确认、对象定位、证据核对、操作顺序和业务验收说明。
 - MCP 负责提供经过版本契约验证的具名 API 能力。
-- DS API 地址和 Access Token 只由 MCP 服务端运行环境持有。
+- 默认由 MCP 服务端注入 DS 地址和 Token，按请求覆盖时必须同时提供两者。
 - 项目、工作流、资源、调度和实例权限由当前 DS Access Token 用户的 DS ACL 决定。
-- DS 原生 Web 负责人工工作流管理；本平台不复制 DS 管理页面。
+- 人工管理工作流请使用 DS 原生 Web。
 
 ## 传输方式
 
@@ -77,7 +77,7 @@ Skill 以 Git checkout 部署时，每项任务开始运行 `python3 scripts/upd
 
 维护定义时默认拒绝暂停实例。停用或恢复定时、下线、更新任务及发布可以显式指定 `paused_instance_id` 和 `workflow_version`。只允许一条已暂停实例，必须逐次核对其全部任务归属和状态，仅接受 SUCCESS 与 PAUSE 且至少有一项 PAUSE。MCP 核对 operation 契约、身份与实例状态；DS 账号 ACL 决定能否执行。新 MCP 调用即确认当前请求。已进入审批的历史作业不会自动批准或重放。不会恢复实例，也不放宽新启动、回滚或删除的检查。
 
-SQL/SHELL/SUB_PROCESS 支持更新参数。PySpark 作业按当前已验证能力使用 `SHELL` 节点调用 `spark-submit` 或项目已有启动脚本，不映射为未验证的原生 SPARK/PYTHON 节点；脚本路径或资源不可由 DS Worker 访问时必须阻止上线，不能假定 DataLoop 任务目录会自动挂载。`SWITCH` 仅支持用 `remapTargets` 将单个失效编号映射到已存在的直接下游，条件、顺序和默认分支属性保持不变。重建任务时禁止直接替换 SWITCH 的下游节点。其余未适配类型只读。
+SQL、SHELL 和 SUB_PROCESS 支持更新参数。已有 SPARK 节点支持受限的 `mainArgs` 更新。创建 PySpark 作业时可用 SHELL 调用 `spark-submit`，并提前确认 Worker 能访问对应脚本和资源。`SWITCH` 仅支持用 `remapTargets` 将单个失效编号映射到已存在的直接下游，条件、顺序和默认分支属性保持不变。重建任务时禁止直接替换 SWITCH 的下游节点。其余未适配类型只读。
 
 `start_workflow` 的接续模式要求明确版本、`paused_instance_id`、`start_task_code` 和 `replay_outputs`（输出名到已成功的上游任务实例 ID）。只支持单链上游、同名同类型且原先已成功的起点。用 `preview_only=true` 检查参数长度和数组数量，再用同一组请求和 `expected_replay_digest` 启动新版的起点与下游。原实例保持暂停，禁止并行恢复。运行批次的持有权和有效期仍需业务侧核实。提交后仅按 trigger 轮询，回读延迟不重发启动。
 
@@ -87,7 +87,6 @@ SQL/SHELL/SUB_PROCESS 支持更新参数。PySpark 作业按当前已验证能�
 
 新增写工具包括工作流启动、最长 30 天补数、状态受限的实例动作、OFFLINE 工作流克隆、历史版本切换和资源文本创建/更新/删除。DS ACL 授权项目/工作流操作。资源写入按 tenant、可选路径前缀 allowlist、幂等键及写后摘要回读；资源删除还要求显式设置 `DS_RESOURCE_DELETE_GLOBAL_SCAN_CONFIRMED=true`，并完整扫描当前 DS Token 可见的全部项目和工作流引用；无法确认该 Token 具备全局项目读取范围时必须保持 false。版本切换是 DS 3.2.0 GET 形式的写操作，仍执行 operation 契约、身份/状态校验、审计和回读。
 
-审批 operator API 使用独立 `DS_APPROVAL_API_KEY` 和 `DS_APPROVER_IDS`，与 DS Token 分离，禁止发起者自批。过期作业恢复只把本地执行状态转入 `reconcile_required`，不会重放 DS 写入；人工结清需要 allowlist 操作者和 DS 核对证据。审批凭据不得放入前端 bundle 或普通日志。
 
 
 创建步骤契约示例（省略幂等键与项目参数）；workflow-level `global_params`、`description`、`timeout`、`execution_type` 作为创建工具的独立参数传入并回读核验：

@@ -1,1 +1,1 @@
-"""Data development governance API."""
+"""DolphinScheduler MCP server and DS API adapters."""

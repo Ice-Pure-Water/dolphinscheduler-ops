@@ -885,16 +885,8 @@ def test_instance_task_and_schedule_rows_reject_duplicate_or_wrong_identity(monk
         assert audit[-1] == ("dolphinscheduler_list_schedules", "error:response_validation")
 
 
-def test_audit_log_never_returns_task_content(monkeypatch):
-    from app.ds.router import _job_summary
-    class Obj:
-        id, kind, status, stage = "j", "workflow_update", "succeeded", "verified"
-        provider_id, project_code, workflow_code, ds_instance_id = "mcp", "12", "44", None
-        cancel_requested, revision = False, 3
-        created_at = updated_at = __import__("datetime").datetime.now()
-    assert set(_job_summary(Obj())) == {"id", "kind", "status", "stage", "providerId", "projectCode",
-                                        "workflowCode", "dsInstanceId", "cancelRequested", "revision",
-                                        "createdAt", "updatedAt"}
+def test_audit_database_only_registers_mcp_tables():
+    assert set(mcp_module.Base.metadata.tables) == {"agent_jobs", "audit_events", "change_sets", "tool_calls"}
 
 
 def test_workflow_summary_rejects_duplicate_tasks_and_unknown_edges(monkeypatch):
@@ -988,7 +980,7 @@ def test_project_create_outcomes_do_not_leave_planning_jobs(monkeypatch):
 
 def test_http_entry_requires_api_key_on_health_and_normalizes_mcp_path(monkeypatch, tmp_path):
     import importlib
-    from fastapi.testclient import TestClient
+    from starlette.testclient import TestClient
 
     monkeypatch.setattr("app.mcp.runtime.RuntimeController.github_update_due", lambda self: False)
     monkeypatch.setenv("DS_MCP_HTTP_API_KEY", "entry-key")
@@ -1051,7 +1043,7 @@ def test_source_repair_requires_tests_and_rejects_unsafe_paths_and_branches(monk
 
 
 def test_http_entry_enforces_runtime_body_limit_and_keeps_exact_auth(monkeypatch, tmp_path):
-    from fastapi.testclient import TestClient
+    from starlette.testclient import TestClient
     import sys
     config = tmp_path / "runtime.json"
     config.write_text(json.dumps({"apiKey": "exact-api-key", "maxRequestBodySize": 1024, "autoReload": True}))

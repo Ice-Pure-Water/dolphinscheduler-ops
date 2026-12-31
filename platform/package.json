@@ -1,9 +1,0 @@
-{
-  "name": "data-dev-governance",
-  "private": true,
-  "packageManager": "pnpm@11.20.0",
-  "scripts": {
-    "dev:web": "pnpm --dir apps/web dev",
-    "build:web": "pnpm --dir apps/web build"
-  }
-}
