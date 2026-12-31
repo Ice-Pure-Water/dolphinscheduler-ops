@@ -2225,7 +2225,7 @@ async def dolphinscheduler_update_workflow_offline(
     workflow_version: str = "",
     paused_instance_id: str = "",
 ) -> WorkflowUpdateResponse:
-    """更新 OFFLINE 工作流中的已验证 SQL/SHELL/SUB_PROCESS taskParams 字段及 SPARK.mainArgs；SUB_PROCESS 可绑定同项目当前 ONLINE 且存在于完整版本历史中的版本。保留其他任务、DAG、全局参数及调度。"""
+    """更新 OFFLINE 工作流中的已验证 SQL/SHELL/SUB_PROCESS taskParams 字段及 SPARK.mainArgs；SPARK 可显式将 STARROCKS_PASSWORD 安全绑定为 Shell 环境变量。保留其他任务、DAG、全局参数及调度。"""
     project_code = project_code.strip()
     definition_code = definition_code.strip()
     workflow_name = workflow_name.strip()
