@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -24,6 +25,17 @@ MIN_REQUEST_BODY_SIZE = 1024
 MAX_REQUEST_BODY_SIZE = 16 * 1024 * 1024
 UPDATE_DRAIN_SECONDS = 2.0
 UPDATE_RETRY_SECONDS = 60.0
+
+
+UPDATE_FAILURES = {
+    "checkout_failed", "git_failed", "origin_rejected", "branch_rejected", "dirty_checkout",
+    "checkout_changed", "fetch_failed", "diverged", "snapshot_failed", "dependency_changed",
+    "dependency_failed", "entrypoint_failed", "stdio_failed", "tools_missing", "http_failed", "probe_timeout",
+}
+
+
+def _failure_code(value: Any) -> str:
+    return value if isinstance(value, str) and value in UPDATE_FAILURES else "update_failed"
 
 
 def _strict_bool(value: Any, name: str, default: bool) -> bool:
@@ -60,6 +72,11 @@ class RuntimeController:
         self._retry_after = 0.0  # monotonic deadline for the next eligible request
         self._deferred_updates = 0
         self._update_status: dict[str, Any] = {"status": "not_checked"}
+        self.loaded_tools: set[str] = set()
+        self.loaded_commit: str | None = None
+        if failure := os.environ.pop("DS_MCP_STARTUP_FAILURE", None):
+            self._last_update_check = self._started_at
+            self._update_status = dict(status="check_failed", trigger="startup", reason=_failure_code(failure))
         self._active_requests = 0
         self._restart_pending = False
         self._restart_claimed = False
@@ -125,6 +142,8 @@ class RuntimeController:
 
     def github_update_due(self) -> bool:
         with self._lock:
+            if self._update_status.get("manualRestartRequired"):
+                return False
             if self._retry_after:
                 return time.monotonic() >= self._retry_after
             return time.time() - self._last_update_check >= 24 * 60 * 60
@@ -142,7 +161,7 @@ class RuntimeController:
         """Called under update_gate. A deferred push remains due even after a recent daily check."""
         started = time.monotonic()
         with self._lock:
-            if self._retry_after > started:
+            if self._update_status.get("manualRestartRequired") or self._retry_after > started:
                 return False
             retry = bool(self._retry_after)
             self._update_status = {"status": "draining", "startedAt": time.time(),
@@ -185,23 +204,34 @@ class RuntimeController:
             root = Path(__file__).resolve().parents[5]
             updater = root / "scripts" / "update_checkout.py"
             try:
+                command = [sys.executable, "-B", str(updater), "--root", str(root), "--mcp"]
+                command.extend(f"--loaded-tool={name}" for name in sorted(self.loaded_tools))
+                if self.loaded_commit:
+                    command.extend(["--loaded-commit", self.loaded_commit])
                 result = subprocess.run(
-                    [sys.executable, str(updater), "--root", str(root)],
+                    command,
                     capture_output=True,
                     text=True,
-                    timeout=45,
+                    timeout=150,
                     check=False,
                 )
-                payload = json.loads(result.stdout) if result.stdout.strip() else {}
+                output = result.stderr if result.returncode else result.stdout
+                payload = json.loads(output) if output.strip() else {}
                 if result.returncode != 0 or not isinstance(payload, dict) or payload.get("ok") is not True:
-                    reason = payload.get("error") if isinstance(payload, dict) else None
+                    reason = payload.get("code") if isinstance(payload, dict) else None
                     with self._lock:
-                        self._update_status.update(status="check_failed", reason=str(reason or "update check failed")[:200])
+                        self._update_status.update(status="check_failed", reason=_failure_code(reason))
                     return False
-                changed = payload.get("updated") is True
+                if type(payload.get("updated")) is not bool or not payload.get("current"):
+                    raise ValueError("invalid response")
+                changed = payload["updated"]
+                commit = payload.get("current")
+                if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+                    commit = None
                 with self._lock:
+                    self._update_status.pop("reason", None)
                     self._update_status.update(status="updated" if changed else "current",
-                                               commit=payload.get("current"))
+                                               commit=commit)
                     if changed:
                         self._restart_pending = True
                 return changed
@@ -209,6 +239,11 @@ class RuntimeController:
                 with self._lock:
                     self._update_status.update(status="check_failed", reason=type(exc).__name__)
                 return False
+
+    def restart_failed(self) -> None:
+        with self._lock:
+            self._restart_pending = self._restart_claimed = False
+            self._update_status.update(status="restart_failed", reason="exec_failed", manualRestartRequired=True)
 
     def restart_pending(self) -> bool:
         with self._lock:

@@ -14,7 +14,8 @@ from sqlalchemy import select
 
 from app.ds.client import DSClientError
 from app.ds.pagination import collect
-from app.ds.plugin_contracts import dependency_refs, dependent_params, spark_limits, switch_params, verify_dependents
+from app.ds.plugin_contracts import dependent_params, spark_limits, switch_params
+from app.ds.dependencies import TERMINAL_STATES, reverse_dependencies, verify_tasks
 from app.ds.definition_diff import validate_definition_structure
 from app.ds.jobs import create_change_set, create_job, record_tool_call, request_digest, transition_job
 from app.ds.task_types import (
@@ -274,59 +275,10 @@ def _subprocess_params(task: dict) -> dict:
 
 
 async def _verify_children(client, project: str, owner: str, bindings: list[dict], *, check_graph=False) -> dict[str, dict]:
-    """Validate final target/version pairs. Rebuild the read cache for each pre-dispatch check."""
-    pins = {}
-    for params in bindings:
-        code = params.get('processDefinitionCode')
-        if type(code) is not int or not 1 <= code < 2**63:
-            raise ToolError('SUB_PROCESS 目标编号无效')
-        version = params.get('processDefinitionVersion')
-        if 'processDefinitionVersion' in params and (type(version) is not int or not 1 <= version < 2**31):
-            raise ToolError('SUB_PROCESS 目标工作流版本无效')
-        key = str(code)
-        if version is not None and pins.get(key) not in (None, version):
-            raise ToolError('SUB_PROCESS 同一目标存在不一致的版本绑定')
-        pins[key] = version or pins.get(key)
-    targets = {}
-    pending = list(pins)
-    seen = set()
-    while pending:
-        code = pending.pop()
-        if code == owner:
-            raise ToolError('SUB_PROCESS 引用将形成循环')
-        if code in seen:
-            continue
-        if not re.fullmatch('[1-9][0-9]{0,18}', code):
-            raise ToolError('SUB_PROCESS 目标编号无效')
-        seen.add(code)
-        try:
-            doc = (await client.get_workflow_definition(project, code))['data']
-            target = doc['processDefinition']
-            if str(target.get('code')) != code or str(target.get('projectCode')) != project:
-                raise ToolError('SUB_PROCESS 目标工作流不属于当前项目')
-            targets[code] = target
-            pin = pins.get(code)
-            if pin is not None:
-                if target.get('releaseState') != 'ONLINE' or str(target.get('version')) != str(pin):
-                    raise ToolError('SUB_PROCESS 只能绑定同项目当前 ONLINE 版本')
-                versions = await pages(lambda n: client.list_workflow_versions(project, code, n, 100), 'version')
-                if any(str(row.get('code')) != code or str(row.get('projectCode', project)) != project
-                       for row in versions):
-                    raise ToolError('SUB_PROCESS 版本历史身份不匹配')
-                if not any(str(row['version']) == str(pin) for row in versions):
-                    raise ToolError('SUB_PROCESS 目标版本不在完整版本历史中，拒绝绑定')
-            if check_graph:
-                if not isinstance(doc['taskDefinitionList'], list):
-                    raise ToolError('子流程依赖无法完整核验')
-                for task in doc['taskDefinitionList']:
-                    kind = task.get('taskType')
-                    if not isinstance(kind, str) or not kind:
-                        raise ToolError('子流程依赖缺少任务类型，拒绝写入')
-                    if kind == 'SUB_PROCESS':
-                        pending.append(str(_subprocess_params(task)['processDefinitionCode']))
-        except (DSClientError, KeyError, TypeError, ValueError, AttributeError) as exc:
-            raise ToolError('SUB_PROCESS 目标工作流或子流程依赖无法完整核验') from exc
-    return targets
+    """Compatibility entry point. Every call now includes the full graph."""
+    tasks = [dict(taskType='SUB_PROCESS', taskParams=params) for params in bindings]
+    targets = await verify_tasks(client, (project, owner), tasks)
+    return {code: root for (scope, code), root in targets.items() if scope == project}
 
 
 async def verify_subprocess_bindings(client, project_code: str, definition_code: str,
@@ -336,7 +288,6 @@ async def verify_subprocess_bindings(client, project_code: str, definition_code:
         raise ToolError('子流程预览缺少有效的任务列表')
     previous = {str(t.get('code')): t for t in current.get('taskDefinitionList', [])
                 if isinstance(t, dict) and t.get('taskType') == 'SUB_PROCESS'}
-    bindings = []
     for task in proposed.get('taskDefinitionList', []):
         if not isinstance(task, dict) or task.get('taskType') != 'SUB_PROCESS':
             continue
@@ -346,11 +297,7 @@ async def verify_subprocess_bindings(client, project_code: str, definition_code:
             before = _subprocess_params(old)
             if 'processDefinitionVersion' in before and 'processDefinitionVersion' not in params:
                 raise ToolError('SUB_PROCESS 预览不允许隐式解除固定版本')
-        bindings.append(params)
-    await _verify_children(client, project_code, definition_code, bindings, check_graph=True)
-    dependents = [_subprocess_params(task) for task in proposed.get('taskDefinitionList', [])
-                  if isinstance(task, dict) and task.get('taskType') == 'DEPENDENT']
-    await verify_dependents(client, project_code, definition_code, dependents)
+    await verify_tasks(client, (project_code, definition_code), proposed.get('taskDefinitionList', []))
 
 
 def definition_fields(name, steps, codes, worker, *, description='', global_params=None, timeout=0,
@@ -535,7 +482,7 @@ class Deployment:
                 await self._check_pause(row)
                 paused = True
                 continue
-            if str(row['processDefinitionCode']) != self.code or row['state'] not in {'SUCCESS', 'FAILURE', 'FAILED', 'STOP', 'STOPPED', 'CANCEL', 'CANCELED'}:
+            if str(row['processDefinitionCode']) != self.code or row['state'] not in TERMINAL_STATES:
                 raise ToolError('存在活动实例或实例身份、状态未知')
         if self.paused_id and not paused:
             raise ToolError('未找到指定暂停实例')
@@ -698,10 +645,7 @@ class Deployment:
                 'taskDefinitionList': json.loads(fields['taskDefinitionJson']),
                 'processTaskRelationList': json.loads(fields['taskRelationJson'])}):
             raise ToolError('待创建工作流 DAG 结构异常，拒绝创建')
-        dependents = [step.task_params for step in steps if step.task_type == 'DEPENDENT']
-        await verify_dependents(self.client, self.project, self.code, dependents)
-        children = [step.task_params for step in steps if step.task_type == 'SUB_PROCESS']
-        await _verify_children(self.client, self.project, self.code, children)
+        await verify_tasks(self.client, (self.project, self.code), json.loads(fields['taskDefinitionJson']))
         await self.client.check_deployment_contract('genTaskCodeList', {'genNum'})
         await self.client.check_deployment_contract('createProcessDefinition', set(fields))
         existing = await self.find()
@@ -729,8 +673,7 @@ class Deployment:
         if await self.find():
             raise ToolError('同名工作流已出现')
         try:
-            await _verify_children(self.client, self.project, self.code, children)
-            await verify_dependents(self.client, self.project, self.code, dependents)
+            await verify_tasks(self.client, (self.project, self.code), json.loads(fields['taskDefinitionJson']))
             created = await self.send('createProcessDefinition', fields)
         except DSClientError:
             try:
@@ -909,8 +852,7 @@ class Deployment:
         try:
             if await self.snapshot() != (root, schedule):
                 raise ToolError('替换任务前工作流或调度变化')
-            children = [replacements[item.task_code] for item in updates if item.task_type == 'SUB_PROCESS']
-            await _verify_children(self.client, self.project, self.code, children, check_graph=True)
+            await verify_tasks(self.client, (self.project, self.code), task_payloads)
             result = await self.send('updateProcessDefinition', fields, self.code)
         except DSClientError as exc:
             try:
@@ -1074,10 +1016,9 @@ class Deployment:
                 _require_explicit_repin(raw_params, update.patch)
             changed[update.task_code] = validated
 
-        dependents = [changed[item.task_code] for item in updates if item.task_type == 'DEPENDENT']
-        await verify_dependents(self.client, self.project, self.code, dependents)
-        children = [changed[item.task_code] for item in updates if item.task_type == 'SUB_PROCESS']
-        await _verify_children(self.client, self.project, self.code, children, check_graph=True)
+        proposed = [dict(task, taskParams=changed[str(task['code'])]) if str(task['code']) in changed else task
+                    for task in source_tasks]
+        await verify_tasks(self.client, (self.project, self.code), proposed, updated=changed)
         task_keys = ('id', 'code', 'name', 'version', 'description', 'projectCode', 'userId', 'taskType',
                      'taskParams', 'flag', 'isCache', 'taskPriority', 'workerGroup', 'environmentCode',
                      'failRetryTimes', 'failRetryInterval', 'timeoutFlag', 'timeoutNotifyStrategy', 'timeout',
@@ -1169,8 +1110,7 @@ class Deployment:
                     raise ToolError('单任务提交前工作流或调度变化')
             except DSClientError as exc:
                 raise ToolError(f'单任务更新前复核失败（{exc.code}），未提交写请求') from exc
-        await _verify_children(self.client, self.project, self.code, children, check_graph=True)
-        await verify_dependents(self.client, self.project, self.code, dependents)
+        await verify_tasks(self.client, (self.project, self.code), task_payloads, updated=changed)
         try:
             result = await self.send(operation, fields, target)
         except DSClientError as exc:
@@ -1567,44 +1507,11 @@ class Deployment:
         return {'definition': updated, 'version': version, 'schedulePreserved': True, 'verified': True}
 
     async def _check_delete_references(self) -> None:
-        rows = await pages(lambda n: self.client.list_workflow_definitions(self.project, n, 100), 'code')
-        if not any(str(row.get('code')) == self.code and row.get('name') == self.name for row in rows):
-            raise ToolError('项目列表未确认待删除工作流身份')
-        own = await self.definition()
-        own_tasks = {str(task.get('code')) for task in own.get('taskDefinitionList') or []}
-        for row in rows:
-            code = str(row.get('code'))
-            if code == self.code:
-                continue
-            detail = (await self.client.get_workflow_definition(self.project, code)).get('data', {})
-            identity = detail.get('processDefinition') or {}
-            tasks = detail.get('taskDefinitionList')
-            if (str(identity.get('code')) != code or str(identity.get('projectCode')) != self.project
-                    or not isinstance(tasks, list)):
-                raise ToolError('引用检查时工作流身份或任务列表不完整')
-            for task in tasks:
-                task_code = str(task.get('code'))
-                if task_code in own_tasks:
-                    raise ToolError(f'与工作流 {code} 共享任务 {task_code}，拒绝删除')
-                task_type = task.get('taskType')
-                if not isinstance(task_type, str) or not task_code:
-                    raise ToolError('引用检查时任务身份不完整')
-                if task_type == 'DEPENDENT':
-                    params = _subprocess_params(task)
-                    if any(node == (self.project, self.code) for node, _ in dependency_refs(params.get('dependence'))):
-                        raise ToolError(f'工作流 {code} 仍有 DEPENDENT 引用，拒绝删除')
-                if task_type != 'SUB_PROCESS':
-                    continue
-                params = task.get('taskParams') or {}
-                if isinstance(params, str):
-                    try:
-                        params = json.loads(params)
-                    except ValueError as exc:
-                        raise ToolError(f'工作流 {code} 子流程参数无法解析，拒绝删除') from exc
-                if not isinstance(params, dict) or not str(params.get('processDefinitionCode')).isdecimal():
-                    raise ToolError('子流程引用不完整，拒绝删除')
-                if str(params.get('processDefinitionCode')) == self.code:
-                    raise ToolError(f'工作流 {code} 仍有子流程引用，拒绝删除')
+        report = await reverse_dependencies(self.client, (self.project, self.code), expected_name=self.name)
+        if report['references']:
+            ref = report['references'][0]
+            reason = '共享任务' if ref['type'] == 'SHARED_TASK' else ref['type'] + ' 引用'
+            raise ToolError(f"工作流 {ref['projectCode']}/{ref['definitionCode']} 仍有{reason}，拒绝删除")
 
     async def delete_workflow_offline(self, expected_instance_count: int = 0) -> dict[str, Any]:
         root, schedule = await self.snapshot()

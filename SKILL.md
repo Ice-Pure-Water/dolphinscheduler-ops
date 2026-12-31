@@ -70,6 +70,12 @@ MCP 不绑定 Codex。Codex、Pi、Claude Code、Cursor、Data Loop 和其他兼
 - 查日期窗口、失败任务和项目健康时阅读 `docs/health-tools.md`。复核调度漏跑或补数日期时阅读 `docs/calendar-tools.md`。疑似漏跑不能直接触发重跑。业务结果由已授权的独立验收器核实。
 - 完整定义备份仅在受信任客户端执行，见 `docs/archive.md`。密钥不得进入对话、Git 或 MCP 请求。
 
+## 依赖和迁移
+
+- 检查复杂 DAG 时运行 `validate_recursive_dependencies`。删除前先运行 `preview_workflow_deletion`，核对 `expectedInstanceCount`、当前版本及全部可见项目的反向引用。范围和阻塞原因见 `docs/dependency-tools.md`。不能把可见范围当作全局范围。
+- 部署后按原快照和预期值调用 `verify_deployment_result`，视需要提供预期完整摘要和绑定摘要。`get_schedule_history` 仅给出本进程观测，不能推断未采集时段。
+- 迁移及操作历史见 `docs/reliability.md`，资源盘点见 `docs/inventory-tools.md`。未使用或孤立候选仅供复核，不是删除授权。
+
 ## 写操作门禁
 
 CLI 写操作先预览，取得针对本次操作的明确授权后才可使用 `--apply true`。禁止给未确认的批处理脚本统一追加执行开关。

@@ -52,10 +52,12 @@ def _resource_directory(value: object) -> str:
 
 def main() -> int:
     try:
-        update = update_checkout(REPOSITORY_ROOT)
+        update = update_checkout(REPOSITORY_ROOT, mcp=True)
     except UpdateError as exc:
-        print(f"MCP source update stopped: {exc}", file=sys.stderr)
-        return 2
+        print(f"MCP source update stopped: {exc.code}", file=sys.stderr)
+        if not exc.fallback:
+            return 2
+        update = {"updated": False}
     if update["updated"]:
         os.execvpe(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]], os.environ.copy())
 
@@ -104,10 +106,15 @@ def main() -> int:
         print("The DS credential in macOS Keychain has an invalid encoding", file=sys.stderr)
         return 2
 
-    uv = shutil.which("uv")
-    if uv is None:
-        print("uv is required to launch the platform MCP server", file=sys.stderr)
-        return 2
+    python = API_PROJECT / ".venv/bin/python"
+    if python.is_file():
+        command = [str(python)]
+    else:
+        uv = shutil.which("uv")
+        if uv is None:
+            print("uv is required for initial installation", file=sys.stderr)
+            return 2
+        command = [uv, "run", "--locked", "--project", str(API_PROJECT), "python"]
 
     child_environment = os.environ.copy()
     # Ignore inherited DS credentials and endpoint overrides; inject only the
@@ -121,8 +128,8 @@ def main() -> int:
     os.chdir(API_PROJECT)
     try:
         os.execvpe(
-            uv,
-            [uv, "run", "--project", str(API_PROJECT), "python", "-m", "app.mcp.server"],
+            command[0],
+            [*command, "-m", "app.mcp.server"],
             child_environment,
         )
     except OSError:

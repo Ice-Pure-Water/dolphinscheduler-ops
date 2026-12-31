@@ -1,10 +1,15 @@
 """Bounded read-only DS history scans and run health summaries."""
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from secrets import token_urlsafe
+from threading import Lock
+from time import monotonic
 from statistics import median
 from typing import Any, Callable, Literal
+from weakref import ref
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from mcp.server import MCPServer
@@ -13,7 +18,7 @@ from mcp.types import ToolAnnotations
 from pydantic import StrictInt
 
 from app.ds.client import DSClientError, DolphinSchedulerClient
-from app.ds.pagination import collect
+from app.ds.pagination import collect, metadata
 from app.mcp import instance_tools as inst
 
 _READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
@@ -43,65 +48,210 @@ def _validate_codes(codes: list[str], limit: int) -> None:
         inst._id(code)
 
 
+def _bounds(start, end, zone):
+    # DS uses inclusive local seconds. Expand edges, then check exact UTC membership.
+    try:
+        left = (start - timedelta(seconds=1)).astimezone(zone)
+        right = (end + timedelta(seconds=1)).astimezone(zone)
+        if left.utcoffset() == right.utcoffset() and all(
+                d.replace(fold=0).utcoffset() == d.replace(fold=1).utcoffset() for d in (left, right)):
+            return tuple(d.strftime('%Y-%m-%d %H:%M:%S') for d in (left, right))
+    except OverflowError:
+        pass
+    return None
+
+
+def _slices(ds, start, end, zone, time_field, days):
+    if (time_field == 'startTime' and zone is not None
+            and callable(getattr(type(ds), 'list_workflow_instances_in_range', None))):
+        windows = []
+        left = start
+        while left < end:
+            right = left + min(end - left, timedelta(days=days))
+            bounds = _bounds(left, right, zone)
+            if not bounds:
+                break
+            windows.append((left, right, bounds))
+            left = right
+        else:
+            return windows
+    # A start-time filter cannot cover scheduled-time membership. Scan history once.
+    return [(start, end, None)]
+
+
+@dataclass
+class _Progress:
+    index: int = 0
+    number: int = 1
+    expected: int | None = None
+    pages: int = 0
+    scanned: int = 0
+    observed: int = 0
+    missing: int = 0
+    issues: set[str] = field(default_factory=set)
+    seen: dict[str, tuple] = field(default_factory=dict)
+    states: Counter = field(default_factory=Counter)
+    durations: list[float] = field(default_factory=list)
+    failure_types: Counter = field(default_factory=Counter)
+    failure_hours: Counter = field(default_factory=Counter)
+    failure_commands: Counter = field(default_factory=Counter)
+
+    def copy(self):
+        return replace(self, **{k: v.copy() for k, v in vars(self).items() if hasattr(v, 'copy')})
+
+
+def _retry_delay(ds) -> int | None:
+    if callable(getattr(type(ds), 'request_budget', None)):
+        budget = ds.request_budget()
+        if budget.get('remaining') == 0:
+            return budget.get('retryAfterSeconds') or 60
+    elif callable(getattr(type(ds), 'remaining_requests', None)) and ds.remaining_requests() == 0:
+        return 60
+    return None
+
+
+class History:
+    """Opaque, process-local checkpoints. Never retain raw DS payloads or credentials."""
+    def __init__(self):
+        self.cache = OrderedDict()
+        self.lock = Lock()
+
+    def _resume(self, cursor, scope):
+        if cursor is None:
+            return _Progress()
+        with self.lock:
+            entry = self.cache.get(cursor)
+            if not entry or entry[0] <= monotonic() or entry[1] != scope:
+                raise ToolError('游标无效、已过期或与查询范围不匹配，请重新查询。')
+            # Keep the prior checkpoint usable if a read fails or the response is lost.
+            return entry[2].copy()
+
+    def _save(self, scope, state):
+        token = token_urlsafe(24)
+        with self.lock:
+            self.cache[token] = (monotonic() + 900, scope, state)
+            while (len(self.cache) > 32 or sum(len(v[2].seen) for v in self.cache.values()) > 100_000
+                   or next(iter(self.cache.values()))[0] <= monotonic()):
+                self.cache.popitem(last=False)
+        return token
+
+    async def query(self, ds, project, definition, start, end, zone, max_pages, time_field,
+                    cursor, slice_days, summarize=None):
+        inst._id(project)
+        inst._id(definition)
+        if not 1 <= max_pages <= 10 or (slice_days is not None and not 1 <= slice_days <= 31):
+            raise ToolError('每次最多读取 1–10 页，分片长度为 1–31 天。')
+        windows = _slices(ds, start, end, zone, time_field, slice_days or 366)
+        scope = (ref(ds), project, definition, start, end, zone.key if zone else None,
+                 time_field, slice_days, summarize, bool(windows[0][2]))
+        state = self._resume(cursor, scope)
+        items, pages, retry = [], 0, None
+        while state.index < len(windows) and pages < max_pages and state.pages < 1000:
+            left, right, bounds = windows[state.index]
+            try:
+                retry = _retry_delay(ds)
+                if retry is not None:
+                    break
+                await _read_page(ds, project, definition, left, right, bounds, zone, time_field, state, items)
+            except DSClientError as exc:
+                if exc.code != 'rate_limited':
+                    raise
+                retry = _retry_delay(ds) or 60
+                break
+            pages += 1
+            state.pages += 1
+        issues = set(state.issues)
+        more = state.index < len(windows)
+        token = None
+        if more:
+            if state.pages >= 1000:
+                issues.add('scan_limit')
+            else:
+                issues.add('rate_limited' if retry is not None else 'page_limit')
+                token = self._save(scope, state)
+        if summarize:
+            result = summarize(state, issues)
+        else:
+            items.sort(key=lambda row: (datetime.fromisoformat(row[time_field]), int(row['instanceId'])))
+            result = dict(items=items, total=len(items))
+        return inst._result(issues, **result, complete=not issues, hasMore=more, nextCursor=token,
+                            retryAfterSeconds=retry, pagesRead=pages, scanned=state.scanned,
+                            coverageComplete=not more and not state.missing,
+                            observed=state.observed, unknownTimeCount=state.missing,
+                            completedSlices=state.index, totalSlices=len(windows),
+                            definitionCode=definition, timeField=time_field)
+
+
+async def _read_page(ds, project, definition, left, right, bounds, zone, time_field, state, items):
+    if bounds:
+        payload = await ds.list_workflow_instances_in_range(project, definition, state.number, 50, *bounds)
+    else:
+        payload = await ds.list_workflow_instances(project, definition, state.number, 50)
+    inst._require(isinstance(payload, dict) and str(payload.get('code', 0)) == '0' and payload.get('success') is not False)
+    data = inst._data(payload)
+    inst._require(isinstance(data, dict))
+    inst._check(data, projectCode=project, processDefinitionCode=definition)
+    keys = [key for key in ('totalList', 'list', 'processInstanceList') if key in data]
+    inst._require(len(keys) == 1 and isinstance(data[keys[0]], list))
+    rows = data[keys[0]]
+    total, complete, more = metadata(data, state.number, 50, len(rows))
+    if total is None or (state.expected is not None and state.expected != total) or not (more or complete):
+        raise ToolError('DS 分页不完整或总数变化，请重新查询。')
+    for row in rows:
+        item = inst._instance(row, project, definition, zone=zone)
+        identity = inst._id(row.get('id'))
+        stamp = inst._time(row.get(time_field), zone)
+        kind = row.get('failureType')
+        kind = kind if isinstance(kind, str) and kind in _FAILURE_TYPES else 'UNKNOWN'
+        command = row.get('commandType')
+        command = command if isinstance(command, str) and command in _COMMANDS else 'UNKNOWN'
+        signature = (stamp, item['state'], item['workflowVersion'], item['durationSeconds'], command, kind)
+        previous = state.seen.get(identity)
+        if previous:
+            if previous[0] == state.index or previous[1] != signature:
+                raise ToolError('DS 同一分片内 ID 重复或跨分片实例信息冲突，请重新查询。')
+        state.seen[identity] = (state.index, signature)
+        if stamp is None:
+            state.missing += int(previous is None)
+            state.issues.add('unknown_window_membership')
+            continue
+        if not left <= stamp < right:
+            continue
+        state.issues.update(inst._issues(item))
+        schedule = inst._time(row.get('scheduleTime'), zone)
+        item.update(scheduleTime=schedule.isoformat() if schedule else None, commandType=command)
+        items.append(item)
+        state.observed += 1
+        state.states[item['state']] += 1
+        if item['durationSeconds'] is not None and (item['state'] == 'SUCCESS' or item['state'] in _FAILED):
+            state.durations.append(item['durationSeconds'])
+        if item['state'] in _FAILED:
+            state.failure_hours[stamp.strftime('%H')] += 1
+            state.failure_commands[item['commandType']] += 1
+            state.failure_types[kind] += 1
+    state.scanned += len(rows)
+    if complete:
+        state.index += 1
+        state.number, state.expected = 1, None
+    else:
+        state.number += 1
+        state.expected = total
+
+
+_FAILURE_TYPES = {'TIMEOUT', 'OUT_OF_MEMORY', 'NETWORK', 'PERMISSION_DENIED', 'SQL_ERROR', 'DISK_FULL'}
+
+
 async def scan_instances(ds: DolphinSchedulerClient, project: str, definition: str, start: datetime,
                          end: datetime, zone: ZoneInfo | None, max_pages: int,
                          time_field: _FIELD = 'startTime') -> dict[str, Any]:
-    """Scan contiguous DS pages; never infer time order or completion from a short page."""
-    inst._id(project)
-    inst._id(definition)
-    if (type(max_pages) is not int or not 1 <= max_pages <= 10 or time_field not in ('startTime', 'scheduleTime')
+    """Strict, single-window callers cannot use a truncated history as a complete sample."""
+    if (type(max_pages) is not int or time_field not in ('startTime', 'scheduleTime')
             or start.utcoffset() is None or end.utcoffset() is None or start >= end):
         raise ToolError('时间字段、窗口或分页上限无效。')
-
-    # DS filters by start_time with second precision and inclusive bounds.
-    # Exact membership is always checked again below in UTC. Since DS local
-    # strings cannot disambiguate a fold, use full scans on offset changes.
-    bounds = None
-    if (time_field == 'startTime' and zone is not None
-            and callable(getattr(type(ds), 'list_workflow_instances_in_range', None))):
-        try:
-            left = (start.astimezone(UTC) - timedelta(seconds=1)).astimezone(zone)
-            right = (end.astimezone(UTC) + timedelta(seconds=1)).astimezone(zone)
-            if left.utcoffset() == right.utcoffset() and all(
-                    d.replace(fold=0).utcoffset() == d.replace(fold=1).utcoffset() for d in (left, right)):
-                bounds = tuple(d.strftime('%Y-%m-%d %H:%M:%S') for d in (left, right))
-        except OverflowError:
-            pass
-
-    async def fetch(number):
-        if bounds:
-            payload = await ds.list_workflow_instances_in_range(project, definition, number, 50, *bounds)
-        else:
-            payload = await ds.list_workflow_instances(project, definition, number, 50)
-        data = inst._data(payload)
-        if not isinstance(data, dict):
-            raise ToolError('DS 未返回实例分页。')
-        inst._check(data, projectCode=project, processDefinitionCode=definition)
-        return payload
-
-    rows = await collect(fetch, key='id', page_size=50, max_pages=max_pages,
-                         keys=('totalList', 'list', 'processInstanceList'))
-    items, issues = [], []
-    missing = 0
-    for row in rows:
-        item = inst._instance(row, project, definition, zone=zone)
-        stamp = inst._time(row.get(time_field), zone)
-        if stamp is None:
-            missing += 1
-            continue
-        if not start <= stamp < end:
-            continue
-        issues.extend(inst._issues(item))
-        schedule = inst._time(row.get('scheduleTime'), zone)
-        command = row.get('commandType')
-        item.update(scheduleTime=schedule.isoformat() if schedule else None,
-                    commandType=command if isinstance(command, str) and command in _COMMANDS else 'UNKNOWN')
-        items.append(item)
-    if missing:
-        issues.append('unknown_window_membership')
-    items.sort(key=lambda row: (datetime.fromisoformat(row[time_field]), int(row['instanceId'])))
-    return inst._result(issues, items=items, complete=not issues, total=len(items), scanned=len(rows),
-                        unknownTimeCount=missing, definitionCode=definition, timeField=time_field)
+    result = await History().query(ds, project, definition, start, end, zone, max_pages, time_field, None, None)
+    if result['hasMore']:
+        raise ToolError('DS 分页不完整或超过扫描页数限制。')
+    return result
 
 
 def _summary(observed: dict) -> dict:
@@ -196,6 +346,8 @@ async def _failed(ds, project, definitions, start, end, zone, max_pages, time_fi
 
 
 def register(server: MCPServer, client: Callable[[], DolphinSchedulerClient], audit: Callable) -> None:
+    history = History()
+
     async def run(name, project, begin, finish, timezone, field, operation):
         tool = 'dolphinscheduler_' + name
         try:
@@ -216,10 +368,12 @@ def register(server: MCPServer, client: Callable[[], DolphinSchedulerClient], au
     async def dolphinscheduler_list_instances_by_time_range(
         project_code: str, definition_code: str, start_utc: str, end_utc: str,
         ds_timezone: str | None = None, time_field: _FIELD = 'startTime', max_pages: StrictInt = 5,
+        cursor: str | None = None, slice_days: StrictInt = 7,
     ) -> dict[str, Any]:
-        """按开始或调度时间在 UTC 左闭右开区间内筛选实例。最多 10 页，每页 50 条。无偏移量时提供 DS 时区。"""
+        """按 UTC 左闭右开区间查询本批实例。每次最多 10 页。用 nextCursor 续查，observed 为累计实例数。"""
         async def operation(ds, start, end, zone):
-            return await scan_instances(ds, project_code, definition_code, start, end, zone, max_pages, time_field)
+            return await history.query(ds, project_code, definition_code, start, end, zone, max_pages,
+                                       time_field, cursor, slice_days)
         return await run('list_instances_by_time_range', project_code, start_utc, end_utc, ds_timezone, time_field, operation)
 
     @server.tool(annotations=_READ)

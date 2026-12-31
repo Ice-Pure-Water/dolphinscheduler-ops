@@ -22,7 +22,7 @@ def ds(monkeypatch):
     client.list_tenants.return_value = {'data': [{'tenantCode': 'demo'}]}
     client.list_worker_groups.return_value = {'data': ['default']}
     client.get_workflow_definition.return_value = {'data': {'processDefinition': {
-        'id': 1, 'code': 42, 'projectCode': 12, 'releaseState': 'ONLINE', 'version': 2}, 'taskDefinitionList': []}}
+        'id': 1, 'code': 42, 'projectCode': 12, 'releaseState': 'ONLINE', 'version': 2}, 'taskDefinitionList': [dict(code=501, taskType='SQL')]}}
     client.list_workflow_versions.return_value = page({'code': 42, 'projectCode': 12, 'version': 2})
     client.list_workflow_instances.return_value = page(*[
         {'id': n, 'processDefinitionCode': 42, 'state': 'FAILURE', 'scheduleTime': '2026-01-01 02:00:00'}

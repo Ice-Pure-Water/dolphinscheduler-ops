@@ -43,6 +43,9 @@ class FakeDS:
         rows = deepcopy(self.docs["44"]["taskDefinitionList"])
         return {"data": [dict(row, projectCode=int(project)) for row in rows]}
 
+    async def list_projects(self, page, size):
+        return {"data": {"total": 1, "totalList": [dict(code=12)]}}
+
     async def list_workflow_definitions(self, project, page, size):
         rows = [doc["processDefinition"] for doc in self.docs.values()]
         return {"data": {"total": len(rows), "totalList": deepcopy(rows)}}
@@ -266,13 +269,14 @@ def test_create_subprocess_and_missing_target(ds):
     with pytest.raises(ToolError, match="目标工作流"):
         call("create_workflow_offline", steps=steps)
     assert not ds.calls
-    ds.docs["22"] = {"processDefinition": dict(name="child", code=22, projectCode=12)}
+    ds.docs["22"] = {"processDefinition": dict(name="child", code=22, projectCode=12, releaseState="ONLINE"),
+                     "taskDefinitionList": [dict(code=201, taskType="SQL")]}
     assert call("create_workflow_offline", steps=steps).verified
 
 
 def parent(ds):
-    ds.docs["22"] = {"processDefinition": dict(name="child", code=22, projectCode=12),
-                     "taskDefinitionList": []}
+    ds.docs["22"] = {"processDefinition": dict(name="child", code=22, projectCode=12, releaseState="ONLINE"),
+                     "taskDefinitionList": [dict(code=201, taskType="SQL")]}
     ds.docs["44"] = dict(
         processDefinition=dict(id=5, code=44, projectCode=12, name="demo", version=1,
                                releaseState="OFFLINE", locations="[]", globalParams="[]",
@@ -497,11 +501,11 @@ def test_failed_update_requires_readback(ds):
 
 def test_delete_checks_references(ds):
     parent(ds)
-    ds.docs["22"]["taskDefinitionList"] = [dict(taskType="SUB_PROCESS", taskParams={"processDefinitionCode": 44})]
+    ds.docs["22"]["taskDefinitionList"] = [dict(code=201, taskType="SUB_PROCESS", taskParams={"processDefinitionCode": 44})]
     with pytest.raises(ToolError, match="引用"):
         call("delete_workflow_offline", definition_code="44")
     assert not ds.calls
-    ds.docs["22"]["taskDefinitionList"] = []
+    ds.docs["22"]["taskDefinitionList"] = [dict(code=201, taskType="SQL")]
     assert call("delete_workflow_offline", definition_code="44").verified
     assert ds.calls == ["deleteProcessDefinitionByCode"]
 
@@ -932,7 +936,8 @@ def test_creation_rejects_wrong_version_history_identity(ds, row):
 
 
 def test_pinned_creation_and_readback(ds):
-    ds.docs['22'] = {'processDefinition': dict(code=22, name='child', projectCode=12, version=2, releaseState='ONLINE')}
+    ds.docs['22'] = {'processDefinition': dict(code=22, name='child', projectCode=12, version=2, releaseState='ONLINE'),
+                     'taskDefinitionList': [dict(code=201, taskType='SQL')]}
     assert call('create_workflow_offline', steps=[pinned_step()]).verified
     assert ds.docs['44']['taskDefinitionList'][0]['taskParams'] == pinned_step()['task_params']
 
@@ -1089,3 +1094,62 @@ def test_delete_rejects_dependent_reference(ds):
     with pytest.raises(ToolError, match='DEPENDENT 引用'):
         call('delete_workflow_offline', definition_code='44', workflow_version='1')
     assert not ds.calls
+
+
+@pytest.mark.parametrize('issue', ['cycle', 'offline', 'version', 'history'])
+def test_deep_subprocess_check_before_write(ds, issue):
+    parent(ds)
+    params = {'processDefinitionCode': 33}
+    if issue in ('version', 'history'):
+        params['processDefinitionVersion'] = 3
+    ds.docs['22']['taskDefinitionList'] = [dict(code=201, taskType='SUB_PROCESS', taskParams=params)]
+    ds.docs['33'] = dict(processDefinition=dict(code=33, projectCode=12, version=3 if issue == 'history' else 1,
+                                                releaseState='OFFLINE' if issue == 'offline' else 'ONLINE'),
+                         taskDefinitionList=[dict(code=301, taskType='SQL')])
+    if issue == 'cycle':
+        ds.docs['33']['taskDefinitionList'][0].update(taskType='SUB_PROCESS', taskParams={'processDefinitionCode': 22})
+    with pytest.raises(ToolError, match={'cycle': '循环', 'offline': 'ONLINE', 'version': 'ONLINE', 'history': '版本历史'}[issue]):
+        update()
+    with pytest.raises(ToolError):
+        call('create_workflow_offline', steps=[dict(id='child', name='child', dependencies=[], task_type='SUB_PROCESS',
+                                                   task_params={'processDefinitionCode': 22})])
+    assert not ds.calls
+
+
+@pytest.mark.parametrize('issue', ['DEPENDENT', 'SUB_PROCESS', 'shared', 'partial', 'drift', 'denied'])
+def test_delete_checks_all_visible_projects(ds, issue):
+    parent(ds)
+    original = ds.list_workflow_definitions
+    scans = 0
+
+    async def projects(page, size):
+        nonlocal scans
+        scans += 1
+        return dict(data=dict(total=3 if issue == 'partial' else 2, totalList=[dict(code=12), dict(code=13)]))
+
+    async def workflows(project, page, size):
+        if project == '12':
+            return await original(project, page, size)
+        if issue == 'denied':
+            raise DSClientError('permission_denied', 'private')
+        return dict(data=dict(total=1, totalList=[dict(code=88, projectCode=13)]))
+
+    read = ds.get_workflow_definition
+
+    async def detail(project, code):
+        if project == '12':
+            return await read(project, code)
+        task = dict(code=101 if issue == 'shared' else 900, taskType='SQL')
+        if issue == 'DEPENDENT':
+            item = dict(projectCode=12, definitionCode=44, depTaskCode=101, cycle='day', dateValue='today')
+            dep = dict(relation='AND', dependTaskList=[dict(relation='AND', dependItemList=[item])])
+            task.update(taskType='DEPENDENT', taskParams={'dependence': dep})
+        if issue == 'SUB_PROCESS' or (issue == 'drift' and scans == 2):
+            task.update(taskType='SUB_PROCESS', taskParams=dict(projectCode=12, processDefinitionCode=44))
+        return dict(data=dict(processDefinition=dict(code=88, projectCode=13), taskDefinitionList=[task]))
+
+    ds.list_projects, ds.list_workflow_definitions, ds.get_workflow_definition = projects, workflows, detail
+    with pytest.raises(ToolError, match='引用|共享任务|分页不完整'):
+        call('delete_workflow_offline', definition_code='44')
+    assert not ds.calls
+    assert scans == (2 if issue == 'drift' else 1)

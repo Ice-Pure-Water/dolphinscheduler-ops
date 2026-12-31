@@ -26,6 +26,13 @@ CLI 变更命令现在默认预览。旧自动化脚本需要核对输出中的 
 - [DEPENDENT、SWITCH 与 Spark 参数契约](docs/plugin-contracts.md)
 - [本地加密备份、映射和离线恢复](docs/archive.md)
 
+## 可靠性与迁移
+
+- [递归依赖、跨可见项目反向引用与删除预览](docs/dependency-tools.md)
+- [资源盘点与孤立对象候选](docs/inventory-tools.md)
+- [项目迁移、恢复顺序、操作历史及健康检查](docs/reliability.md)
+- [升级前离线自检](docs/upgrade-checks.md)
+
 ## 目录与升级说明
 
 | 位置 | 用途 |
