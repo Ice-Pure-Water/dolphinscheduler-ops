@@ -14,6 +14,8 @@ import os
 import shutil
 import sys
 import time
+from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -30,9 +32,31 @@ from app.mcp.server import server
 from app.mcp.source_repair import repair_and_upload
 
 
+UPDATE_GATE_TIMEOUT = 3.0
+
+
+@asynccontextmanager
+async def _admission(controller: RuntimeController) -> AsyncIterator[bool]:
+    try:
+        async with asyncio.timeout(UPDATE_GATE_TIMEOUT):
+            await controller.update_gate.acquire()
+    except TimeoutError:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        controller.update_gate.release()
+
+
+def _busy() -> JSONResponse:
+    return JSONResponse({"error": "MCP 正在检查更新，请稍后重试。", "reason": "update_busy"},
+                        status_code=503, headers={"Retry-After": "2"})
+
+
 async def _restart_after_response(controller: RuntimeController) -> None:
-    while controller.active_requests():
-        await asyncio.sleep(0.1)
+    # Both paths drain under the gate before updating. Once restart_pending
+    # is set no more protected operations can enter the active set.
     uv = shutil.which("uv")
     api_project = Path(__file__).resolve().parents[2]
     if uv and os.getenv("DS_MCP_DEPLOY_MODE") == "http":
@@ -103,15 +127,20 @@ class ApiKeyAndMetricsMiddleware(BaseHTTPMiddleware):
         if webhook or not protected:
             return await call_next(request)
 
-        async with self.controller.update_gate:
-            if not self.controller.restart_pending() and self.controller.github_update_due():
-                while self.controller.active_requests():
-                    await asyncio.sleep(0.1)
-                await asyncio.to_thread(self.controller.check_github_update_daily)
+        # Authenticated probes must not wait for Git or count towards draining.
+        if path in {"/healthz", "/metrics"}:
             pending_restart = self.controller.restart_pending()
-            if not pending_restart:
-                self.controller.begin_request()
-                request.scope["ds_mcp_counted"] = True
+        else:
+            async with _admission(self.controller) as admitted:
+                if not admitted:
+                    self.controller.record(UPDATE_GATE_TIMEOUT * 1000, 503)
+                    return _busy()
+                if not self.controller.restart_pending() and self.controller.github_update_due():
+                    await self.controller.update_when_idle()
+                pending_restart = self.controller.restart_pending()
+                if not pending_restart:
+                    self.controller.begin_request()
+                    request.scope["ds_mcp_counted"] = True
 
         if pending_restart:
             response = JSONResponse(
@@ -119,7 +148,7 @@ class ApiKeyAndMetricsMiddleware(BaseHTTPMiddleware):
                 status_code=503,
                 headers={"Retry-After": "2"},
             )
-            if self.controller.claim_restart():
+            if not self.controller.update_gate.locked() and self.controller.claim_restart():
                 response.background = BackgroundTask(_restart_after_response, self.controller)
             return response
 
@@ -156,7 +185,7 @@ def build_app() -> Any:
         return JSONResponse({"ok": True, "service": "dolphinscheduler-platform-mcp", "optimization": controller.report()})
 
     async def metrics(_request: Request) -> JSONResponse:
-        return JSONResponse(controller.report())
+        return JSONResponse({**controller.report(), "tools": server.tool_metrics()})
 
     async def github_push(request: Request) -> JSONResponse:
         secret = os.getenv("DS_MCP_GITHUB_WEBHOOK_SECRET", "")
@@ -182,13 +211,16 @@ def build_app() -> Any:
                 or repository.get("full_name") != "Ice-Pure-Water/dolphinscheduler-ops"):
             return JSONResponse({"accepted": True, "updated": False, "reason": "not_target_main"}, status_code=202)
 
-        async with controller.update_gate:
+        async with _admission(controller) as admitted:
+            if not admitted:
+                return _busy()
             if controller.restart_pending():
                 return JSONResponse({"accepted": True, "reason": "restart_pending"}, status_code=202)
-            while controller.active_requests():
-                await asyncio.sleep(0.1)
-            changed = await asyncio.to_thread(controller.check_github_update_daily, force=True)
-        status = controller.report().get("githubUpdate", {})
+            changed = await controller.update_when_idle(force=True)
+            status = controller.report()["githubUpdate"]
+        if status["status"] == "deferred":
+            return JSONResponse({"accepted": True, "updated": False, "reason": "deferred",
+                                 "githubUpdate": status}, status_code=202)
         if status.get("status") == "check_failed":
             return JSONResponse({"accepted": False, "githubUpdate": status}, status_code=503)
         response = JSONResponse({"accepted": True, "updated": changed, "githubUpdate": status}, status_code=202)

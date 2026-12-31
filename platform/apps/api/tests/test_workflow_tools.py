@@ -1,0 +1,289 @@
+import asyncio
+from copy import deepcopy
+import json
+
+import pytest
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.ds.client import DSClientError
+from app.mcp import workflow_tools as tools
+
+
+PRIVATE = 'DO_NOT_ECHO_7c812'
+NODE = {'project_code': '12', 'definition_code': '41'}
+
+
+def source():
+    return {'processDefinition': {'code': 41, 'projectCode': 12, 'name': 'Sample', 'version': 2,
+                                  'releaseState': 'ONLINE', 'description': PRIVATE, 'timeout': 5,
+                                  'globalParams': [{'prop': 'date', 'value': PRIVATE, 'type': 'VARCHAR', 'direct': 'IN'}]},
+            'taskDefinitionList': [
+                {'code': 32, 'name': 'load', 'taskType': 'SQL', 'taskParams': json.dumps({
+                    'datasource': 1, 'type': 'MYSQL', 'sqlType': '1', 'sql': 'insert into db.final select * from db.stage'})},
+                {'code': 31, 'name': 'run', 'taskType': 'SHELL',
+                 'taskParams': {'rawScript': PRIVATE, 'localParams': [], 'resourceList': []}}],
+            'processTaskRelationList': [{'preTaskCode': 0, 'postTaskCode': 31},
+                                        {'preTaskCode': 31, 'postTaskCode': 32}]}
+
+
+def page(rows):
+    return {'data': {'total': len(rows), 'totalList': rows}}
+
+
+class FakeDS:
+    base_url = 'https://example.invalid'
+    _token = PRIVATE
+    partial = False
+    bad_readback = False
+
+    def __init__(self):
+        self.defs = {'41': source()}
+        self.writes = []
+
+    async def get_workflow_definition(self, project, code):
+        if code not in self.defs:
+            raise DSClientError('missing', PRIVATE)
+        return {'data': deepcopy(self.defs[code])}
+
+    async def list_workflow_definitions(self, project, number, size):
+        if project == '13':
+            raise DSClientError('timeout', PRIVATE)
+        result = page([d['processDefinition'] for d in self.defs.values()])
+        if self.partial:
+            result['data']['total'] += 1
+        return result
+
+    async def list_workflow_versions(self, project, code, number, size):
+        return page([dict(code=41, version=i, operator=123, description=PRIVATE+str(i),
+                          updateTime='2026-01-01 10:00:00') for i in [1, 2]])
+
+    async def check_deployment_contract(self, op, fields):
+        assert op in ('genTaskCodeList', 'createProcessDefinition')
+
+    async def deploy_operation(self, operation, project, target, fields):
+        self.writes.append(operation)
+        if operation == 'genTaskCodeList':
+            return {'data': [101, 102]}
+        assert operation == 'createProcessDefinition' and project == '12' and not target
+        root = {k: fields[k] for k in ('name', 'description', 'locations', 'globalParams', 'timeout', 'executionType')}
+        root.update(code=42, id=99, version=1, projectCode=12, releaseState='ONLINE' if self.bad_readback else 'OFFLINE')
+        self.defs['42'] = {'processDefinition': root, 'taskDefinitionList': json.loads(fields['taskDefinitionJson']),
+                           'processTaskRelationList': json.loads(fields['taskRelationJson'])}
+        return {'data': {'code': 42}}
+
+
+@pytest.fixture
+def fixture(monkeypatch):
+    db = create_engine('sqlite:///:memory:')
+    monkeypatch.setattr(tools, 'engine', db)
+    monkeypatch.setattr(tools, 'SessionLocal', sessionmaker(bind=db, expire_on_commit=False))
+    server = MCPServer('workflow-test')
+    client = FakeDS()
+    events = []
+    tools.register(server, lambda: client, lambda *args: events.append(args))
+
+    def call(name, **args):
+        result = asyncio.run(server.call_tool('dolphinscheduler_' + name, args))
+        assert PRIVATE not in str(result) and 'db.stage' not in str(result)
+        assert not result.is_error
+        return result.structured_content
+
+    yield client, call, server
+    assert PRIVATE not in str(events)
+    with db.connect() as conn:
+        dump = '\n'.join(conn.connection.driver_connection.iterdump())
+        assert PRIVATE not in dump and 'db.stage' not in dump
+    db.dispose()
+
+
+def test_annotations(fixture):
+    _, _, server = fixture
+    tools_list = asyncio.run(server.list_tools())
+    assert len(tools_list) == 8
+    for tool in tools_list:
+        if tool.name.endswith('import_workflow_definition'):
+            assert tool.annotations.destructive_hint
+        else:
+            assert tool.annotations.read_only_hint
+
+
+def test_snapshot_and_compare(fixture):
+    ds, call, _ = fixture
+    first = call('snapshot_workflow', **NODE)
+    ds.defs['41']['taskDefinitionList'][1]['taskParams']['rawScript'] = 'another command'
+    second = call('snapshot_workflow', **NODE, previous_snapshot_id=first['snapshotId'])
+    assert second['comparison']['tasks']['changed'] == [{'key': '31', 'fields': ['digest']}]
+    assert not second['comparison']['relations']['changed'] and not ds.writes
+    ds._token = 'different'
+    with pytest.raises(ToolError):
+        call('snapshot_workflow', **NODE, previous_snapshot_id=first['snapshotId'])
+    ds._token = PRIVATE
+    ds.base_url = 'https://different.invalid'
+    with pytest.raises(ToolError):
+        call('snapshot_workflow', **NODE, previous_snapshot_id=first['snapshotId'])
+
+
+def test_expired_snapshot(fixture, monkeypatch):
+    _, call, _ = fixture
+    first = call('snapshot_workflow', **NODE)
+    from types import SimpleNamespace
+    monkeypatch.setattr(tools, 'time', SimpleNamespace(monotonic=lambda: 10**12))
+    with pytest.raises(ToolError):
+        call('snapshot_workflow', **NODE, previous_snapshot_id=first['snapshotId'])
+
+
+def test_export_validation(fixture):
+    ds, call, _ = fixture
+    exported = call('export_workflow_definition', **NODE)
+    assert exported['createCompatible'] and exported['snapshot']['redacted']
+    assert [t['dependencies'] for t in exported['snapshot']['tasks']] == [[], ['31']]
+    digest = exported['snapshot']['definitionDigest']
+    assert call('validate_workflow_definition', definition=source(), expected_digest=digest)['valid']
+    assert not call('validate_workflow_definition', definition=source(), expected_digest='0'*64)['valid']
+    assert not call('validate_workflow_definition', definition=exported['snapshot'])['valid']
+    ds.defs['41']['processDefinition']['unknown'] = PRIVATE
+    assert not call('export_workflow_definition', **NODE)['createCompatible']
+    assert not ds.writes
+
+
+def args(data=None):
+    return dict(project_code='12', workflow_name='New', definition=data if data is not None else source())
+
+
+def approved(plan):
+    return dict(confirm=True, expected_digest=plan['planDigest'], idempotency_key='workflow-test-create')
+
+
+def test_create_round_trip_and_reject_duplicate(fixture):
+    ds, call, _ = fixture
+    plan = call('import_workflow_definition', **args())
+    assert plan['preview'] and not ds.writes
+    result = call('import_workflow_definition', **args(), **approved(plan))
+    assert result['verified'] and result['created'] and result['releaseState'] == 'OFFLINE'
+    copy = ds.defs['42']
+    assert json.loads(copy['taskDefinitionList'][0]['taskParams'])['rawScript'] == PRIVATE
+    assert copy['processTaskRelationList'][1]['preTaskCode'] == 101
+    assert copy['processTaskRelationList'][1]['postTaskCode'] == 102
+    assert ds.defs['41'] == source()
+    with pytest.raises(ToolError):
+        call('import_workflow_definition', **args(), **approved(plan))
+    assert ds.writes == ['genTaskCodeList', 'createProcessDefinition']
+
+
+@pytest.mark.parametrize('change', ['script', 'name', 'actor', 'endpoint', 'project', 'same_name', 'partial', 'key'])
+def test_reject_changed_context(fixture, change):
+    ds, call, _ = fixture
+    request = args()
+    request.update(approved(call('import_workflow_definition', **request)))
+    if change == 'script':
+        request['definition']['taskDefinitionList'][1]['taskParams']['rawScript'] = 'edited'
+    elif change == 'name':
+        request['workflow_name'] = 'other'
+    elif change == 'actor':
+        ds._token = 'different actor'
+    elif change == 'endpoint':
+        ds.base_url = 'https://other.invalid'
+    elif change == 'project':
+        request['project_code'] = '21'
+    elif change == 'same_name':
+        ds.defs['41']['processDefinition']['name'] = 'new'
+    elif change == 'partial':
+        ds.partial = True
+    elif change == 'key':
+        request['idempotency_key'] = ''
+    with pytest.raises(ToolError) as ex:
+        call('import_workflow_definition', **request)
+    assert PRIVATE not in str(ex.value) and not ds.writes
+
+
+@pytest.mark.parametrize('change', ['task', 'edge', 'root', 'top', 'cycle', 'duplicate', 'param', 'version', 'layout', 'unsupported', 'cross', 'ambiguous_json'])
+def test_never_drop_unknown_inputs(fixture, change):
+    ds, call, _ = fixture
+    data = source()
+    task, edge, root = data['taskDefinitionList'][1], data['processTaskRelationList'][1], data['processDefinition']
+    if change in ('task', 'edge', 'root', 'top'):
+        {'task': task, 'edge': edge, 'root': root, 'top': data}[change]['unknown'] = PRIVATE
+    elif change == 'cycle':
+        data['processTaskRelationList'][0]['preTaskCode'] = 32
+    elif change == 'duplicate':
+        data['taskDefinitionList'].append(task)
+    elif change == 'param':
+        task['taskParams']['unknown'] = PRIVATE
+    elif change == 'version':
+        edge['processDefinitionVersion'] = 9
+    elif change == 'layout':
+        root['locations'] = [{'taskCode': 31, 'x': 2, 'y': 2}]
+    elif change == 'unsupported':
+        task['taskType'] = 'UNREGISTERED'
+    elif change == 'cross':
+        task['projectCode'] = 1
+    elif change == 'ambiguous_json':
+        task['taskParams'] = '{"rawScript":"a","rawScript":"b"}'
+    assert not call('validate_workflow_definition', definition=data)['valid']
+    with pytest.raises(ToolError):
+        call('import_workflow_definition', **args(data))
+    assert not ds.writes
+
+
+def test_readback_must_be_offline(fixture):
+    ds, call, _ = fixture
+    ds.bad_readback = True
+    plan = call('import_workflow_definition', **args())
+    with pytest.raises(ToolError):
+        call('import_workflow_definition', **args(), **approved(plan))
+    assert ds.writes == ['genTaskCodeList', 'createProcessDefinition']
+
+
+def test_search_batch_history_lineage(fixture):
+    ds, call, _ = fixture
+    result = call('search_workflows', project_codes=['12', '13'], query='sAm', release_state='ONLINE')
+    assert result['items'][0]['definitionCode'] == '41' and result['incompleteProjects'] == ['13']
+    assert call('search_workflows', project_codes=['12'], query='41')['complete']
+    batch = call('batch_get_workflow_summary', project_code='12', definition_codes=['41', '42'])
+    assert not batch['complete'] and batch['items'][0]['taskCount'] == 2 and batch['items'][1]['error'] == 'unverified'
+    history = call('get_workflow_change_history', **NODE)
+    assert history['items'][0]['operatorId'] == '123' and history['items'][0]['changedFields'] == ['description']
+    lineage = call('get_workflow_lineage', **NODE)
+    assert [s['direction'] for s in lineage['sqlSignals']] == ['write', 'read']
+    ds.defs['41']['taskDefinitionList'][0]['taskParams'] = {'sql': "select 'from x'", 'datasource': 1}
+    assert call('get_workflow_lineage', **NODE)['unparsedSqlTasks'] == ['32']
+    ds.partial = True
+    assert not call('search_workflows', project_codes=['12'])['complete']
+    assert not ds.writes
+
+
+def test_no_confirmation_by_string_or_after_restart(fixture, monkeypatch):
+    ds, call, _ = fixture
+    request = args()
+    request.update(approved(call('import_workflow_definition', **request)))
+    with pytest.raises(ToolError):
+        call('import_workflow_definition', **dict(request, confirm='true'))
+    monkeypatch.setattr(tools, '_PREVIEW_KEY', b'x' * 32)
+    with pytest.raises(ToolError):
+        call('import_workflow_definition', **request)
+    assert not ds.writes
+
+
+def test_wrong_history_identity(fixture):
+    ds, call, _ = fixture
+
+    async def history(*args):
+        return page([dict(code=41, projectCode=13, version=1)])
+
+    ds.list_workflow_versions = history
+    with pytest.raises(ToolError):
+        call('get_workflow_change_history', **NODE)
+    assert not ds.writes
+
+
+def test_subprocess_reference(fixture):
+    ds, call, _ = fixture
+    ds.defs['42'] = source()
+    ds.defs['42']['processDefinition'].update(code=42, name='child')
+    ds.defs['41']['taskDefinitionList'][1].update(taskType='SUB_PROCESS', taskParams={'processDefinitionCode': 42})
+    result = call('get_workflow_lineage', **NODE)
+    assert result['workflowImpact']['upstream'][0]['definitionCode'] == '42'
+    assert not ds.writes

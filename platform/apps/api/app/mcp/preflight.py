@@ -9,6 +9,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from app.ds.client import DSClientError
 from app.ds.definition_diff import validate_definition_structure
 from app.ds.deployment import Step, definition_fields
+from app.ds.resource_refs import parse_references
 
 
 async def catalog(fetch, key: str) -> dict:
@@ -59,12 +60,14 @@ async def preflight(client, project: str, name: str, steps: list[dict[str, Any]]
         if issues:
             raise ValueError('invalid DAG')
         for step in parsed:
-            for ref in (step.task_params or {}).get('resourceList', []):
-                path = (ref.get('fullName') or ref.get('resourceName')) if isinstance(ref, dict) else ref
-                if not isinstance(path, str) or not path:
-                    add('resource', 'unverified', '资源引用缺少完整路径')
-                else:
-                    paths.add(path)
+            try:
+                refs = parse_references({'taskParams': step.task_params or {}})
+            except ValueError:
+                add('resource', 'unverified', '无法解析资源引用')
+                continue
+            paths.update(refs.paths)
+            if refs.id_only:
+                add('resource', 'unverified', '资源引用缺少完整路径')
     except (ValueError, KeyError, TypeError, ToolError, AttributeError):
         raise ToolError('步骤参数、任务名称或 DAG 校验失败，请检查重复节点、未知依赖与环。') from None
     add('dag', 'passed', '步骤和依赖结构已验证')
@@ -120,6 +123,21 @@ async def preflight(client, project: str, name: str, steps: list[dict[str, Any]]
             await verify(label, lambda: directory(loader, field, expected))
         else:
             add(label, 'unverified', '未指定，无法核实默认配置')
+    environments = {s.environment_code for s in parsed if s.environment_code != -1}
+    queues = {s.task_params['yarnQueue'] for s in parsed if s.task_type == 'SPARK' and s.task_params.get('yarnQueue')}
+
+    async def environment_check():
+        rows = (await client.list_environments())['data']
+        return all(sum(str(row['code']) == str(code) for row in rows) == 1 for code in environments)
+
+    async def queue_check():
+        rows = (await client.list_queues())['data']
+        return all(sum(row['queue'] == name for row in rows) == 1 for name in queues)
+
+    if environments:
+        await verify('environments', environment_check)
+    if queues:
+        await verify('queues', queue_check)
     if sources:
         await verify('dataSources', databases)
     for code, pinned in sorted(children, key=str):

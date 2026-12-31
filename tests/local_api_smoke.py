@@ -177,6 +177,23 @@ class API(http.server.BaseHTTPRequestHandler):
 
     def do_PUT(self):
         calls.append(("PUT", self.path))
+        if (state["allow_writes"] and self.headers.get("token") == "fixture-token"
+                and urlsplit(self.path).path == "/projects/1/process-definition/2"):
+            fields = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            tasks = json.loads(fields["taskDefinitionJson"][0])
+            uploaded = {row["code"]: json.loads(row["taskParams"]) for row in tasks}
+            definition["processDefinition"]["version"] += 1
+            for row in definition["taskDefinitionList"]:
+                if uploaded[row["code"]] != row["taskParams"]:
+                    row["taskParams"] = uploaded[row["code"]]
+                    row["version"] += 1
+            if state.get("bad_sql_readback"):
+                definition["taskDefinitionList"][-1]["taskParams"]["sql"] = "unexpected"
+            for edge in definition["processTaskRelationList"]:
+                edge["processDefinitionVersion"] = definition["processDefinition"]["version"]
+                edge["postTaskVersion"] = task["version"]
+            self.send_json({"code": 0, "data": True})
+            return
         self.send_error(405)
 
     def send_json(self, data):
@@ -229,6 +246,15 @@ class API(http.server.BaseHTTPRequestHandler):
             data["paths"][project + "/schedules/{id}/offline"] = {
                 "post": {"operationId": "offlineSchedule"}
             }
+            data["paths"]["/v2/workflows/{code}"] = {"put": {"operationId": "updateWorkflow"}}
+            data["paths"][project + "/task-definition/{code}"]["put"] = {"operationId": "updateTaskDefinition_1"}
+            data["paths"][defs]["put"] = {
+                "operationId": "updateProcessDefinition",
+                "parameters": [{"name": key, "in": "query"} for key in (
+                    "name", "description", "globalParams", "locations", "timeout",
+                    "taskRelationJson", "taskDefinitionJson", "executionType",
+                )],
+            }
             data["paths"][defs + "/release"] = {
                 "post": {"operationId": "releaseProcessDefinition"}
             }
@@ -252,6 +278,8 @@ class API(http.server.BaseHTTPRequestHandler):
                     data["processDefinition"]["releaseState"] = "ONLINE"
                 if state["broken"]:
                     data["processDefinition"]["locations"] = "[]"
+            elif path.endswith("/task-definition/10"):
+                data = task
             elif path.endswith("/process-definition/2/tasks"):
                 data = [task]
             elif path.endswith("/process-instances"):
@@ -521,7 +549,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     state["active"] = True
     before = len(calls)
-    blocked = cli("release")
+    blocked = cli("release", "--apply", "true")
     check(
         "release blocks active instances before POST",
         blocked.returncode != 0 and not any(m != "GET" for m, _ in calls[before:]),
@@ -653,7 +681,58 @@ with tempfile.TemporaryDirectory() as tmp:
     state["version"] = "3.2.0"
     state["allow_writes"] = True
     state["online"] = False
-    r = cli("release")
+    def preview(*args):
+        before = len(calls)
+        result = cli(*args)
+        return (result.returncode == 0 and json.loads(result.stdout).get("dryRun") is True
+                and all(method == "GET" for method, _ in calls[before:]))
+
+    info = ("update-workflow-info", "--description", "preview")
+    for flags in ((), ("--dry-run",), ("--dry-run=true",), ("--dry-run", "true"), ("--apply", "false")):
+        check(f"preview without PUT {flags}", preview(*info, *flags))
+    for flags in (("--apply",), ("--apply", "yes"), ("--apply=true", "--dry-run"),
+                  ("--dry-run=false",), ("--dry-run", "bad"), ("--apply=true", "--apply=true"),
+                  ("--dryrun", "--apply=true"), ("--apply=true", "--file", "x"),
+                  ("--apply=true", "stray"), ("--description", "--apply=true")):
+        before = len(calls)
+        result = cli(*info, *flags)
+        check(f"reject malformed flags before network {flags}", result.returncode != 0 and len(calls) == before)
+    sql_path = pathlib.Path(tmp) / "updates.json"
+    batch = ("update-definition", "--sql-updates-file", str(sql_path))
+    definition["taskDefinitionList"].append({**task, "code": 11, "taskType": "SHELL", "taskParams": {"rawScript": "echo demo"}})
+    for patch in ({"10": "SELECT 2", "999": "SELECT 3"}, {"11": "SELECT 2"},
+                  {"10": 42}, {"10": "   "}, {"10": None}, {"010": "SELECT 2"}, [], None):
+        sql_path.write_text(json.dumps(patch))
+        before = len(calls)
+        results = [cli(*batch, *flags) for flags in [("--dry-run",), ("--apply=true",)]]
+        check(f"reject invalid SQL batch {patch} before PUT", all(r.returncode != 0 for r in results)
+              and all(method == "GET" for method, _ in calls[before:]))
+    sql_path.write_text(json.dumps({"10": "SELECT 2"}))
+    check("single task defaults to preview", preview("update-task", "--task-code", "10", "--sql-updates-file", str(sql_path)))
+    definition["taskDefinitionList"][1] = dict(task)
+    before = len(calls)
+    result = cli(*batch, "--apply=true")
+    check("reject ambiguous task before PUT", result.returncode != 0 and all(m == "GET" for m, _ in calls[before:]))
+    definition["taskDefinitionList"][1]["code"] = 11
+    sql_path.write_text(json.dumps({"10": "SELECT 2", "11": "SELECT 3"}))
+    check("valid batch defaults to preview", preview(*batch))
+    before = len(calls)
+    result = cli(*batch, "--apply=true")
+    check("explicit apply updates and verifies both SQL tasks once", result.returncode == 0
+          and [row["taskParams"]["sql"] for row in definition["taskDefinitionList"]] == ["SELECT 2", "SELECT 3"]
+          and len(json.loads(result.stdout)["diff"]["changedTasks"]) == 2
+          and [m for m, _ in calls[before:] if m != "GET"] == ["PUT"])
+    state["bad_sql_readback"] = True
+    sql_path.write_text(json.dumps({"10": "SELECT 4", "11": "SELECT 5"}))
+    before = len(calls)
+    result = cli(*batch, "--apply", "true")
+    check("reject mismatched batch SQL readback without retry", result.returncode != 0
+          and "Task params readback mismatch" in result.stderr
+          and [m for m, _ in calls[before:] if m != "GET"] == ["PUT"])
+    state["bad_sql_readback"] = False
+    definition["taskDefinitionList"].pop()
+    check("release defaults to preview", preview("release"))
+    r = cli("release", "--apply", "true")
     check(
         "mock release reads back ONLINE",
         r.returncode == 0
@@ -668,14 +747,14 @@ with tempfile.TemporaryDirectory() as tmp:
         "endTime": "2035-02-01 00:00:00",
         "releaseState": "OFFLINE",
     }
-    r = cli("create-schedule", "--schedule", json.dumps(schedule))
+    check("schedule creation defaults to preview", preview("create-schedule", "--schedule", json.dumps(schedule)))
+    r = cli("create-schedule", "--schedule", json.dumps(schedule), "--apply", "true")
     check(
         "mock creates requested schedule with custom cron and timezone",
         r.returncode == 0
         and state["schedule_created"]
         and json.loads(r.stdout)["timezoneId"] == "UTC",
     )
-    before = len(calls)
     before = len(calls)
     duplicate = cli("create-schedule", "--schedule", json.dumps(schedule))
     check(
@@ -688,19 +767,21 @@ with tempfile.TemporaryDirectory() as tmp:
         "unrelated schedule ID is rejected before POST",
         r.returncode != 0 and all(m == "GET" for m, _ in calls[before:]),
     )
-    r = cli("online-schedule", "--id", "9")
+    check("schedule enable defaults to preview", preview("online-schedule", "--id", "9"))
+    r = cli("online-schedule", "--id", "9", "--apply", "true")
     check(
         "schedule online verifies readback",
         r.returncode == 0 and json.loads(r.stdout)["releaseState"] == "ONLINE",
     )
+    check("schedule disable defaults to preview", preview("offline-schedule", "--id", "9"))
     state["no_write_effect"] = True
-    r = cli("offline-schedule", "--id", "9")
+    r = cli("offline-schedule", "--id", "9", "--apply", "true")
     check(
         "schedule detects missing write effect",
         r.returncode != 0 and "readback mismatch" in r.stderr,
     )
     state["no_write_effect"] = False
-    r = cli("offline-schedule", "--id", "9")
+    r = cli("offline-schedule", "--id", "9", "--apply", "true")
     check(
         "schedule offline verifies readback",
         r.returncode == 0 and json.loads(r.stdout)["releaseState"] == "OFFLINE",

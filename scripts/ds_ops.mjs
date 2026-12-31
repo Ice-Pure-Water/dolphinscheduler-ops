@@ -2,21 +2,83 @@
 // DolphinScheduler 3.2.0 operations with OpenAPI operationId guards.
 import process from 'node:process';
 import { isIP } from 'node:net';
-import { runLifecycle } from './ds_lifecycle.mjs';
+import { runLifecycle, shouldApply } from './ds_lifecycle.mjs';
 import { uploadResource } from './ds_resource.mjs';
 import { requireId, waitRun } from './ds_tracking.mjs';
 import { readFile, writeFile } from 'node:fs/promises';
 
-const args = process.argv.slice(2);
-const command = args[0];
-const opts = {};
-for (let i=1;i<args.length;i++) {
-  if(!args[i].startsWith('--')) continue;
-  const name=args[i].slice(2);
-  const value=args[++i];
-  if(name==='global-param' && Object.hasOwn(opts,name)) opts[name]=Array.isArray(opts[name])?[...opts[name],value]:[opts[name],value];
-  else opts[name]=value;
+const [command, ...args] = process.argv.slice(2);
+const readOptions = {
+  projects: ['search'], workflows: ['search'],
+  monitor: ['from', 'to', 'preview-next'], inspect: ['diagnose', 'diagnose-only'],
+  'inspect-instance': ['id', 'name'], 'show-sql': ['out'],
+  'wait-run': ['id', 'trigger', 'expected-count', 'wait-seconds', 'poll-seconds', 'result-check'],
+};
+const writeOptions = {
+  release: ['state', 'name'],
+  'create-schedule': ['schedule', 'warning-type', 'warning-group-id', 'failure-strategy', 'worker-group', 'tenant'],
+  'online-schedule': ['id'], 'offline-schedule': ['id'],
+  'update-workflow-info': ['description'],
+  'update-task': ['task-code', 'sql-updates-file', 'task-params-updates-file'],
+  'update-definition': ['description', 'global-param', 'sql-updates-file', 'task-params-updates-file'],
+  start: ['worker-group', 'tenant', 'global-param'],
+  backfill: ['from', 'to', 'worker-group', 'tenant', 'global-param'],
+  'instance-action': ['action', 'id'], 'upload-resource': ['file'],
+};
+function parseOptions(command, args) {
+  const writes = Object.hasOwn(writeOptions, command);
+  if (!writes && !Object.hasOwn(readOptions, command)) throw new Error('Unknown DS command');
+  const allowed = new Set(['project', 'code', ...(writes ? writeOptions[command] : readOptions[command])]);
+  if (writes) {
+    allowed.add('apply');
+    allowed.add('dry-run');
+  }
+  const options = Object.create(null);
+  for (let i = 0; i < args.length; i++) {
+    const option = /^--([a-z-]+)(?:=([\s\S]*))?$/.exec(args[i]);
+    if (!option || !allowed.has(option[1])) throw new Error('Unknown or misplaced CLI argument');
+    const [, name, inline] = option;
+    let value = inline;
+    if (value === undefined) {
+      if (args[i + 1] !== undefined && !args[i + 1].startsWith('--')) value = args[++i];
+      else if (name === 'dry-run') value = 'true';
+      else throw new Error(`Missing value for --${name}`);
+    }
+    if (value === '' && name !== 'description') throw new Error(`Empty --${name}`);
+    if (name === 'dry-run' && value !== 'true') throw new Error('Use --dry-run for preview or --apply true for execution');
+    if (['apply', 'preview-next', 'diagnose', 'diagnose-only'].includes(name) && !['true', 'false'].includes(value)) {
+      throw new Error(`--${name} must be true or false`);
+    }
+    if (Object.hasOwn(options, name)) {
+      if (name !== 'global-param' || !['start', 'backfill'].includes(command)) throw new Error(`Duplicate --${name}`);
+      options[name] = [options[name], value].flat();
+    } else options[name] = value;
+  }
+  if (options.apply !== undefined && options['dry-run']) throw new Error('Choose only one of --dry-run and --apply');
+  return options;
 }
+const opts = parseOptions(command, args);
+
+async function readPatches(path, tasks, sql) {
+  if (!path) return {};
+  let patches;
+  try { patches = JSON.parse(await readFile(path, 'utf8')); }
+  catch { throw new Error('Unable to read patch file as JSON'); }
+  if (!patches || Array.isArray(patches) || typeof patches !== 'object') throw new Error('Expected task patch object');
+  for (const [code, value] of Object.entries(patches)) {
+    requireCode(code, 'Task patch key');
+    const matches = tasks.filter(task => String(task.code) === code);
+    if (matches.length !== 1) throw new Error(`Task ${code} must occur exactly once in the target workflow`);
+    if (sql) {
+      if (matches[0].taskType !== 'SQL') throw new Error(`Task ${code} is not a SQL task`);
+      if (typeof value !== 'string' || !value.trim()) throw new Error(`Task ${code} requires non-empty SQL text`);
+    } else if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.keys(value).length) {
+      throw new Error(`Task ${code} requires a non-empty parameter patch`);
+    }
+  }
+  return patches;
+}
+
 const base = process.env.DS_URL;
 const token = process.env.DS_TOKEN;
 if (!base || !token) throw new Error('Set DS_URL and DS_TOKEN in the environment');
@@ -284,7 +346,7 @@ if (command === 'wait-run') {
       tableReferences:refs};
   });
   const relationStats=detail.processTaskRelationList.map(r=>({preTaskCode:r.preTaskCode,preTaskVersion:r.preTaskVersion,postTaskCode:r.postTaskCode,postTaskVersion:r.postTaskVersion}));
-  if(opts.diagnose) { console.error(JSON.stringify({processKeys:Object.keys(d),locationsType:typeof d.locations,locationsLength:String(d.locations??'').length,taskParamTypes:detail.taskDefinitionList.map(t=>[t.code,typeof t.taskParams]),taskCount:tasks.length,relationStats},null,2)); if(opts['diagnose-only']==='true') process.exit(0); }
+  if(opts.diagnose==='true'||opts['diagnose-only']==='true') { console.error(JSON.stringify({processKeys:Object.keys(d),locationsType:typeof d.locations,locationsLength:String(d.locations??'').length,taskParamTypes:detail.taskDefinitionList.map(t=>[t.code,typeof t.taskParams]),taskCount:tasks.length,relationStats},null,2)); if(opts['diagnose-only']==='true') process.exit(0); }
   console.log(JSON.stringify({definition:{code:d?.code,name:d?.name,releaseState:d?.releaseState,version:d?.version,id:d?.id,taskCount:tasks.length},tasks,activeInstances:active.map(x=>({id:x.id,state:x.state,startTime:x.startTime})),schedules},null,2));
 } else if(command==='inspect-instance') {
   let id=opts.id;
@@ -326,6 +388,7 @@ if (command === 'wait-run') {
   await requireIdle();
   const scheduleBaseline = await readSchedules(before);
   const name = opts.name ?? before.name;
+  if (!shouldApply(opts, {command, project, code, name, before: before.releaseState, state, scheduleBaseline})) process.exit(0);
   await request('POST', `/projects/${project}/process-definition/${code}/release`, {releaseState: state, name});
   const {definition: after} = await readWorkflow();
   if (after.releaseState !== state) throw new Error(`Release readback is ${after.releaseState}`);
@@ -353,11 +416,13 @@ if (command === 'wait-run') {
   if ((await readSchedules(workflow)).some(sameSchedule)) {
     throw new Error('Identical schedule already exists for this workflow');
   }
-  const created = await request('POST', `/projects/${project}/schedules`, {
+  const fields = {
     processDefinitionCode: code, schedule: JSON.stringify({...s, releaseState: 'OFFLINE'}),
     warningType: opts['warning-type'] ?? 'NONE', warningGroupId: opts['warning-group-id'],
     failureStrategy: opts['failure-strategy'] ?? 'END', workerGroup: opts['worker-group'], tenantCode: opts.tenant,
-  });
+  };
+  if (!shouldApply(opts, {command, project, code, fields})) process.exit(0);
+  const created = await request('POST', `/projects/${project}/schedules`, fields);
   const id = created?.id ?? created?.schedule?.id;
   if (!id) throw new Error('Schedule creation was accepted without an ID; inspect before retrying');
   const after = await readSchedule(workflow, id);
@@ -377,6 +442,7 @@ if (command === 'wait-run') {
   }
   if (online && workflow.releaseState !== 'ONLINE') throw new Error('Workflow must be ONLINE before enabling its schedule');
   await requireIdle();
+  if (!shouldApply(opts, {command, project, code, id: opts.id, before: before.releaseState, target})) process.exit(0);
   await request('POST', `/projects/${project}/schedules/${opts.id}/${action}`);
   const after = await readSchedule(workflow, opts.id);
   if (after.releaseState !== target) throw new Error('Schedule state readback mismatch');
@@ -390,7 +456,7 @@ if (command === 'wait-run') {
   if((instances?.totalList??[]).some(x=>!terminal.has(String(x.state).toUpperCase()))) throw new Error('Active instances exist; refusing update');
   const payload={name:p.name,description:opts.description,releaseState:'OFFLINE',globalParams:typeof p.globalParams==='string'?p.globalParams:JSON.stringify(p.globalParams??[]),warningGroupId:p.warningGroupId??undefined,timeout:p.timeout??0,executionType:p.executionType??'PARALLEL',location:typeof p.locations==='string'?p.locations:JSON.stringify(p.locations??[])};
   const diff={workflow:{code:p.code,version:p.version,state:p.releaseState,expectedNextVersion:p.version+1,descriptionFrom:p.description??'',descriptionTo:opts.description},taskCount:detail.taskDefinitionList.length,relationCount:detail.processTaskRelationList.length};
-  if(opts['dry-run']==='true') { console.log(JSON.stringify({dryRun:true,diff},null,2)); process.exit(0); }
+  if (!shouldApply(opts, {diff})) process.exit(0);
   assertOp('/v2/workflows/{code}','put','updateWorkflow');
   let result;
   try { result=await request('PUT',`/v2/workflows/${code}`,payload,false,true); }
@@ -426,14 +492,12 @@ if (command === 'wait-run') {
     if((wdetail.taskDefinitionList??[]).some(t=>String(t.code)===String(taskCode))) usages.push(Number(workflow.code));
   }
   if(usages.length!==1||usages[0]!==Number(code)) throw new Error(`Task must be used only by the target workflow; usages=${JSON.stringify(usages)}`);
-  const sqlUpdates=opts['sql-updates-file']?JSON.parse(await readFile(opts['sql-updates-file'],'utf8')):{};
-  const paramUpdates=opts['task-params-updates-file']?JSON.parse(await readFile(opts['task-params-updates-file'],'utf8')):{};
+  const sqlUpdates=await readPatches(opts['sql-updates-file'], detail.taskDefinitionList, true);
+  const paramUpdates=await readPatches(opts['task-params-updates-file'], detail.taskDefinitionList, false);
   if(Object.keys(sqlUpdates).some(k=>k!==String(taskCode))||Object.keys(paramUpdates).some(k=>k!==String(taskCode))) throw new Error('Task update files must contain only the selected task code');
   const patch=paramUpdates[String(taskCode)]??{};
   const allowed=selected.taskType==='SHELL'?['localParams','rawScript','description']:['localParams','description'];
   if(Object.keys(patch).some(k=>!allowed.includes(k))) throw new Error(`Unsupported fields for ${selected.taskType} task`);
-  if(Object.hasOwn(sqlUpdates,String(taskCode))&&selected.taskType!=='SQL') throw new Error('SQL text patch requires a SQL task');
-  if(Object.hasOwn(sqlUpdates,String(taskCode))&&typeof sqlUpdates[String(taskCode)]!=='string') throw new Error('SQL patch value must be a string');
   if(patch.localParams!==undefined&&(!Array.isArray(patch.localParams)||patch.localParams.some(x=>!x||typeof x.prop!=='string'||!['IN','OUT'].includes(x.direct)||typeof x.type!=='string'))) throw new Error('Invalid localParams patch');
   if(patch.rawScript!==undefined&&typeof patch.rawScript!=='string') throw new Error('rawScript patch must be a string');
   if(patch.description!==undefined&&typeof patch.description!=='string') throw new Error('description patch must be a string');
@@ -448,7 +512,7 @@ if (command === 'wait-run') {
   const nextDescription=patch.description??selected.description??'';
   const taskPayload={id:selected.id,code:selected.code,name:selected.name,version:selected.version,description:nextDescription,projectCode:selected.projectCode,userId:selected.userId,taskType:selected.taskType,taskParams:JSON.stringify(params),flag:selected.flag,isCache:selected.isCache,taskPriority:selected.taskPriority,workerGroup:selected.workerGroup,environmentCode:selected.environmentCode,failRetryTimes:selected.failRetryTimes,failRetryInterval:selected.failRetryInterval,timeoutFlag:selected.timeoutFlag,timeoutNotifyStrategy:selected.timeoutNotifyStrategy,timeout:selected.timeout,delayTime:selected.delayTime,resourceIds:selected.resourceIds,taskGroupId:selected.taskGroupId,taskGroupPriority:selected.taskGroupPriority,cpuQuota:selected.cpuQuota,memoryMax:selected.memoryMax,taskExecuteType:selected.taskExecuteType,dependence:selected.dependence??''};
   const diff={workflow:{code:p.code,name:p.name,version:p.version,state:p.releaseState,expectedNextVersion:p.version+1},task:{code:selected.code,name:selected.name,type:selected.taskType,fromVersion:selected.version,toVersion:selected.version+1,changedFields:[...(Object.hasOwn(sqlUpdates,String(taskCode))?['sql']:[]),...Object.keys(patch)]},uniqueWorkflowUsage:usages};
-  if(opts['dry-run']==='true') { console.log(JSON.stringify({dryRun:true,diff},null,2)); process.exit(0); }
+  if (!shouldApply(opts, {diff})) process.exit(0);
   let result;
   {
     assertOp('/projects/{projectCode}/task-definition/{code}','put','updateTaskDefinition_1');
@@ -480,14 +544,12 @@ if (command === 'wait-run') {
   if(globalUpdate && !globalUpdate.includes('=')) throw new Error('--global-param must be name=value');
   const [prop,value]=globalUpdate?[globalUpdate.slice(0,globalUpdate.indexOf('=')),globalUpdate.slice(globalUpdate.indexOf('=')+1)]:[undefined,undefined];
   const next=globalUpdate?(globals.some(x=>x.prop===prop)?globals.map(x=>x.prop===prop?{...x,value}:x):[...globals,{prop,direct:'IN',type:'VARCHAR',value}]):globals;
-  const updates=opts['sql-updates-file']?JSON.parse(await readFile(opts['sql-updates-file'],'utf8')):{};
-  const paramUpdates=opts['task-params-updates-file']?JSON.parse(await readFile(opts['task-params-updates-file'],'utf8')):{};
+  const updates=await readPatches(opts['sql-updates-file'], detail.taskDefinitionList, true);
+  const paramUpdates=await readPatches(opts['task-params-updates-file'], detail.taskDefinitionList, false);
   if(!Object.keys(updates).length && !Object.keys(paramUpdates).length && !globalUpdate) throw new Error('No definition changes requested');
   const validLocalParams=v=>Array.isArray(v)&&v.every(x=>x&&typeof x.prop==='string'&&['IN','OUT'].includes(x.direct)&&typeof x.type==='string');
   for(const [taskCode,patch] of Object.entries(paramUpdates)) {
-    if(!/^\d+$/.test(taskCode)||!patch||typeof patch!=='object'||Array.isArray(patch)) throw new Error('Invalid task patch');
     const target=detail.taskDefinitionList.find(t=>String(t.code)===taskCode);
-    if(!target) throw new Error(`Task ${taskCode} is not part of this workflow`);
     const allowed=target.taskType==='SUB_PROCESS'?['localParams','processDefinitionVersion']:
       target.taskType==='SHELL'?['localParams','rawScript','description']:
       target.taskType==='SQL'?['localParams','description']:[];
@@ -524,8 +586,9 @@ if (command === 'wait-run') {
   ])));
   const changedCodeSet=new Set([...Object.keys(updates),...Object.keys(paramUpdates)]);
   const changedTasks=tasks.filter(t=>changedCodeSet.has(String(t.code)));
+  if (changedTasks.length !== changedCodeSet.size) throw new Error('Patch target count mismatch');
   const diff={workflow:{code:p.code,version:p.version,state:p.releaseState,descriptionChange:opts.description!==undefined?{from:p.description??'',to:opts.description}:null},changedTasks:changedTasks.map(t=>({code:t.code,name:t.name,type:t.taskType,fromVersion:t.version,toVersion:t.version+1,changedFields:[...(Object.hasOwn(updates,String(t.code))?['sql']:[]),...Object.keys(paramUpdates[String(t.code)]??{})]})),globalParameter:globalUpdate?{name:prop,from:globals.find(x=>x.prop===prop)?.value??null,to:value}:null,taskCount:tasks.length,relationCount:relations.length};
-  if(opts['dry-run']==='true') { console.log(JSON.stringify({dryRun:true,diff},null,2)); process.exit(0); }
+  if (!shouldApply(opts, {diff})) process.exit(0);
   const update={name:p.name,description:opts.description??p.description??'',globalParams:JSON.stringify(next),locations:typeof p.locations==='string'?p.locations:JSON.stringify(p.locations??[]),timeout:p.timeout??0,taskRelationJson:JSON.stringify(relations),taskDefinitionJson:JSON.stringify(tasks),executionType:p.executionType??'PARALLEL'};
   const updateOperation=spec.paths[path]?.put;
   const declaredQueryParams=new Set((updateOperation?.parameters??[]).filter(x=>x.in==='query').map(x=>x.name));
@@ -545,7 +608,8 @@ if (command === 'wait-run') {
     const versions=(readback?.taskDefinitionList??[]).map(t=>({code:t.code,version:t.version}));
     throw new Error(`Definition update failed; no retry was sent. Readback: version=${current?.version}, state=${current?.releaseState}, taskVersions=${JSON.stringify(versions)}. ${e.message}`);
   }
-  const afterDetail=await request('GET',actualDef); const after=afterDetail?.processDefinition;
+  const {detail: afterDetail, definition: after} = await readWorkflow();
+  if (after.releaseState !== 'OFFLINE') throw new Error('Workflow state changed during update');
   if(opts.description!==undefined&&after?.description!==opts.description) throw new Error('Workflow description readback mismatch');
   const afterGlobals=typeof after?.globalParams==='string'?JSON.parse(after.globalParams):(after?.globalParams??[]);
   if(globalUpdate&&!afterGlobals.some(x=>x.prop===prop&&x.value===value)) throw new Error('Global parameter readback mismatch');
@@ -553,11 +617,13 @@ if (command === 'wait-run') {
   for(const expected of tasks) {
     const actual=afterDetail.taskDefinitionList.find(t=>t.code===expected.code);
     const expectedVersion=expected.version+(changedCodeSet.has(String(expected.code))?1:0);
+    if (actual?.taskType !== expected.taskType) throw new Error(`Task type readback mismatch for ${expected.code}`);
     if(!actual||actual.version!==expectedVersion) throw new Error(`Task version readback mismatch for ${expected.code}: expected ${expectedVersion}, got ${actual?.version}`);
     const expectedParams=JSON.parse(expected.taskParams),actualParams=typeof actual.taskParams==='string'?JSON.parse(actual.taskParams):actual.taskParams;
     if(JSON.stringify(expectedParams)!==JSON.stringify(actualParams)) throw new Error(`Task params readback mismatch for ${expected.code}`);
     if(expected.description!==actual.description) throw new Error(`Task description readback mismatch for ${expected.code}`);
   }
+  if (afterDetail.taskDefinitionList.filter(t => changedCodeSet.has(String(t.code))).length !== changedCodeSet.size) throw new Error('Patch readback count mismatch');
   if(after.version!==p.version+1) throw new Error(`Workflow version readback mismatch: expected ${p.version+1}, got ${after.version}`);
   for(const expected of detail.processTaskRelationList) {
     const actual=afterDetail.processTaskRelationList.find(r=>r.preTaskCode===expected.preTaskCode&&r.postTaskCode===expected.postTaskCode);

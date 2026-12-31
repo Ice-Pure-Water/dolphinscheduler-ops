@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from pathlib import PurePosixPath
 from typing import Any
@@ -13,6 +12,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.ds.jobs import JobConflict, create_change_set, create_job, record_tool_call, request_digest, transition_job
 from app.ds.policy import PolicySettings
+from app.ds.resource_refs import numeric_code, parse_references
 from app.models import AgentJob, ToolCall, now
 
 _MAX_TEXT_RESOURCE_BYTES = 1024 * 1024
@@ -31,7 +31,7 @@ class ResourceDeployment:
                 or len(self.path) > 1024):
             raise ValueError("资源目标必须是规范的 DS FILE 全路径")
         if self.path.startswith("/"):
-            if ".." in PurePosixPath(self.path).parts or self.path.endswith("/"):
+            if any(part in {"", ".", ".."} for part in self.path.split("/")[1:]):
                 raise ValueError("资源目标必须是规范的 DS FILE 全路径")
         else:
             parsed = urlsplit(self.path)
@@ -58,6 +58,7 @@ class ResourceDeployment:
 
     async def _all(self, parent: str) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
+        seen: set[str] = set()
         total: int | None = None
         for page_no in range(1, 51):
             response = await self.client.list_resources(parent, self.tenant, "FILE", page_no, 100)
@@ -70,21 +71,30 @@ class ResourceDeployment:
                 total = data["total"]
             elif total != data["total"]:
                 raise ValueError("读取资源时 total 发生变化")
+            if len(data["totalList"]) != min(100, total - len(rows)):
+                raise ValueError("DS 资源分页长度异常")
             for item in data["totalList"]:
                 if not isinstance(item, dict) or not isinstance(item.get("fullName"), str):
                     raise ValueError("DS 资源列表含无效资源记录")
+                if not item["fullName"] or item["fullName"] in seen:
+                    raise ValueError("DS 资源路径重复或缺失")
+                seen.add(item["fullName"])
                 rows.append(item)
             if len(rows) == total:
                 return rows
-            if len(data["totalList"]) != 100:
-                raise ValueError("DS 资源分页未读完")
         raise ValueError("DS 资源分页超过安全页数")
 
     async def _find(self, parent: str) -> dict[str, Any] | None:
         matches = [row for row in await self._all(parent) if row.get("fullName") == self.path]
         if len(matches) > 1:
             raise ValueError("DS 资源路径重复")
-        return matches[0] if matches else None
+        if not matches:
+            return None
+        row = matches[0]
+        if (row.get("directory") or row.get("isDirectory") or row.get("type", "FILE") != "FILE"
+                or row.get("tenantCode", self.tenant) != self.tenant):
+            raise ValueError("目标不是当前租户的 FILE 资源")
+        return row
 
     async def _content(self) -> str:
         chunks: list[str] = []
@@ -98,6 +108,10 @@ class ResourceDeployment:
                  if isinstance(data, dict) and isinstance(data.get(key), str)), None)
             if not isinstance(text, str):
                 raise ValueError("DS 资源内容回读结构无法识别")
+            if chunks and text and not chunks[-1].endswith(("\n", "\r")):
+                # DS can join each page of lines without a trailing newline.
+                chunks.append("\n")
+                size += 1
             size += len(text.encode("utf-8"))
             if size > _MAX_TEXT_RESOURCE_BYTES:
                 raise ValueError("资源回读超过 1 MiB 上限")
@@ -154,7 +168,12 @@ class ResourceDeployment:
             session.commit()
         return True
 
-    async def write_text(self, content: str, *, update: bool = False) -> dict[str, Any]:
+    async def write_text(self, content: str, *, update: bool = False, expected_sha256: str | None = None,
+                         expected_resource_id: str | None = None) -> dict[str, Any]:
+        if expected_sha256 is not None:
+            if not update or not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
+                raise ValueError("expected_sha256 仅适用于更新，必须是 64 位十六进制摘要")
+            expected_sha256 = expected_sha256.lower()
         if not isinstance(content, str) or not content or len(content.encode("utf-8")) > _MAX_TEXT_RESOURCE_BYTES:
             raise ValueError("资源文本不能为空且不得超过 1 MiB")
         parent, suffix = self.validate_target()
@@ -164,8 +183,12 @@ class ResourceDeployment:
             prior = session.scalar(select(AgentJob).where(AgentJob.idempotency_key == self.key))
             if prior and prior.status == "succeeded":
                 replay = True
-        if update and current is None:
-            raise ValueError("待更新资源不存在")
+        if (update or replay) and current is None:
+            raise ValueError("待更新或回放的资源不存在")
+        if current and not str(current.get("id") or "").strip():
+            raise ValueError("资源缺少有效 ID")
+        if expected_resource_id is not None and (not current or str(current["id"]) != expected_resource_id):
+            raise ValueError("写前资源身份已变化，请重新预览")
         if not update and current is not None and not replay:
             raise ValueError("同名 DS 资源已存在，拒绝覆盖")
         before_text = await self._content() if current else ""
@@ -176,6 +199,10 @@ class ResourceDeployment:
         operation = "updateResourceContent" if update else "onlineCreateResource"
         request = {"action": action, "path": self.path, "tenant": self.tenant,
                    "sha256": proposed["sha256"]}
+        if expected_sha256 is not None:
+            request["expectedSha256"] = expected_sha256
+            if not replay and baseline["sha256"] != expected_sha256:
+                raise ValueError("资源内容与 expected_sha256 不一致，请重新预览")
         if not self._begin(request, baseline, proposed, action, operation):
             observed = await self._content()
             if hashlib.sha256(observed.encode()).hexdigest() != proposed["sha256"]:
@@ -191,13 +218,16 @@ class ResourceDeployment:
             if update:
                 if not again or str(again.get("id")) != str(current.get("id")):
                     raise ValueError("资源更新前身份变化")
+                if hashlib.sha256((await self._content()).encode()).hexdigest() != baseline["sha256"]:
+                    raise ValueError("资源更新前内容变化，请重新预览")
             elif again is not None:
                 raise ValueError("资源创建前同名对象已出现")
             self._record_for_dispatch(operation, fields)
             await self.client.deploy_operation(operation, self.project, "", fields)
             after = await self._find(parent)
             observed = await self._content()
-            if after is None or hashlib.sha256(observed.encode()).hexdigest() != proposed["sha256"]:
+            if (not after or not after.get("id") or (update and str(after["id"]) != baseline["id"])
+                    or hashlib.sha256(observed.encode()).hexdigest() != proposed["sha256"]):
                 raise ValueError("资源写后路径或内容哈希回读不一致")
             self._finish(ok=True)
             return {"path": self.path, "resourceId": str(after.get("id", "")),
@@ -207,6 +237,69 @@ class ResourceDeployment:
             self._finish(ok=False, error_code=type(exc).__name__)
             raise
 
+    async def _catalog(self, project: str | None = None) -> list[str]:
+        codes: dict[str, None] = {}
+        total = None
+        for page in range(1, 51):
+            response = (await self.client.list_projects(page, 100) if project is None
+                        else await self.client.list_workflow_definitions(project, page, 100))
+            data = response.get("data", response) if isinstance(response, dict) else None
+            if not isinstance(data, dict) or type(data.get("total")) is not int or data["total"] < 0:
+                raise ValueError("资源引用检查缺少有效总数")
+            if total is None:
+                total = data["total"]
+            rows = data.get("totalList")
+            if data["total"] != total or not isinstance(rows, list) or len(rows) != min(100, total - len(codes)):
+                raise ValueError("资源引用检查分页不完整")
+            for row in rows:
+                if not isinstance(row, dict) or (project and str(row.get("projectCode", project)) != project):
+                    raise ValueError("资源引用检查目录归属不符")
+                code = numeric_code(row.get("code", row.get("projectCode") if project is None else None))
+                if code in codes:
+                    raise ValueError("资源引用检查遇到重复编码")
+                codes[code] = None
+            if len(codes) == total:
+                return list(codes)
+        raise ValueError("资源引用检查分页超过上限")
+
+    async def scan_references(self, resource_id: str, project: str | None = None) -> dict[str, Any]:
+        """Enumerate visible, explicitly declared references only. No deletion authorization."""
+        projects = await self._catalog()
+        if project is not None:
+            if project not in projects:
+                raise ValueError("未核实指定项目")
+            projects = [project]
+        if not projects:
+            raise ValueError("没有可核实的项目，无法检查资源引用")
+        references = []
+        scanned = 0
+        for project_code in projects:
+            for code in await self._catalog(project_code):
+                response = await self.client.get_workflow_definition(project_code, code)
+                detail = response.get("data") if isinstance(response, dict) else None
+                root = detail.get("processDefinition") if isinstance(detail, dict) else None
+                if (not isinstance(root, dict) or str(root.get("code")) != code
+                        or str(root.get("projectCode")) != project_code
+                        or not isinstance(detail.get("taskDefinitionList"), list)):
+                    raise ValueError("资源引用检查遇到工作流身份或任务列表不完整")
+                seen = set()
+                scanned += 1
+                for task in detail["taskDefinitionList"]:
+                    if not isinstance(task, dict) or str(task.get("projectCode", project_code)) != project_code:
+                        raise ValueError("资源引用检查任务归属无效")
+                    task_code = numeric_code(task.get("code"))
+                    if task_code in seen:
+                        raise ValueError("资源引用检查遇到重复任务编码")
+                    seen.add(task_code)
+                    refs = parse_references(task)
+                    if resource_id in refs.ids or self.path in refs.paths:
+                        references.append({"projectCode": project_code, "definitionCode": code,
+                                           "taskCode": task_code, "byId": resource_id in refs.ids,
+                                           "byPath": self.path in refs.paths})
+        return {"resourceId": resource_id, "fullName": self.path, "references": references,
+                "scannedProjects": len(projects), "scannedWorkflows": scanned,
+                "scope": "visible_projects" if project is None else "specified_project", "complete": True}
+
     async def delete(self) -> dict[str, Any]:
         if not self.policy.resource_delete_global_scan_confirmed:
             raise PermissionError("资源删除默认拒绝；需确认 DS 账号可完整扫描所有项目引用")
@@ -214,71 +307,11 @@ class ResourceDeployment:
         current = await self._find(parent)
         if current is None:
             raise ValueError("待删除资源不存在")
-        resource_id = str(current.get("id") or "")
-        if not resource_id:
-            raise ValueError("待删除资源缺少 DS resource ID")
+        resource_id = numeric_code(current.get("id"))
         before_hash = hashlib.sha256((await self._content()).encode()).hexdigest()
-        projects: list[str] = []
-        project_total: int | None = None
-        for page_no in range(1, 51):
-            response = await self.client.list_projects(page_no, 100)
-            data = response.get("data", response)
-            if not isinstance(data, dict) or not isinstance(data.get("totalList"), list) or type(data.get("total")) is not int:
-                raise ValueError("资源引用检查遇到不完整项目分页")
-            if project_total is None:
-                project_total = data["total"]
-            elif project_total != data["total"]:
-                raise ValueError("资源引用检查项目总数发生变化")
-            for project in data["totalList"]:
-                code = str(project.get("code")) if isinstance(project, dict) else ""
-                if not code.isdecimal() or code in projects:
-                    raise ValueError("资源引用检查遇到无效或重复项目编码")
-                projects.append(code)
-            if len(projects) == project_total:
-                break
-            if len(data["totalList"]) != 100:
-                raise ValueError("资源引用检查未能读完项目分页")
-        else:
-            raise ValueError("资源引用检查项目分页超过安全页数")
-        for project_code in projects:
-            rows: list[dict[str, Any]] = []
-            total: int | None = None
-            for page_no in range(1, 51):
-                response = await self.client.list_workflow_definitions(project_code, page_no, 100)
-                data = response.get("data", response)
-                if not isinstance(data, dict) or not isinstance(data.get("totalList"), list) or type(data.get("total")) is not int:
-                    raise ValueError("资源引用检查遇到不完整工作流分页")
-                if total is None:
-                    total = data["total"]
-                elif total != data["total"]:
-                    raise ValueError("资源引用检查工作流总数发生变化")
-                rows.extend(data["totalList"])
-                if len(rows) == total:
-                    break
-                if len(data["totalList"]) != 100:
-                    raise ValueError("资源引用检查未能完成工作流分页")
-            else:
-                raise ValueError("资源引用检查工作流分页超过安全页数")
-            for item in rows:
-                code = str(item.get("code")) if isinstance(item, dict) else ""
-                if not code.isdecimal():
-                    raise ValueError("资源引用检查遇到无效工作流编码")
-                detail = (await self.client.get_workflow_definition(project_code, code)).get("data", {})
-                root = detail.get("processDefinition") or {}
-                tasks = detail.get("taskDefinitionList")
-                if str(root.get("code")) != code or str(root.get("projectCode")) != project_code or not isinstance(tasks, list):
-                    raise ValueError("资源引用检查遇到工作流身份或任务列表不完整")
-                for task in tasks:
-                    params = task.get("taskParams") or {}
-                    if isinstance(params, str):
-                        params = json.loads(params)
-                    ids = str(task.get("resourceIds") or "").split(",")
-                    refs = params.get("resourceList", []) if isinstance(params, dict) else []
-                    if not isinstance(refs, list):
-                        raise ValueError("任务 resourceList 不完整")
-                    if resource_id in ids or any(isinstance(ref, dict) and
-                            (str(ref.get("id")) == resource_id or ref.get("fullName") == self.path) for ref in refs):
-                        raise ValueError("资源仍被工作流任务引用，拒绝删除")
+        scan = await self.scan_references(resource_id)
+        if scan["references"] or not scan["complete"]:
+            raise ValueError("资源仍被工作流任务引用或引用未完全核实，拒绝删除")
         baseline = {"resourceId": resource_id, "sha256": before_hash}
         request = {"action": "resource.delete", "path": self.path, "tenant": self.tenant, "resourceId": resource_id}
         proposed = {"deleted": True}

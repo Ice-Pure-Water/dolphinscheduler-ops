@@ -902,3 +902,124 @@ def test_clone_refuses_unverified_task_types_and_resource_references(ds):
             project_code="12", source_definition_code="33", workflow_name="demo-copy",
             idempotency_key="clone-resources-00001"))
     assert not ds.calls
+
+
+def pinned_step(version=2):
+    return dict(id='s', name='sub', dependencies=[], task_type='SUB_PROCESS',
+                task_params={'processDefinitionCode': 22, 'processDefinitionVersion': version})
+
+
+@pytest.mark.parametrize('state,version', [('OFFLINE', 2), ('ONLINE', 1), ('ONLINE', True)])
+def test_creation_rejects_wrong_pin_before_allocating_codes(ds, state, version):
+    ds.docs['22'] = {'processDefinition': dict(code=22, projectCode=12, version=version, releaseState=state)}
+    with pytest.raises(ToolError, match='ONLINE'):
+        call('create_workflow_offline', steps=[pinned_step()])
+    assert not ds.calls
+
+
+@pytest.mark.parametrize('row', [{'code': 22, 'projectCode': 13, 'version': 2}, {'code': 23, 'version': 2},
+                                 {'version': 2}])
+def test_creation_rejects_wrong_version_history_identity(ds, row):
+    ds.docs['22'] = {'processDefinition': dict(code=22, projectCode=12, version=2, releaseState='ONLINE')}
+
+    async def versions(*args):
+        return {'data': {'total': 1, 'totalList': [row]}}
+
+    ds.list_workflow_versions = versions
+    with pytest.raises(ToolError, match='历史身份'):
+        call('create_workflow_offline', steps=[pinned_step()])
+    assert not ds.calls
+
+
+def test_pinned_creation_and_readback(ds):
+    ds.docs['22'] = {'processDefinition': dict(code=22, name='child', projectCode=12, version=2, releaseState='ONLINE')}
+    assert call('create_workflow_offline', steps=[pinned_step()]).verified
+    assert ds.docs['44']['taskDefinitionList'][0]['taskParams'] == pinned_step()['task_params']
+
+
+@pytest.mark.parametrize('replace', [False, True])
+def test_switch_target_needs_explicit_repin_even_if_same_version_exists(ds, replace):
+    parent(ds)
+    ds.docs['22']['processDefinition'].update(version=2, releaseState='ONLINE')
+    ds.docs['44']['taskDefinitionList'][0]['taskParams']['processDefinitionVersion'] = 2
+    with pytest.raises(ToolError, match='显式指定'):
+        call('update_workflow_offline', definition_code='44', workflow_version='1', task_updates=[
+            dict(task_code='101', task_type='SUB_PROCESS', recreate_task_code=replace,
+                 patch={'processDefinitionCode': 22})])
+    assert not ds.calls
+
+
+@pytest.mark.parametrize('replace', [False, True])
+def test_target_and_version_can_change_together(ds, replace):
+    parent(ds)
+    ds.task_detail_50043 = True
+    ds.docs['22']['processDefinition'].update(version=2, releaseState='ONLINE')
+    ds.docs['44']['processDefinition']['locations'] = '[{"taskCode":101,"x":100,"y":100}]'
+    ds.docs['44']['taskDefinitionList'][0]['taskParams']['processDefinitionVersion'] = 7
+    result = call('update_workflow_offline', definition_code='44', workflow_version='1', task_updates=[
+        dict(task_code='101', task_type='SUB_PROCESS', recreate_task_code=replace, patch=pinned_step()['task_params'])])
+    assert result.verified
+    assert ds.docs['44']['taskDefinitionList'][0]['taskParams'] == pinned_step()['task_params']
+    assert ds.calls == (['genTaskCodeList', 'updateProcessDefinition'] if replace else ['updateTaskDefinition_1'])
+
+
+@pytest.mark.parametrize('replace', [False, True])
+def test_recheck_pinned_target_before_dispatch(ds, replace):
+    parent(ds)
+    child = ds.docs['22']['processDefinition']
+    child.update(version=2, releaseState='ONLINE')
+    ds.docs['44']['processDefinition']['locations'] = '[{"taskCode":101}]'
+    check = ds.check_deployment_contract
+
+    async def changed(op, fields):
+        await check(op, fields)
+        if op != 'genTaskCodeList':
+            child['version'] = 3
+
+    ds.check_deployment_contract = changed
+    with pytest.raises(ToolError, match='ONLINE'):
+        call('update_workflow_offline', definition_code='44', workflow_version='1', task_updates=[
+            dict(task_code='101', task_type='SUB_PROCESS', recreate_task_code=replace, patch=pinned_step()['task_params'])])
+    assert ds.calls == (['genTaskCodeList'] if replace else [])
+
+
+def test_preview_validates_subprocess_pins_without_writing(ds):
+    from app.ds.deployment import verify_subprocess_bindings
+    parent(ds)
+    ds.docs['22']['processDefinition'].update(version=2, releaseState='ONLINE')
+    current = ds.docs['44']
+    current['taskDefinitionList'][0]['taskParams']['processDefinitionVersion'] = 7
+    proposed = deepcopy(current)
+    task = proposed['taskDefinitionList'][0]
+    task['taskParams'] = json.dumps({'processDefinitionCode': 22})
+    with pytest.raises(ToolError, match='隐式解除'):
+        asyncio.run(verify_subprocess_bindings(ds, '12', '44', current, proposed))
+    task['taskParams'] = pinned_step(7)['task_params']
+    with pytest.raises(ToolError, match='ONLINE'):
+        asyncio.run(verify_subprocess_bindings(ds, '12', '44', current, proposed))
+    task['taskParams'] = json.dumps(pinned_step()['task_params'])
+    asyncio.run(verify_subprocess_bindings(ds, '12', '44', current, proposed))
+    assert not ds.calls
+
+
+def test_native_python_and_spark_create_offline(ds):
+    steps = [dict(id='p', name='prepare', dependencies=[], task_type='PYTHON',
+                  task_params={'rawScript': 'print(123)', 'resourceList': [], 'localParams': []}),
+             dict(id='s', name='run', dependencies=['p'], task_type='SPARK',
+                  task_params={'programType': 'JAVA', 'deployMode': 'cluster', 'mainClass': 'demo.Main',
+                               'mainArgs': '', 'mainJar': {'resourceName': '/demo/main.jar'}, 'driverMemory': '2g'})]
+    for _ in range(2):
+        assert call('create_workflow_offline', steps=steps).releaseState == 'OFFLINE'
+    assert ds.calls == ['genTaskCodeList', 'createProcessDefinition']
+    assert [r['taskType'] for r in ds.docs['44']['taskDefinitionList']] == ['PYTHON', 'SPARK']
+
+
+@pytest.mark.parametrize('patch', [{'mainJar': {}}, {'programType': 'SQL'}, {'driverCores': -1},
+                                   {'driverMemory': 'bad'}, {'unreviewed': True}, {'mainClass': ''}])
+def test_spark_contract_rejects_before_code_generation(ds, patch):
+    params = {'programType': 'JAVA', 'deployMode': 'cluster', 'mainClass': 'demo.Main',
+              'mainArgs': '', 'mainJar': {'resourceName': '/demo/main.jar'}, **patch}
+    with pytest.raises(ToolError, match='SPARK'):
+        call('create_workflow_offline', steps=[dict(id='s', name='spark', dependencies=[],
+                                                    task_type='SPARK', task_params=params)])
+    assert not ds.calls

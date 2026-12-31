@@ -204,3 +204,69 @@ def test_resource_delete_rejects_referenced_resource(resource):
             idempotency_key="resource-delete-referenced"))
     assert fake.files["/root/project/a.sql"] == "SELECT 1"
     engine.dispose()
+
+
+@pytest.mark.parametrize('params', [
+    {'resourceList': [{'resourceName': '/root/project/a.sql'}]},
+    {'resourceList': ['/root/project/a.sql']},
+    {'resourceList': [{'fullName': '/root/project/a.sql'}]},
+    {'mainJar': {'resourceName': '/root/project/a.sql'}},
+    {'mainJar': {'id': 10}},
+    {'resourceList': [{'unsupported': 'x'}]},
+    {'resourceList': ['relative.sql']},
+    {'resourceIds': '12, 10'},
+    {'resourceList': [None]},
+])
+def test_delete_rejects_explicit_or_ambiguous_references(resource, params):
+    import json
+    from unittest.mock import AsyncMock
+    fake, engine = resource
+    path = '/root/project/a.sql'
+    fake.files[path] = 'v1'
+    fake.list_workflow_definitions = AsyncMock(return_value={'data': {'total': 1, 'totalList': [{'code': 44}]}})
+    fake.get_workflow_definition = AsyncMock(return_value={'data': {
+        'processDefinition': {'code': 44, 'projectCode': 12},
+        'taskDefinitionList': [{'code': 101, 'taskParams': json.dumps(params)}]}})
+    with pytest.raises(ToolError, match='引用'):
+        asyncio.run(server.dolphinscheduler_delete_resource('12', path, 'default', 'resource-delete-blocked'))
+    assert fake.files[path] == 'v1' and not any(c[0] == 'deleteResource' for c in fake.calls)
+    engine.dispose()
+
+
+def test_single_update_rechecks_content_and_stops_before_dispatch(resource):
+    fake, engine = resource
+    path = '/root/project/a.sql'
+    fake.files[path] = 'v1'
+
+    async def edit(*args):
+        fake.files[path] = 'concurrent'
+
+    fake.check_deployment_contract = edit
+    with pytest.raises(ToolError, match='内容变化'):
+        asyncio.run(server.dolphinscheduler_write_resource_text(
+            '12', path, 'default', 'new', 'resource-update-concurrency', update=True))
+    assert fake.files[path] == 'concurrent' and not any(c[0] == 'updateResourceContent' for c in fake.calls)
+    with server.SessionLocal() as session:
+        assert session.scalar(select(AgentJob)).stage == 'stopped_before_dispatch'
+    engine.dispose()
+
+
+def test_expected_sha256_binds_baseline_and_allows_verified_replay(resource):
+    from hashlib import sha256
+    from app.ds.resources import ResourceDeployment
+    fake, engine = resource
+    path = '/root/project/a.sql'
+    fake.files[path] = 'old'
+    target = ResourceDeployment(fake, server.SessionLocal, PolicySettings.for_mcp(), '12', 'default', path,
+                                'conditional-resource-update')
+    before = sha256(b'old').hexdigest()
+    for bad in ['bad', '0' * 64]:
+        with pytest.raises(ValueError, match='expected_sha256'):
+            asyncio.run(target.write_text('new', update=True, expected_sha256=bad))
+    with pytest.raises(ValueError, match='expected_sha256'):
+        asyncio.run(target.write_text('new', expected_sha256=before))
+    assert not any(c[0] == 'updateResourceContent' for c in fake.calls)
+    assert asyncio.run(target.write_text('new', update=True, expected_sha256=before))['verified']
+    assert asyncio.run(target.write_text('new', update=True, expected_sha256=before))['idempotentReplay']
+    assert sum(c[0] == 'updateResourceContent' for c in fake.calls) == 1
+    engine.dispose()

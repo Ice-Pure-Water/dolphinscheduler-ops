@@ -67,7 +67,7 @@ http://mcp-host:8791/mcp  -> DS account B
 
 ## 自动更新
 
-HTTP 与 stdio MCP 部署使用仓库根目录的 `scripts/run_mcp_deployment.py` 启动。启动前会核对 GitHub `main` 并对干净 checkout 做 fast-forward 更新。HTTP MCP 运行期间每 24 小时在首个受保护请求上检查一次；发现更新后返回 503/`Retry-After: 2`，等请求响应完成和当前在途请求结束后用新源码自重启。客户端适配层需读取 `Retry-After` 并按自身重试策略重新发起请求。
+HTTP 与 stdio MCP 部署使用仓库根目录的 `scripts/run_mcp_deployment.py` 启动。启动前会核对 GitHub `main` 并对干净 checkout 做 fast-forward 更新。HTTP MCP 运行期间每 24 小时在首个受保护的业务请求（不含健康与指标探针）上检查一次；发现更新后返回 503/`Retry-After: 2`，等请求响应完成和当前在途请求结束后用新源码自重启。客户端适配层需读取 `Retry-After` 并按自身重试策略重新发起请求。
 
 需要合并后立即更新时，可在 GitHub 仓库配置 `push` webhook，Content type 选 JSON，Secret 配置到服务端 `DS_MCP_GITHUB_WEBHOOK_SECRET`，只订阅 `main` push。接收地址是 `/admin/github/push`；服务校验 GitHub `X-Hub-Signature-256`、事件类型、仓库名和 `refs/heads/main` 后立即更新并自重启。此端点使用独立 webhook secret 认证，不要求 MCP API key。自动源码修复只推 repair 分支，PR 合并到 main 后 webhook 才会触发部署。
 

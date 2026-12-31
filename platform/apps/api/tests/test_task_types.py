@@ -53,3 +53,21 @@ def test_verified_adapter_validates_schema_and_preserves_untouched_task_params()
         registry.apply_patch(raw, {"taskParams": "{}"})
     with pytest.raises(TaskTypeError, match="缺少必需字段"):
         registry.validate_write("EXAMPLE", {})
+
+
+def test_task_matrix_tracks_real_step_and_patch_contracts():
+    from app.ds.deployment import Step, TaskParamsUpdate
+    from app.ds.task_types import task_capability_matrix
+
+    rows = {r['taskType']: r for r in task_capability_matrix(observed_types=['CUSTOM_PLUGIN', 'SQL'])}
+    assert {k for k, row in rows.items() if row['create']} == set(Step.model_json_schema()['properties']['task_type']['enum'])
+    assert {k for k, row in rows.items() if row['update']} == set(TaskParamsUpdate.model_json_schema()['properties']['task_type']['enum'])
+    assert rows['SPARK']['updateFields'] == ['mainArgs'] and rows['SPARK']['create']
+    assert rows['SWITCH']['updateFields'] == ['remapTargets'] and not rows['SWITCH']['recreateTaskCode']
+    assert rows['SQL']['verifiedVersion'] == '3.2.0' and 'sql' in rows['SQL']['updateFields']
+    assert rows['SUB_PROCESS']['singleUpdateFields'] == ['processDefinitionCode', 'processDefinitionVersion']
+    assert 'resourceList' in rows['SHELL']['updateFields'] and 'resourceList' not in rows['SHELL']['singleUpdateFields']
+    assert all(row['limitations'] and row['read'] for row in rows.values())
+    for row in [rows['CUSTOM_PLUGIN'], rows['HTTP'], *task_capability_matrix('3.3.0')]:
+        assert not row['create'] and not row['update'] and not row['recreateTaskCode']
+        assert not row['updateFields'] and not row['singleUpdateFields'] and row['verifiedVersion'] is None

@@ -211,3 +211,171 @@ def test_insufficient_capacity_before_dispatch(batch):
     assert not ds.writes
     ds.remaining_requests = lambda: 60
     assert call(files, **approved(plan))['verified']
+
+
+def test_resource_queries_read_only_and_digest_matches_sync(batch):
+    from hashlib import sha256
+    from unittest.mock import AsyncMock
+    from app.mcp import resource_tools
+    ds, call, events, server = batch
+    resource_tools.register(server, lambda: ds, lambda *args: events.append(args))
+    tools = [t for t in asyncio.run(server.list_tools()) if t.name not in {UPLOAD, SYNC}]
+    assert len(tools) == 4 and sum(t.annotations.read_only_hint is True for t in tools) == 3
+    path = ROOT + '/a.sql'
+    ds.files[path] = '中文敏感标记'
+    query = {'full_name': path, 'tenant_code': 'team'}
+
+    def run(name, **kwargs):
+        return asyncio.run(server.call_tool('dolphinscheduler_' + name, kwargs)).structured_content
+
+    checksum = run('get_resource_checksum', **query)
+    assert checksum['sha256'] == sha256(ds.files[path].encode()).hexdigest()
+    assert checksum['bytes'] == len(ds.files[path].encode()) and ds.files[path] not in str(checksum)
+    ds.list_projects = AsyncMock(return_value={'data': {'total': 1, 'totalList': [{'code': 42}]}})
+    ds.list_workflow_definitions = AsyncMock(return_value={'data': {'total': 1, 'totalList': [{'code': 44}]}})
+    ds.get_workflow_definition = AsyncMock(return_value={'data': {
+        'processDefinition': {'code': 44, 'projectCode': 42},
+        'taskDefinitionList': [{'code': 101, 'taskParams': {'mainJar': {'resourceName': path},
+                                                           'rawScript': 'SECRET'}},
+                               {'code': 102, 'taskParams': {}, 'resourceIds': '12'}]}})
+    refs = run('get_resource_references', **query)
+    assert [r['taskCode'] for r in refs['references']] == ['101', '102']
+    assert refs['complete'] and 'SECRET' not in str(refs)
+    with pytest.raises(ToolError):
+        run('get_resource_references', **query, project_code='13')
+    ds.list_workflow_definitions.return_value['data']['total'] = 2
+    with pytest.raises(ToolError):
+        run('get_resource_references', **query)
+    files = [file('a.sql', 'edited')]
+    for mode, target in [('sync', SYNC), ('upload', UPLOAD)]:
+        plan = call(files, 'dolphinscheduler_compare_resource_directory', mode=mode)
+        assert plan['planDigest'] == call(files, target)['planDigest'] and plan['preview']
+    assert not ds.writes
+
+
+def test_batch_detects_second_item_changed_after_first_write(batch):
+    ds, call, _, _ = batch
+    ds.files[ROOT + '/second.sql'] = 'old'
+    files = [file('first.sql'), file('second.sql')]
+    plan = call(files)
+    ds.on_check = lambda: ds.files.update({ROOT + '/second.sql': 'concurrent'})
+    call(files, **approved(plan), error=True)
+    assert ds.files[ROOT + '/second.sql'] == 'concurrent'
+    assert ds.writes == [('onlineCreateResource', ROOT + '/first.sql')]
+
+
+@pytest.fixture
+def directories(batch, monkeypatch):
+    from app.mcp import resource_tools
+    ds, _, events, server = batch
+    monkeypatch.setattr(resource_tools, 'SessionLocal', resource_sync.SessionLocal)
+    resource_tools.register(server, lambda: ds, lambda *args: events.append(args))
+    ds.dirs = {ROOT: 3}
+
+    async def listing(parent, *args):
+        rows = [{'fullName': k, 'id': v, 'directory': True} for k, v in ds.dirs.items()
+                if (k.rsplit('/', 1)[0] or '/') == parent]
+        return {'data': {'total': len(rows), 'totalList': rows}}
+
+    async def contract(op, fields):
+        assert op == 'createDirectory' and fields == {'pid', 'name', 'type', 'currentDir'}
+        if ds.on_check:
+            ds.on_check()
+
+    async def deploy(op, project, target, fields):
+        assert op == 'createDirectory' and project == '42' and not target
+        assert fields['type'] == 'FILE'
+        ds.writes.append(fields)
+        if not ds.bad_readback:
+            ds.dirs[fields['currentDir'].rstrip('/') + '/' + fields['name']] = 4
+        return {'data': {'id': 4}}
+
+    ds.list_resources = listing
+    ds.check_deployment_contract = contract
+    ds.deploy_operation = deploy
+
+    def call(**kwargs):
+        args = dict(project_code='42', tenant_code='team', parent_dir=ROOT, name='daily', parent_id=3)
+        args.update(kwargs)
+        return asyncio.run(server.call_tool('dolphinscheduler_create_resource_directory', args)).structured_content
+    return ds, call
+
+
+def test_directory_preview_confirm_replay(directories):
+    ds, call = directories
+    plan = call()
+    assert plan['preview'] and not ds.writes
+    for kwargs in [{'name': '../other'}, {'parent_id': 4}, {'parent_id': -1}, {'name': 'other', **approved(plan)},
+                   {'parent_dir': '/', 'parent_id': -1}, {'confirm': True}]:
+        with pytest.raises(ToolError):
+            call(**kwargs)
+    assert not ds.writes
+    assert call(**approved(plan))['verified']
+    assert call()['action'] == 'existing'
+    assert call(**approved(plan))['idempotentReplay']
+    assert ds.writes == [{'pid': 3, 'currentDir': ROOT, 'name': 'daily', 'type': 'FILE'}]
+
+
+def test_directory_change_before_dispatch(directories):
+    ds, call = directories
+    plan = call()
+    ds.on_check = lambda: ds.dirs.update({ROOT: 7})
+    with pytest.raises(ToolError):
+        call(**approved(plan))
+    assert not ds.writes
+
+
+def test_directory_reconcile_after_missing_readback(directories):
+    ds, call = directories
+    ds.bad_readback = True
+    ds.prefixes.clear()
+    kwargs = {'parent_id': -1, 'parent_dir': '/'}
+    plan = call(**kwargs)
+    for _ in range(2):
+        with pytest.raises(ToolError):
+            call(**kwargs, **approved(plan))
+    assert len(ds.writes) == 1
+    with resource_sync.SessionLocal() as session:
+        assert session.scalar(select(AgentJob)).status == 'reconcile_required'
+
+
+def test_directory_request_contract_uses_mock_transport(monkeypatch):
+    import httpx
+    from unittest.mock import AsyncMock
+    from app.ds.client import DSSettings, DolphinSchedulerClient
+
+    def dispatch(request):
+        assert request.method == 'POST' and request.url.path == '/resources/directory'
+        assert dict(request.url.params) == dict(type='FILE', pid='3', name='daily', currentDir=ROOT)
+        return httpx.Response(200, json={'code': 0, 'data': {'id': 4}})
+
+    client = DolphinSchedulerClient(DSSettings('https://example.invalid', 'fake'), httpx.MockTransport(dispatch))
+    fields = dict(type='FILE', pid=3, name='daily', currentDir=ROOT)
+    fixture = {'info': {'version': '3.2.0'}, 'paths': {'/resources/directory': {'post': {
+        'operationId': 'createDirectory', 'parameters': [{'in': 'query', 'name': k} for k in fields]}}}}
+    monkeypatch.setattr(client, '_get_openapi', AsyncMock(return_value=fixture))
+    assert asyncio.run(client.deploy_operation('createDirectory', '42', '', fields))['data']['id'] == 4
+
+
+def test_checksum_page_boundary_and_identity(batch):
+    from app.mcp import resource_tools
+    from hashlib import sha256
+    ds, _, events, server = batch
+    resource_tools.register(server, lambda: ds, lambda *args: events.append(args))
+    path = ROOT + '/a.sql'
+    ds.files[path] = 'stub'
+    lines = [str(i) for i in range(2001)]
+
+    async def view(name, tenant, offset, limit):
+        return {'data': {'content': '\n'.join(lines[offset:offset + limit])}}
+    ds.view_resource = view
+    query = {'full_name': path, 'tenant_code': 'team'}
+    result = asyncio.run(server.call_tool('dolphinscheduler_get_resource_checksum', query))
+    assert result.structured_content['sha256'] == sha256('\n'.join(lines).encode()).hexdigest()
+
+    async def changed(*args):
+        ds.identity += 1
+        return {'data': 'other'}
+    ds.view_resource = changed
+    with pytest.raises(ToolError):
+        asyncio.run(server.call_tool('dolphinscheduler_get_resource_checksum', query))
