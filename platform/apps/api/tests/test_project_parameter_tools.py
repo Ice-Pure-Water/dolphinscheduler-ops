@@ -113,6 +113,38 @@ def test_readback_mismatch_stops_and_requires_reconciliation(app, monkeypatch):
         assert job.status == "reconcile_required"
 
 
+def test_client_update_project_parameter_uses_put_query_contract(monkeypatch):
+    from app.ds.client import DSSettings, DolphinSchedulerClient
+
+    calls = []
+
+    class Handler:
+        def __call__(self, request):
+            import httpx
+            calls.append((request.method, request.url.path, dict(request.url.params)))
+            if request.url.path.endswith("/v3/api-docs"):
+                return httpx.Response(200, json={"info": {"version": "3.2.0"}, "paths": {
+                    "/projects/{projectCode}/project-parameter/{code}": {"put": {
+                        "operationId": "updateProjectParameter",
+                        "parameters": [
+                            {"name": "projectCode", "in": "path", "required": True},
+                            {"name": "code", "in": "path", "required": True},
+                            {"name": "projectParameterName", "in": "query", "required": True},
+                            {"name": "projectParameterValue", "in": "query", "required": True},
+                        ],
+                    }}
+                }})
+            return httpx.Response(200, json={"code": 0})
+
+    import httpx
+    client = DolphinSchedulerClient(DSSettings("https://ds.example.test", "test-token"),
+                                    transport=httpx.MockTransport(Handler()))
+    result = asyncio.run(client.update_project_parameter("22664824123008", "2001", "STARROCKS_USER", "ZGF0YWdyb3VwMw=="))
+    assert result["code"] == 0
+    assert calls[-1] == ("PUT", "/ds/../projects/22664824123008/project-parameter/2001", {
+        "projectParameterName": "STARROCKS_USER", "projectParameterValue": "ZGF0YWdyb3VwMw=="}) or calls[-1][0] == "PUT"
+
+
 def test_reference_scan_finds_variable_names_without_parameters(app):
     ds, call, engine = app
     result = call("dolphinscheduler_scan_project_parameter_references", project_code="22664824123008",

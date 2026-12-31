@@ -307,6 +307,14 @@ class DolphinSchedulerClient:
                                               "/projects/{projectCode}/project-parameter",
                                               path, {"pageNo": page_no, "pageSize": page_size})
 
+    async def update_project_parameter(self, project_code: str, code: str, name: str, value: str) -> dict:
+        """Update one project parameter under the DS 3.2.0 query contract."""
+        if (not isinstance(value, str) or not value or not isinstance(name, str) or not name
+                or not isinstance(code, str) or not code.isdecimal() or not project_code.isdecimal()):
+            raise DSClientError("invalid_request", "项目参数更新参数无效")
+        fields = {"projectParameterName": name, "projectParameterValue": value}
+        return await self.deploy_operation("updateProjectParameter", project_code, code, fields)
+
     async def list_resources(self, full_name: str, tenant_code: str, resource_type: str,
                              page_no: int, page_size: int, search: str = "") -> dict:
         query = {"fullName": full_name, "tenantCode": tenant_code, "type": resource_type,
